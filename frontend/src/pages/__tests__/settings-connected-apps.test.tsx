@@ -72,7 +72,16 @@ it("disconnects a key-based app by revoking its key through the existing confirm
 it("does not offer to disconnect a key that is not in the key list", async () => {
   connections = [{ ...keyApp, token_id: unlistedKeyId }];
   mount([laptopKey]);
-  expect(await screen.findByRole("button", { name: "Disconnect codex" })).toBeDisabled();
+  const disconnect = await screen.findByRole("button", { name: "Disconnect codex" });
+  expect(disconnect).toBeDisabled();
+  expect(disconnect).toHaveAttribute("title", "This key is not in your key list.");
+});
+
+it("explains a disabled Disconnect when the key list could not be loaded", async () => {
+  render(<TokensSection initialView="apps" pats={null} patsError mcpOauthEnabled={false} onReloadPats={vi.fn()} />);
+  const disconnect = await screen.findByRole("button", { name: "Disconnect codex" });
+  expect(disconnect).toBeDisabled();
+  expect(disconnect).toHaveAttribute("title", "The key list could not be loaded.");
 });
 
 it("shows an empty state before any app has connected", async () => {

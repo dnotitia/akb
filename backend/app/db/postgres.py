@@ -422,6 +422,7 @@ async def _apply_pending_migrations(conn, applied: set[str]) -> None:
         "128_approval_service_bootstrap.py",  # non-secret requester credential lineage
         "129_sso_request_recovery.py",  # permanent requester nonce and stable history paging
         "135_ai_connections.py",  # which AI apps use an account over MCP (no IP, no content)
+        "136_ai_connection_client_info.py",  # order-independent client info; notice name snapshots
     ):
         if filename in applied:
             continue

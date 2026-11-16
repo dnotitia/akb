@@ -143,7 +143,7 @@ _UPSERT_SQL = """
             AND (c.client_name, c.client_version)
                 IS DISTINCT FROM (EXCLUDED.client_name, EXCLUDED.client_version))
         OR (c.user_agent IS NULL AND EXCLUDED.user_agent IS NOT NULL)
-    RETURNING id, (xmax = 0) AS inserted, client_name, user_agent
+    RETURNING id, (xmax = 0) AS inserted, client_name
 """
 
 
@@ -203,17 +203,26 @@ _flush_failures = 0
 # ── Extraction ──────────────────────────────────────────────────
 
 
+# How much of a self-reported value `_clip` examines, as a multiple of the
+# kept length. This runs on every MCP POST before the throttle, and a request
+# body may carry a multi-megabyte name: only a bounded prefix is ever scanned.
+# The slack lets a few removed control characters not shorten a normal value.
+_SCAN_FACTOR = 4
+
+
 def _clip(value: Any, limit: int) -> str | None:
     """A bounded, printable, single-line string, or None.
 
     Every one of these values is self-reported by the client and later shown
     to a person, so control and format characters are removed rather than
-    rendered, and the length is bounded before it reaches a column.
+    rendered, and the length is bounded before it reaches a column. The input
+    is truncated before it is sanitised, so the cost is bounded by ``limit``,
+    not by what the client sent.
     """
     if not isinstance(value, str):
         return None
     cleaned = "".join(
-        ch for ch in value if unicodedata.category(ch)[0] != "C"
+        ch for ch in value[: limit * _SCAN_FACTOR] if unicodedata.category(ch)[0] != "C"
     ).strip()
     if not cleaned:
         return None
@@ -401,7 +410,11 @@ async def _write_one(conn, key: _Key, obs: _Observation) -> bool:
             return False
         # The notice keeps the name the app gave when it first connected. A
         # later app using the same PAT renames the connection, never the notice.
-        label = row["client_name"] or user_agent_product(row["user_agent"])[0]
+        # Only a name the client reported: with several replicas a `tools/list`
+        # can be written before its `initialize`, and a User-Agent product such
+        # as "node" would then name the notice for good. Without a reported
+        # name the notice keeps the name-free sentence.
+        label = row["client_name"]
         await enqueue_notification_event(
             conn,
             NOTIFICATION_KIND,

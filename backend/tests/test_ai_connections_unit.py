@@ -136,6 +136,30 @@ def test_self_reported_names_are_cleaned_and_bounded():
     assert len(version) == ai_connections.VERSION_MAX
 
 
+def test_a_huge_self_reported_value_costs_a_bounded_scan(monkeypatch):
+    """Sanitising runs on every MCP POST before the throttle, so its cost must
+    be bounded by the kept length, never by what the client sent."""
+    calls = 0
+    category = ai_connections.unicodedata.category
+
+    def counting(ch):
+        nonlocal calls
+        calls += 1
+        return category(ch)
+
+    monkeypatch.setattr(ai_connections.unicodedata, "category", counting)
+    huge = "x" * 4_000_000
+    name, version = ai_connections.client_info_from_body(_initialize(name=huge, version=huge))
+    assert (len(name), len(version)) == (ai_connections.NAME_MAX, ai_connections.VERSION_MAX)
+    assert calls <= ai_connections._SCAN_FACTOR * (ai_connections.NAME_MAX + ai_connections.VERSION_MAX)
+
+    calls = 0
+    ai_connections.observe(_pat_user(), body=None, user_agent="ua/1 " + huge)
+    [obs] = ai_connections._pending.values()
+    assert len(obs.user_agent) == ai_connections.USER_AGENT_MAX
+    assert calls <= ai_connections._SCAN_FACTOR * ai_connections.USER_AGENT_MAX
+
+
 @pytest.mark.parametrize(
     ("user_agent", "expected"),
     [

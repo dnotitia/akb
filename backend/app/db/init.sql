@@ -1010,7 +1010,7 @@ CREATE TABLE IF NOT EXISTS user_notifications (
  kind TEXT NOT NULL, vault_id UUID, resource_id UUID, group_key TEXT NOT NULL,
  created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
  version BIGINT NOT NULL, read_version BIGINT NOT NULL DEFAULT 0,
- -- Migration 135 adds this to existing installations.
+ -- Migration 136 adds this to existing installations.
  subject_label TEXT CONSTRAINT user_notifications_subject_label_length
    CHECK (subject_label IS NULL OR char_length(subject_label) <= 128),
  UNIQUE(user_id,group_key)
@@ -1328,7 +1328,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS sso_operation_requests_nonce
 CREATE INDEX IF NOT EXISTS sso_operation_requests_requester_history
     ON sso_operation_requests (requested_by, requested_token_id, created_at DESC, request_id DESC);
 
--- AI connection registry (migration 135).
+-- AI connection registry (migrations 135 and 136).
 CREATE TABLE IF NOT EXISTS ai_connections (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1359,17 +1359,3 @@ CREATE INDEX IF NOT EXISTS ai_connections_user_recent
     ON ai_connections (user_id, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS ai_connections_token
     ON ai_connections (token_id) WHERE token_id IS NOT NULL;
-
--- Only a database created from an unreleased draft of migration 135 lacks
--- client_seen_at. Checked first, so a current database takes no lock here.
-DO $$ BEGIN
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
-                    WHERE table_schema = current_schema() AND table_name = 'ai_connections'
-                      AND column_name = 'client_seen_at') THEN
-        ALTER TABLE ai_connections ADD COLUMN client_seen_at TIMESTAMPTZ;
-        UPDATE ai_connections SET client_seen_at = last_seen_at WHERE client_name IS NOT NULL;
-        ALTER TABLE ai_connections ADD CONSTRAINT ai_connections_client_seen CHECK (
-            (client_name IS NULL AND client_version IS NULL AND client_seen_at IS NULL)
-            OR (client_name IS NOT NULL AND client_seen_at IS NOT NULL));
-    END IF;
-END $$;

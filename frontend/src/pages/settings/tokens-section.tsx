@@ -90,7 +90,7 @@ export function TokensSection({ pats, patsError, patsLoading = false, mcpOauthEn
         <div id="setup-guide-body"><ConnectionSetup ownsOperation={ownsOperation} layout="settings" mcpOauthEnabled={mcpOauthEnabled} onTokenCreated={onReloadPats} onDirtyChange={setSetupDirty} onBusyChange={setSetupBusy} invalidatedTokenId={invalidatedTokenId} /></div>
         </TabsContent>
         <TabsContent value="apps" forceMount hidden={view !== "apps"} inert={view !== "apps"}>
-          <ConnectedApps active={visible && view === "apps"} revision={connectionsRevision} revokedTokenIds={revokedIds} canDisconnect={connection => patForConnection(connection) !== undefined} onDisconnect={disconnect} busy={setupBusy || replacementBusy || revoking} />
+          <ConnectedApps active={visible && view === "apps"} revision={connectionsRevision} revokedTokenIds={revokedIds} canDisconnect={connection => patForConnection(connection) !== undefined} keyList={patsError ? "unavailable" : pats ? "ready" : "loading"} onDisconnect={disconnect} busy={setupBusy || replacementBusy || revoking} />
         </TabsContent>
         <TabsContent value="keys" forceMount hidden={view !== "keys"} inert={view !== "keys"}>
       <section aria-labelledby="tokens-heading" aria-busy={patsLoading}><header className="mb-3 flex items-start justify-between gap-4 border-b border-border pb-3"><div><h2 id="tokens-heading" className="text-base font-semibold">Connection keys</h2><p className="mt-1 text-sm text-foreground-muted">Manage the personal keys used by your tools. Recent use does not confirm a live connection.</p></div><Badge variant="default">{visiblePats?.length ?? "··"}</Badge></header>

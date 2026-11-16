@@ -16,8 +16,8 @@ specifically; the proxy has its own log in
   then. Recording runs off the request path, writes `last_seen_at` at most once
   a minute, and holds a bounded number of unsaved connections, including those
   being written. Out-of-order writes from several replicas keep the earliest
-  first-seen time and the newest reported client version. Requires migration
-  135.
+  first-seen time and the newest reported client version. Requires migrations
+  135 and 136.
 
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain

@@ -18,6 +18,8 @@ interface Props {
   revokedTokenIds?: readonly string[];
   /** Whether a key-based connection can be disconnected from here (its key is listed). */
   canDisconnect: (connection: AIConnection) => boolean;
+  /** State of the key list Disconnect relies on, to explain a disabled Disconnect. */
+  keyList?: "ready" | "loading" | "unavailable";
   onDisconnect: (connection: AIConnection) => void;
   busy?: boolean;
 }
@@ -27,7 +29,7 @@ function connectionLabel(connection: AIConnection) {
 }
 
 /** AI apps that have used this account through MCP, most recently active first. */
-export function ConnectedApps({ active, revision = 0, revokedTokenIds = [], canDisconnect, onDisconnect, busy = false }: Props) {
+export function ConnectedApps({ active, revision = 0, revokedTokenIds = [], canDisconnect, keyList = "ready", onDisconnect, busy = false }: Props) {
   const [connections, setConnections] = useState<AIConnection[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -82,7 +84,7 @@ export function ConnectedApps({ active, revision = 0, revokedTokenIds = [], canD
             {keyBased && <p className="break-words text-xs text-foreground-muted">Key {connection.token_name ?? "unnamed"}{connection.token_prefix ? <> · <code>{connection.token_prefix}••••</code></> : null}</p>}
             <p className="text-xs text-foreground-muted">First connected {formatDate(connection.first_seen_at)} · Last active {timeAgo(connection.last_seen_at)}</p>
           </div></div>
-          {keyBased && <Button variant="ghost" size="sm" disabled={!disconnectable || busy} aria-label={`Disconnect ${label}`} title={disconnectable ? `Revokes key ${connection.token_name ?? ""}`.trim() : "This key is not in your key list."} onClick={() => onDisconnect(connection)}><Unplug className="h-3 w-3" aria-hidden />Disconnect</Button>}
+          {keyBased && <Button variant="ghost" size="sm" disabled={!disconnectable || busy} aria-label={`Disconnect ${label}`} title={disconnectable ? `Revokes key ${connection.token_name ?? ""}`.trim() : keyList === "unavailable" ? "The key list could not be loaded." : keyList === "loading" ? "The key list is still loading." : "This key is not in your key list."} onClick={() => onDisconnect(connection)}><Unplug className="h-3 w-3" aria-hidden />Disconnect</Button>}
         </li>;
       })}</ul>}
     {visible && visible.length > 0 && <p className="mt-3 text-xs text-foreground-muted">Disconnecting a key-based app revokes its key, so every app using that key loses access. To disconnect a sign-in app, sign out of AKB in that app. Last active updates at most once a minute.</p>}

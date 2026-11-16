@@ -9,6 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
+import asyncpg
 import pytest
 
 from app.services import ai_connections
@@ -246,6 +247,93 @@ async def test_a_notice_created_without_a_name_keeps_the_name_free_title():
         assert item["title"] == "A new AI app connected to your account"
 
 
+async def test_a_user_agent_never_names_the_notice():
+    """With several replicas a `tools/list` can be written before its
+    `initialize`: the notice must not be named after the User-Agent product."""
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        alice = await _user(conn, "conn-ua-first")
+        _queue(_oauth(alice), at=T0, user_agent="node")
+        await ai_connections.flush_once()
+        _queue(_oauth(alice), at=T0 + timedelta(seconds=1), name="claude-code", version="2")
+        await ai_connections.flush_once()
+        await _drain_notifications(conn)
+        [item] = (await inbox.list_notifications(conn, alice, "all", None, 20))["items"]
+        assert item["title"] == "A new AI app connected to your account"
+        # The connection itself still shows the reported name once it arrives.
+        assert [c["client_name"] for c in await ai_connections.list_connections(str(alice))] == ["claude-code"]
+
+
+async def _columns(conn, table):
+    rows = await conn.fetch(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1",
+        table,
+    )
+    return {r["column_name"] for r in rows}
+
+
+async def _constraints(conn, table):
+    rows = await conn.fetch("SELECT conname, convalidated FROM pg_constraint WHERE conrelid = $1::regclass", table)
+    return {r["conname"]: r["convalidated"] for r in rows}
+
+
+async def test_a_fresh_install_has_the_client_info_and_notice_columns():
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        assert "client_seen_at" in await _columns(conn, "ai_connections")
+        assert "subject_label" in await _columns(conn, "user_notifications")
+        assert (await _constraints(conn, "ai_connections"))["ai_connections_client_seen"] is True
+        assert (await _constraints(conn, "user_notifications"))["user_notifications_subject_label_length"] is True
+
+
+async def test_a_database_that_applied_the_first_135_is_upgraded_by_136():
+    """A database that booted the first version of this PR has 135 recorded as
+    applied, without `client_seen_at` or `subject_label`. Booting the current
+    code must add both, or every notification kind fails in `process_work`."""
+    from pathlib import Path
+
+    from app.db import postgres as postgres_module
+    from app.repositories.notifications_repo import enqueue_notification_event
+
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        # Reduce the schema to exactly what the first 135 left behind.
+        await conn.execute("ALTER TABLE ai_connections DROP CONSTRAINT ai_connections_client_seen")
+        await conn.execute("ALTER TABLE ai_connections DROP COLUMN client_seen_at")
+        await conn.execute("ALTER TABLE user_notifications DROP CONSTRAINT user_notifications_subject_label_length")
+        await conn.execute("ALTER TABLE user_notifications DROP COLUMN subject_label")
+        await conn.execute("DELETE FROM schema_migrations WHERE filename = '136_ai_connection_client_info.py'")
+        assert await conn.fetchval("SELECT 1 FROM schema_migrations WHERE filename = '135_ai_connections.py'") == 1
+        alice = await _user(conn, "conn-upgrade")
+        await conn.execute(
+            """INSERT INTO ai_connections(user_id,auth_kind,client_key,client_name,client_version,first_seen_at,last_seen_at)
+               VALUES ($1,'oauth','named',$2,'1',$3,$3), ($1,'oauth','unnamed',NULL,NULL,$3,$3)""",
+            alice, "app", T0,
+        )
+
+        # Boot the current code: init.sql first, then pending migrations.
+        init_sql = (Path(postgres_module.__file__).parent / "init.sql").read_text()
+        await postgres_module._run_boot_schema(conn, init_sql=init_sql)
+
+        rows = await conn.fetch("SELECT client_key, client_seen_at FROM ai_connections ORDER BY client_key")
+        assert [(r["client_key"], r["client_seen_at"]) for r in rows] == [("named", T0), ("unnamed", None)]
+        assert "subject_label" in await _columns(conn, "user_notifications")
+        assert "ai_connections_client_seen" in await _constraints(conn, "ai_connections")
+        assert "user_notifications_subject_label_length" in await _constraints(conn, "user_notifications")
+        # The constraints bind new rows even though they were added NOT VALID.
+        with pytest.raises(asyncpg.CheckViolationError):
+            await conn.execute(
+                "UPDATE ai_connections SET client_seen_at = NULL WHERE client_key = $1", "named",
+            )
+
+        # Notices of every kind are delivered again, and new connections work.
+        await enqueue_notification_event(
+            conn, "access.granted", source_key="upgrade-access", recipient_ids=[str(alice)],
+        )
+        _queue(_oauth(alice, "after-upgrade"), at=T0, name="claude-code", version="2")
+        assert await ai_connections.flush_once() == 1
+        await _drain_notifications(conn)
+        titles = sorted(i["title"] for i in (await inbox.list_notifications(conn, alice, "all", None, 20))["items"])
+        assert titles == ["A new AI app connected to your account: claude-code", "Your vault access was granted"]
+
+
 @pytest.mark.parametrize("newer_first", [False, True])
 async def test_write_order_never_changes_the_recorded_times_or_version(newer_first):
     """v1 seen at 09:00:00 on one replica, v2 at 09:00:10 on another, written in either order."""
@@ -340,8 +428,6 @@ async def test_a_credential_revoked_before_the_flush_is_dropped_not_retried():
 
 
 async def test_the_schema_rejects_an_inconsistent_pat_row():
-    import asyncpg
-
     async with _fresh_database() as pool, pool.acquire() as conn:
         alice = await _user(conn, "conn-schema")
         token = await _token(conn, alice)
