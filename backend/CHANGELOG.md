@@ -12,8 +12,12 @@ specifically; the proxy has its own log in
   reported name and version and first/last seen times. It stores no IP address
   and no request content. `GET /api/v1/auth/connections` lists them for the
   signed-in human account, and the first sighting of a connection adds an
-  `account.ai_connection` notification. Recording runs off the request path and
-  writes `last_seen_at` at most once a minute. Requires migration 135.
+  `account.ai_connection` notification that keeps the app's name as it was
+  then. Recording runs off the request path, writes `last_seen_at` at most once
+  a minute, and holds a bounded number of unsaved connections, including those
+  being written. Out-of-order writes from several replicas keep the earliest
+  first-seen time and the newest reported client version. Requires migration
+  135.
 
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain

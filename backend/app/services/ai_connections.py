@@ -27,9 +27,25 @@ throttle keeps ``last_seen_at`` to at most one write per connection per
 minute, in process and again in the UPSERT's ``WHERE`` so several replicas
 agree.
 
+**Bounded memory.** A connection holds one slot from its first unsaved
+observation until a write of it succeeds, including while that write is in
+flight and after a failed write returns it. Repeat observations of the same
+connection fold into its slot. When every slot is taken, a NEW connection's
+observation is dropped and counted; the request is served regardless. A
+dropped connection gets its row and first-connection notice the next time it
+is observed and stored. Guaranteeing that notice through a database outage
+would need durable storage for observations, which this deliberately avoids.
+
+**Order independence.** Replicas flush independently, so an older observation
+can reach PostgreSQL after a newer one. The row keeps the earliest first-seen
+time and the latest last-seen time, and takes the client's name and version
+from the newest observation that reported them (``client_seen_at``).
+
 **New connections.** The first insert for a connection enqueues an
 ``account.ai_connection`` notification in the same transaction, so an
-account holder learns that a new AI app is using the account.
+account holder learns that a new AI app is using the account. The notice
+carries the app's name as it was at that moment; a later app sharing the same
+PAT renames the connection, never the notice.
 
 **Never raises.** Recording a connection must not be able to fail or delay
 the request that revealed it.
@@ -67,9 +83,10 @@ SEEN_WINDOW_SECS = 60
 # their AI app should see it within seconds, not a minute later.
 FLUSH_INTERVAL_SECS = 5
 
-# Distinct connections waiting for the next flush. A connection already
-# pending is updated in place, so this only bounds a flood of NEW keys between
-# two flushes. Overflow is counted, never silent.
+# Distinct connections not yet saved, counting those being written and those a
+# failed write returned. A connection already holding a slot is updated in
+# place, so this only bounds NEW connections arriving faster than they are
+# saved (or during an outage). Overflow is counted, never silent.
 MAX_PENDING = 10_000
 
 # In-process throttle entries. Older entries are pruned when the map reaches
@@ -87,28 +104,46 @@ CLIENT_KEY_MAX = 255
 AUTH_KINDS = ("oauth", "pat")
 
 # One statement per observation. The conflict arm writes only when the window
-# has passed, the client reported a different name/version, or a User-Agent is
-# known for the first time, which is what keeps `last_seen_at` to one write a
-# minute across replicas. `xmax = 0` is true only for a freshly inserted row:
-# an ON CONFLICT update stamps the updating transaction id there.
+# has passed, an earlier first sighting arrived late, the client reported a
+# different name/version newer than the stored one, or a User-Agent is known
+# for the first time. That keeps `last_seen_at` to one write a minute across
+# replicas. Every assignment is order-independent: LEAST/GREATEST for the
+# times, and reported client info replaces the stored info only when it was
+# observed no earlier than the info already stored. `xmax = 0` is true only for
+# a freshly inserted row: an ON CONFLICT update stamps the updating
+# transaction id there.
 _UPSERT_SQL = """
     INSERT INTO ai_connections AS c
         (user_id, auth_kind, client_key, token_id, client_name, client_version,
-         user_agent, first_seen_at, last_seen_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
+         client_seen_at, user_agent, first_seen_at, last_seen_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
     ON CONFLICT (user_id, auth_kind, client_key) DO UPDATE
-       SET last_seen_at   = GREATEST(c.last_seen_at, EXCLUDED.last_seen_at),
-           client_name    = COALESCE(EXCLUDED.client_name, c.client_name),
+       SET first_seen_at  = LEAST(c.first_seen_at, EXCLUDED.first_seen_at),
+           last_seen_at   = GREATEST(c.last_seen_at, EXCLUDED.last_seen_at),
+           client_name    = CASE WHEN EXCLUDED.client_name IS NOT NULL
+                                  AND (c.client_seen_at IS NULL
+                                       OR EXCLUDED.client_seen_at >= c.client_seen_at)
+                                 THEN EXCLUDED.client_name ELSE c.client_name END,
            client_version = CASE WHEN EXCLUDED.client_name IS NOT NULL
-                                 THEN EXCLUDED.client_version
-                                 ELSE c.client_version END,
-           user_agent     = COALESCE(EXCLUDED.user_agent, c.user_agent)
-     WHERE c.last_seen_at <= EXCLUDED.last_seen_at - make_interval(secs => $9)
+                                  AND (c.client_seen_at IS NULL
+                                       OR EXCLUDED.client_seen_at >= c.client_seen_at)
+                                 THEN EXCLUDED.client_version ELSE c.client_version END,
+           client_seen_at = CASE WHEN EXCLUDED.client_name IS NOT NULL
+                                  AND (c.client_seen_at IS NULL
+                                       OR EXCLUDED.client_seen_at >= c.client_seen_at)
+                                 THEN EXCLUDED.client_seen_at ELSE c.client_seen_at END,
+           user_agent     = CASE WHEN EXCLUDED.user_agent IS NOT NULL
+                                  AND (c.user_agent IS NULL
+                                       OR EXCLUDED.last_seen_at >= c.last_seen_at)
+                                 THEN EXCLUDED.user_agent ELSE c.user_agent END
+     WHERE c.last_seen_at <= EXCLUDED.last_seen_at - make_interval(secs => $11)
+        OR EXCLUDED.first_seen_at < c.first_seen_at
         OR (EXCLUDED.client_name IS NOT NULL
-            AND (c.client_name IS DISTINCT FROM EXCLUDED.client_name
-                 OR c.client_version IS DISTINCT FROM EXCLUDED.client_version))
+            AND (c.client_seen_at IS NULL OR EXCLUDED.client_seen_at >= c.client_seen_at)
+            AND (c.client_name, c.client_version)
+                IS DISTINCT FROM (EXCLUDED.client_name, EXCLUDED.client_version))
         OR (c.user_agent IS NULL AND EXCLUDED.user_agent IS NOT NULL)
-    RETURNING id, (xmax = 0) AS inserted
+    RETURNING id, (xmax = 0) AS inserted, client_name, user_agent
 """
 
 
@@ -120,26 +155,47 @@ class _Key(NamedTuple):
 
 @dataclass
 class _Observation:
-    """Latest pending facts for one connection. Folded, never appended."""
+    """Unsaved facts for one connection. Folded, never appended.
+
+    ``merge`` is order-independent, like the UPSERT: earliest first sighting,
+    latest last sighting, and the client info (and User-Agent) of the newest
+    observation that carried it.
+    """
 
     token_id: str | None
-    client_name: str | None
-    client_version: str | None
-    user_agent: str | None
-    seen_at: datetime
+    first_at: datetime
+    last_at: datetime
+    client_name: str | None = None
+    client_version: str | None = None
+    # When `client_name`/`client_version` were reported; None when they were not.
+    client_at: datetime | None = None
+    user_agent: str | None = None
 
-    def merge(self, newer: "_Observation") -> None:
-        self.seen_at = max(self.seen_at, newer.seen_at)
-        if newer.client_name is not None:
-            self.client_name = newer.client_name
-            self.client_version = newer.client_version
-        if newer.user_agent is not None:
-            self.user_agent = newer.user_agent
+    def merge(self, other: "_Observation") -> None:
+        if other.client_name is not None and other.client_at is not None and (
+            self.client_at is None or other.client_at >= self.client_at
+        ):
+            self.client_name = other.client_name
+            self.client_version = other.client_version
+            self.client_at = other.client_at
+        if other.user_agent is not None and (
+            self.user_agent is None or other.last_at >= self.last_at
+        ):
+            self.user_agent = other.user_agent
+        self.first_at = min(self.first_at, other.first_at)
+        self.last_at = max(self.last_at, other.last_at)
 
 
 # key -> (monotonic time last queued, last reported name, last reported version)
 _throttle: dict[_Key, tuple[float, str | None, str | None]] = {}
+# Waiting for the next write.
 _pending: dict[_Key, _Observation] = {}
+# Claimed by the write in progress and not yet saved.
+_inflight: dict[_Key, _Observation] = {}
+# Every connection that holds a slot: pending, in flight, or both (a repeat
+# observation arriving during its write). `MAX_PENDING` bounds this set.
+_held: set[_Key] = set()
+_flushing = False
 _dropped = 0
 _flush_failures = 0
 
@@ -250,26 +306,35 @@ def observe(
             unchanged = name is None or (name, version) == (last_name, last_version)
             if unchanged and now - queued_at < SEEN_WINDOW_SECS:
                 return
+        seen_at = datetime.now(timezone.utc)
         observation = _Observation(
             token_id=token_id,
+            first_at=seen_at,
+            last_at=seen_at,
             client_name=name,
             client_version=version,
+            client_at=seen_at if name is not None else None,
             user_agent=_clip(user_agent, USER_AGENT_MAX),
-            seen_at=datetime.now(timezone.utc),
         )
         pending = _pending.get(key)
         if pending is not None:
             pending.merge(observation)
-        elif len(_pending) >= MAX_PENDING:
+        elif key in _held:
+            # Being written right now: the same connection, so the same slot.
+            _pending[key] = observation
+        elif len(_held) >= MAX_PENDING:
+            # Not recorded in the throttle either, so the connection's next
+            # request gets another chance to be stored.
             _dropped += 1
             if _dropped == 1 or _dropped % 1000 == 0:
                 logger.warning(
-                    "ai_connections pending map full (%d); dropped %d observation(s)",
+                    "ai_connections full (%d unsaved connections); dropped %d observation(s)",
                     MAX_PENDING, _dropped,
                 )
             return
         else:
             _pending[key] = observation
+            _held.add(key)
         if len(_throttle) >= MAX_THROTTLE and key not in _throttle:
             _prune_throttle(now)
         if name is None and previous is not None:
@@ -293,7 +358,8 @@ def _prune_throttle(now: float) -> None:
 
 
 def pending_depth() -> int:
-    return len(_pending)
+    """Distinct connections not yet saved: pending, in flight, or both."""
+    return len(_held)
 
 
 def dropped_count() -> int:
@@ -303,7 +369,9 @@ def dropped_count() -> int:
 def stats() -> dict:
     """Operational snapshot for `/health`."""
     return {
-        "pending": len(_pending),
+        "pending": len(_held),
+        "in_flight": len(_inflight),
+        "max_pending": MAX_PENDING,
         "lost": _dropped,
         "consecutive_flush_failures": _flush_failures,
     }
@@ -323,74 +391,96 @@ async def _write_one(conn, key: _Key, obs: _Observation) -> bool:
             uuid.UUID(obs.token_id) if obs.token_id else None,
             obs.client_name,
             obs.client_version,
+            obs.client_at,
             obs.user_agent,
-            obs.seen_at,
+            obs.first_at,
+            obs.last_at,
             float(SEEN_WINDOW_SECS),
         )
         if row is None or not row["inserted"]:
             return False
+        # The notice keeps the name the app gave when it first connected. A
+        # later app using the same PAT renames the connection, never the notice.
+        label = row["client_name"] or user_agent_product(row["user_agent"])[0]
         await enqueue_notification_event(
             conn,
             NOTIFICATION_KIND,
             source_key=f"ai_connection:{row['id']}",
             resource_id=row["id"],
             recipient_ids=[key.user_id],
+            payload={"client": label} if label else None,
         )
         return True
 
 
 async def flush_once() -> int:
-    """Fold every pending observation into PostgreSQL. `BackfillRunner` callback.
+    """Write every pending observation to PostgreSQL. `BackfillRunner` callback.
 
-    The pending map is taken whole, so an observation recorded while the write
-    is in flight lands in the next batch. A row whose account or token vanished
-    in between (a revoked PAT) is dropped: there is no connection left to
-    describe. Any other failure merges the unwritten remainder back and is
-    retried on the next tick: a database restart delays rows, never loses them.
+    The pending map moves to the in-flight map, so an observation recorded
+    while the write runs lands in the next batch while its connection keeps
+    its one slot. A connection leaves the in-flight map, and frees its slot,
+    only when its write succeeds or when its account or token vanished in
+    between (a revoked PAT: there is no connection left to describe). Any other
+    failure returns the unwritten remainder to the pending map, into slots it
+    already holds, and is retried on the next tick: a database restart delays
+    rows, never loses them, and never grows the map past its bound.
     """
-    global _flush_failures, _dropped
-    if not _pending:
+    global _flush_failures, _dropped, _flushing
+    if _flushing or not _pending:
         return 0
-    claimed = list(_pending.items())
+    _flushing = True
+    batch = list(_pending.items())
     _pending.clear()
+    _inflight.update(batch)
     written = 0
-    index = 0
     try:
         pool = await get_pool()
         async with pool.acquire() as conn:
-            for index, (key, obs) in enumerate(claimed):
+            for key, obs in batch:
                 try:
                     await _write_one(conn, key, obs)
                 except (asyncpg.ForeignKeyViolationError, asyncpg.CheckViolationError, ValueError):
                     _dropped += 1
-                    continue
-                written += 1
-            index = len(claimed)
+                else:
+                    written += 1
+                _settle(key)
     except asyncio.CancelledError:
         # A shutdown deadline firing mid-write must not leave the claimed
-        # observations nowhere: popped from the map and never written.
-        _requeue(claimed[index:])
+        # observations nowhere: taken from the map and never written.
+        _requeue_inflight()
         raise
     except Exception as e:  # noqa: BLE001 — an environment fault, not a property of the rows
-        _requeue(claimed[index:])
+        unwritten = _requeue_inflight()
         _flush_failures += 1
         if _flush_failures == 1 or _flush_failures % 60 == 0:
             logger.warning(
                 "ai_connections flush failing (%d consecutive; %d requeued): %s",
-                _flush_failures, len(claimed) - index, e,
+                _flush_failures, unwritten, e,
             )
         return written
+    finally:
+        _flushing = False
     _flush_failures = 0
     return written
 
 
-def _requeue(batch: list[tuple[_Key, _Observation]]) -> None:
-    """Return unwritten observations; one recorded meanwhile is newer and wins."""
-    for key, obs in batch:
+def _settle(key: _Key) -> None:
+    """The in-flight observation of ``key`` is done; free its slot if nothing newer waits."""
+    _inflight.pop(key, None)
+    if key not in _pending:
+        _held.discard(key)
+
+
+def _requeue_inflight() -> int:
+    """Return unwritten observations to their own slots; merge any newer one."""
+    count = len(_inflight)
+    for key, obs in _inflight.items():
         newer = _pending.get(key)
         if newer is not None:
             obs.merge(newer)
         _pending[key] = obs
+    _inflight.clear()
+    return count
 
 
 _flusher = BackfillRunner(
@@ -402,9 +492,12 @@ _flusher = BackfillRunner(
 
 def reset() -> None:
     """Drop every pending observation and throttle entry. Startup and tests only."""
-    global _dropped, _flush_failures
+    global _dropped, _flush_failures, _flushing
     _pending.clear()
+    _inflight.clear()
+    _held.clear()
     _throttle.clear()
+    _flushing = False
     _dropped = 0
     _flush_failures = 0
 
@@ -421,7 +514,7 @@ async def stop() -> None:
     except Exception:  # noqa: BLE001
         logger.warning("ai_connections flusher stop failed", exc_info=True)
     try:
-        if _pending:
+        if _pending and not _flushing:
             await asyncio.wait_for(flush_once(), timeout=budget)
     except Exception:  # noqa: BLE001
         logger.warning(

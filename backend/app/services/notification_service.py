@@ -1,9 +1,10 @@
 """Personal inbox: current ACL, serialized recipient versions, durable delivery."""
 from __future__ import annotations
 
+import json
+
 from app.config import settings
 from app.exceptions import AKBError
-from app.services.ai_connections import user_agent_product
 from app.services.uri_service import doc_uri
 
 # Shared by delivery, list, count, and subscription listing. Content from a
@@ -83,15 +84,29 @@ async def process_work(conn, work):
         if not inserted:
             continue
         version = await conn.fetchval("UPDATE notification_inboxes SET version=version+1 WHERE user_id=$1 RETURNING version", uid)
+        # Account notices keep what they were about when created (the app's
+        # name at its first connection), never a later rename of the source.
+        subject = _payload(work).get("client") if work["kind"].startswith("account.") else None
         # Event-time buckets prevent delayed/retried work extending a group forever.
         group = work["source_key"]
         if work["kind"] == "document.update":
             bucket = int(work["created_at"].timestamp()) // 300
             group = f"document.update:{work['resource_id']}:{bucket}"
-        await conn.execute("""INSERT INTO user_notifications(user_id,kind,vault_id,resource_id,group_key,version)
-            VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(user_id,group_key) DO UPDATE
-            SET updated_at=now(),version=EXCLUDED.version""", uid, work["kind"], work["vault_id"], work["resource_id"], group, version)
+        await conn.execute("""INSERT INTO user_notifications(user_id,kind,vault_id,resource_id,group_key,version,subject_label)
+            VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(user_id,group_key) DO UPDATE
+            SET updated_at=now(),version=EXCLUDED.version""", uid, work["kind"], work["vault_id"], work["resource_id"], group, version,
+            subject[:128] if isinstance(subject, str) and subject else None)
     await conn.execute("UPDATE notification_work SET processed_at=now(),lease_until=NULL WHERE id=$1", work["id"])
+
+
+def _payload(work) -> dict:
+    value = work["payload"]
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, dict) else {}
 
 
 async def cleanup(conn):
@@ -121,11 +136,9 @@ async def list_notifications(conn, uid, state, cursor, limit, category="all"):
     if category not in {"all", "documents", "access"}:
         raise AKBError("Invalid notification category", status_code=400)
     meta = await metadata(conn, uid)
-    rows = await conn.fetch(f"""SELECT n.*,v.name vault,d.path,d.title,({ACCESS}) allowed,
-       ac.client_name ai_client_name,ac.user_agent ai_user_agent
+    rows = await conn.fetch(f"""SELECT n.*,v.name vault,d.path,d.title,({ACCESS}) allowed
        FROM user_notifications n LEFT JOIN vaults v ON v.id=n.vault_id
        LEFT JOIN {document_source()} d ON d.id=n.resource_id
-       LEFT JOIN ai_connections ac ON n.kind='account.ai_connection' AND ac.id=n.resource_id AND ac.user_id=n.user_id
        WHERE n.user_id=$1 AND {visible()} AND ($2::bigint IS NULL OR n.version<$2)
        AND ($3='all' OR n.read_version<n.version)
        AND ($5='all' OR ($5='documents' AND n.kind LIKE 'document.%')
@@ -143,12 +156,10 @@ async def list_notifications(conn, uid, state, cursor, limit, category="all"):
         if row["allowed"] and row["path"] and row["kind"] != "document.delete":
             title = row["title"] or title
             target = {"uri": doc_uri(row["vault"], row["path"]), "vault": row["vault"]}
-        if row["kind"] == "account.ai_connection":
-            # The client names itself; once its connection is removed the
-            # notice keeps only the generic sentence.
-            client = row["ai_client_name"] or user_agent_product(row["ai_user_agent"])[0]
-            if client:
-                title = f"{title}: {client}"
+        if row["kind"] == "account.ai_connection" and row["subject_label"]:
+            # The name stored when the notice was created; a notice created
+            # without one keeps the name-free sentence.
+            title = f"{title}: {row['subject_label']}"
         items.append({"id": str(row["id"]), "kind": row["kind"], "title": title,
             "message": LABELS.get(row["kind"], "Your access changed"),
             "created_at": row["created_at"].isoformat(), "updated_at": row["updated_at"].isoformat(),

@@ -19,7 +19,9 @@ async def enqueue_notification_event(conn, kind, *, source_key: str, vault_id=No
         raise ValueError("Unsupported notification kind")
     if not source_key or len(source_key) > 200:
         raise ValueError("Invalid notification source key")
-    safe = {k: (str(v)[:32] if v is not None else None) for k, v in (payload or {}).items() if k in {"role", "previous_role"}}
+    # Only named, bounded facts travel with a notice, never source content.
+    limits = {"client": 128} if kind == "account.ai_connection" else {"role": 32, "previous_role": 32}
+    safe = {k: (str(v)[:limits[k]] if v is not None else None) for k, v in (payload or {}).items() if k in limits}
     if kind.startswith("document."):
         rows = await conn.fetch("SELECT user_id FROM notification_subscriptions WHERE resource_id=$1 ORDER BY user_id",
                                 uuid.UUID(str(resource_id)) if resource_id else None)

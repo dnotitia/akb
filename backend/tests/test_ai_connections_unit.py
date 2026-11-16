@@ -71,6 +71,12 @@ def _initialize(name: str = "claude-code", version: str | None = "2.1.0") -> dic
     }
 
 
+def _flushed() -> None:
+    """As if every pending observation had just been written successfully."""
+    ai_connections._pending.clear()
+    ai_connections._held.clear()
+
+
 class _Clock:
     def __init__(self) -> None:
         self.now = 1_000.0
@@ -197,7 +203,7 @@ def test_first_request_is_queued_with_its_client_info(clock):
 def test_repeat_requests_inside_the_window_are_not_queued_again(clock):
     user = _pat_user()
     ai_connections.observe(user, body=_initialize(), user_agent="ua/1")
-    ai_connections._pending.clear()  # as if flushed
+    _flushed()
 
     for _ in range(50):
         clock.now += 1
@@ -215,7 +221,7 @@ def test_repeat_requests_inside_the_window_are_not_queued_again(clock):
 def test_a_new_client_version_inside_the_window_is_queued(clock):
     user = _oauth_user()
     ai_connections.observe(user, body=_initialize(version="2.1.0"))
-    ai_connections._pending.clear()
+    _flushed()
     clock.now += 5
     ai_connections.observe(user, body=_initialize(version="2.1.0"))
     assert ai_connections.pending_depth() == 0
@@ -255,7 +261,7 @@ def test_throttle_map_stays_bounded(monkeypatch, clock):
     monkeypatch.setattr(ai_connections, "MAX_THROTTLE", 3)
     for _ in range(10):
         ai_connections.observe(_pat_user(), body=_initialize())
-        ai_connections._pending.clear()
+        _flushed()
         clock.now += 1
     assert len(ai_connections._throttle) <= 3
 
@@ -267,6 +273,175 @@ def test_observe_never_raises(monkeypatch):
     monkeypatch.setattr(ai_connections, "connection_key", broken)
     ai_connections.observe(_pat_user(), body=_initialize())
     assert ai_connections.dropped_count() == 1
+
+
+# ── bounded memory through failures (cap counts in-flight writes) ─────
+
+
+class _FakeConn:
+    def transaction(self):
+        return _NullContext()
+
+
+class _NullContext:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakePool:
+    def acquire(self):
+        conn = _FakeConn()
+
+        class _Acquire:
+            async def __aenter__(self_inner):
+                return conn
+
+            async def __aexit__(self_inner, *exc):
+                return False
+
+        return _Acquire()
+
+
+def _call(user, name="app"):
+    ai_connections.observe(user, body=_initialize(name=name))
+
+
+@pytest.mark.asyncio
+async def test_connections_being_written_keep_their_slots_through_failed_retries(monkeypatch, clock):
+    """Cap 2: A and B are being written while C..F arrive; writes keep failing.
+
+    The distinct connections pending or in flight never exceed the cap, the
+    overflow is counted, and a failed write returns A and B into the slots they
+    already hold instead of on top of the newcomers.
+    """
+    monkeypatch.setattr(ai_connections, "MAX_PENDING", 2)
+    owner = str(uuid.uuid4())
+    a, b, c, d, e, f = (_oauth_user(f"client-{n}", user_id=owner) for n in "abcdef")
+    _call(a, "app-a")
+    _call(b, "app-b")
+    peaks: list[int] = []
+    arrivals = iter([(c, d), (e, f)])
+
+    async def failing_pool():
+        # Requests keep arriving while A and B are claimed by this write.
+        for newcomer in next(arrivals):
+            _call(newcomer)
+        clock.now += ai_connections.SEEN_WINDOW_SECS
+        _call(a, "app-a")  # a repeat of an in-flight connection: same slot
+        peaks.append(ai_connections.pending_depth())
+        raise ConnectionError("database unavailable")
+
+    monkeypatch.setattr(ai_connections, "get_pool", failing_pool)
+    for _ in range(2):
+        assert await ai_connections.flush_once() == 0
+        assert ai_connections.pending_depth() == 2
+        assert {key.client_key for key in ai_connections._pending} == {"client-a", "client-b"}
+        assert ai_connections._inflight == {}
+    assert peaks == [2, 2]
+    assert ai_connections.dropped_count() == 4  # C, D, then E, F
+    assert ai_connections.stats()["pending"] <= ai_connections.MAX_PENDING
+
+    # Recovery: both retained connections are written exactly once.
+    written: list[str] = []
+
+    async def write_one(_conn, key, _obs):
+        written.append(key.client_key)
+        return True
+
+    async def pool():
+        return _FakePool()
+
+    monkeypatch.setattr(ai_connections, "_write_one", write_one)
+    monkeypatch.setattr(ai_connections, "get_pool", pool)
+    assert await ai_connections.flush_once() == 2
+    assert sorted(written) == ["client-a", "client-b"]
+    assert ai_connections.pending_depth() == 0
+
+    # A dropped connection is stored the next time it calls.
+    _call(c)
+    assert ai_connections.pending_depth() == 1
+    assert await ai_connections.flush_once() == 1
+    assert written[-1] == "client-c"
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_fails_part_way_requeues_only_the_unsaved(monkeypatch, clock):
+    monkeypatch.setattr(ai_connections, "MAX_PENDING", 2)
+    owner = str(uuid.uuid4())
+    a, b, c = (_oauth_user(f"client-{n}", user_id=owner) for n in "abc")
+    _call(a)
+    _call(b)
+
+    unreachable = {"client-b"}
+
+    async def write_one(_conn, key, _obs):
+        if key.client_key in unreachable:
+            raise ConnectionError("connection reset")
+        return True
+
+    async def pool():
+        return _FakePool()
+
+    monkeypatch.setattr(ai_connections, "_write_one", write_one)
+    monkeypatch.setattr(ai_connections, "get_pool", pool)
+    assert await ai_connections.flush_once() == 1
+    assert [key.client_key for key in ai_connections._pending] == ["client-b"]
+    # A's slot was freed by its successful write, so one newcomer fits.
+    _call(c)
+    assert ai_connections.pending_depth() == 2
+    assert ai_connections.dropped_count() == 0
+
+
+@pytest.mark.asyncio
+async def test_a_repeat_during_its_own_write_stays_pending_without_a_new_slot(monkeypatch, clock):
+    monkeypatch.setattr(ai_connections, "MAX_PENDING", 1)
+    user = _oauth_user()
+    _call(user, "app")
+
+    async def write_one(_conn, key, _obs):
+        clock.now += ai_connections.SEEN_WINDOW_SECS
+        _call(user, "app")
+        _call(_oauth_user("other"))  # a different connection: no slot left
+        return True
+
+    async def pool():
+        return _FakePool()
+
+    monkeypatch.setattr(ai_connections, "_write_one", write_one)
+    monkeypatch.setattr(ai_connections, "get_pool", pool)
+    assert await ai_connections.flush_once() == 1
+    # The repeat waits for the next write and still holds the one slot.
+    assert ai_connections.pending_depth() == 1
+    assert ai_connections.dropped_count() == 1
+
+
+# ── order-independent folding ──────────────────────────────────
+
+
+def _obs(at, *, name=None, version=None, user_agent=None):
+    return ai_connections._Observation(
+        token_id=None, first_at=at, last_at=at, client_name=name, client_version=version,
+        client_at=at if name else None, user_agent=user_agent,
+    )
+
+
+@pytest.mark.parametrize("order", ["older-first", "newer-first"])
+def test_folding_keeps_earliest_first_latest_last_and_newest_reported_version(order):
+    t0 = datetime(2026, 11, 2, 9, 0, tzinfo=timezone.utc)
+    v1 = _obs(t0, name="app", version="1", user_agent="app/1")
+    v2 = _obs(t0.replace(second=10), name="app", version="2", user_agent="app/2")
+    base, other = (v1, v2) if order == "older-first" else (v2, v1)
+    base.merge(other)
+    assert (base.first_at, base.last_at) == (t0, t0.replace(second=10))
+    assert (base.client_version, base.client_at, base.user_agent) == ("2", t0.replace(second=10), "app/2")
+
+    later_ua_only = _obs(t0.replace(minute=2), user_agent="app/2 (cli)")
+    base.merge(later_ua_only)
+    assert base.last_at == t0.replace(minute=2)
+    assert base.client_version == "2"
 
 
 # ── flush failure handling ─────────────────────────────────────

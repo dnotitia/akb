@@ -42,6 +42,12 @@ async def _token(conn, user_id: uuid.UUID, name: str = "laptop") -> uuid.UUID:
     )
 
 
+def _init(name: str, version: str = "1") -> dict:
+    return {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": name, "version": version}}}
+
+
 def _pat(user_id, token_id) -> AuthenticatedUser:
     return AuthenticatedUser(
         user_id=str(user_id), username="u", email="u@example.invalid", display_name=None,
@@ -61,13 +67,14 @@ def _queue(user, *, at: datetime, name=None, version=None, user_agent=None):
 
     Bypasses the in-process throttle on purpose: these tests are about the
     database throttle, which must hold across replicas that each have their
-    own in-process state.
+    own in-process state. Each call stands for one replica's flush.
     """
     key, token_id = ai_connections.connection_key(user)
     ai_connections._pending[key] = ai_connections._Observation(
-        token_id=token_id, client_name=name, client_version=version,
-        user_agent=user_agent, seen_at=at,
+        token_id=token_id, first_at=at, last_at=at, client_name=name, client_version=version,
+        client_at=at if name is not None else None, user_agent=user_agent,
     )
+    ai_connections._held.add(key)
 
 
 async def _row(conn, user_id):
@@ -184,7 +191,7 @@ async def test_listing_is_per_account_and_falls_back_to_the_user_agent():
         assert [c["client_name"] for c in await ai_connections.list_connections(str(bob))] == ["other-app"]
 
 
-async def test_revoking_a_pat_removes_its_connection_and_keeps_a_generic_notice():
+async def test_revoking_a_pat_removes_its_connection_but_not_its_notice():
     async with _fresh_database() as pool, pool.acquire() as conn:
         alice = await _user(conn, "conn-revoke")
         token = await _token(conn, alice)
@@ -195,7 +202,126 @@ async def test_revoking_a_pat_removes_its_connection_and_keeps_a_generic_notice(
         await conn.execute("DELETE FROM tokens WHERE id=$1", token)
         assert await ai_connections.list_connections(str(alice)) == []
         [item] = (await inbox.list_notifications(conn, alice, "all", None, 20))["items"]
+        assert item["title"] == "A new AI app connected to your account: codex"
+
+
+async def test_a_shared_pat_never_renames_the_first_connection_notice():
+    """A connects, B uses the same PAT, the PAT is revoked: one notice, titled A throughout."""
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        alice = await _user(conn, "conn-shared")
+        token = await _token(conn, alice)
+        shared = _pat(alice, token)
+
+        async def notices():
+            return (await inbox.list_notifications(conn, alice, "all", None, 20))["items"]
+
+        _queue(shared, at=T0, name="app-a", version="1")
+        await ai_connections.flush_once()
+        await _drain_notifications(conn)
+        [first] = await notices()
+        assert first["title"] == "A new AI app connected to your account: app-a"
+
+        _queue(shared, at=T0 + timedelta(minutes=5), name="app-b", version="7")
+        await ai_connections.flush_once()
+        await _drain_notifications(conn)
+        assert [c["client_name"] for c in await ai_connections.list_connections(str(alice))] == ["app-b"]
+        [after_b] = await notices()
+        assert (after_b["id"], after_b["title"]) == (first["id"], first["title"])
+
+        await conn.execute("DELETE FROM tokens WHERE id=$1", token)
+        [after_revoke] = await notices()
+        assert (after_revoke["id"], after_revoke["title"]) == (first["id"], first["title"])
+        assert await conn.fetchval("SELECT count(*) FROM notification_work") == 1
+
+
+async def test_a_notice_created_without_a_name_keeps_the_name_free_title():
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        alice = await _user(conn, "conn-unnamed")
+        _queue(_oauth(alice), at=T0)  # neither clientInfo nor a User-Agent
+        await ai_connections.flush_once()
+        await _drain_notifications(conn)
+        _queue(_oauth(alice), at=T0 + timedelta(minutes=5), name="named-later")
+        await ai_connections.flush_once()
+        [item] = (await inbox.list_notifications(conn, alice, "all", None, 20))["items"]
         assert item["title"] == "A new AI app connected to your account"
+
+
+@pytest.mark.parametrize("newer_first", [False, True])
+async def test_write_order_never_changes_the_recorded_times_or_version(newer_first):
+    """v1 seen at 09:00:00 on one replica, v2 at 09:00:10 on another, written in either order."""
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        alice = await _user(conn, f"conn-order-{int(newer_first)}")
+        token = await _token(conn, alice)
+        user = _pat(alice, token)
+        v1 = dict(at=T0, name="app", version="1", user_agent="app/1")
+        v2 = dict(at=T0 + timedelta(seconds=10), name="app", version="2", user_agent="app/2")
+        for observation in ((v2, v1) if newer_first else (v1, v2)):
+            _queue(user, **observation)
+            await ai_connections.flush_once()
+
+        row = await _row(conn, alice)
+        assert (row["first_seen_at"], row["last_seen_at"]) == (T0, T0 + timedelta(seconds=10))
+        assert (row["client_version"], row["client_seen_at"], row["user_agent"]) == (
+            "2", T0 + timedelta(seconds=10), "app/2",
+        )
+        assert await conn.fetchval("SELECT count(*) FROM notification_work") == 1
+
+        # A later User-Agent-only request moves last seen and keeps v2.
+        _queue(user, at=T0 + timedelta(minutes=2), user_agent="app/2")
+        await ai_connections.flush_once()
+        row = await _row(conn, alice)
+        assert row["last_seen_at"] == T0 + timedelta(minutes=2)
+        assert (row["first_seen_at"], row["client_version"]) == (T0, "2")
+
+
+async def test_a_database_outage_never_grows_the_backlog_and_recovers_exactly_once(monkeypatch):
+    """Cap 2. A and B wait through two failed writes while C..F arrive and are dropped.
+
+    After recovery A and B each have one row and one first-connection notice;
+    C has neither until it calls again, and then exactly one of each.
+    """
+    monkeypatch.setattr(ai_connections, "MAX_PENDING", 2)
+    async with _fresh_database() as pool, pool.acquire() as conn:
+        alice = await _user(conn, "conn-outage")
+        a, b, c, d, e, f = (_oauth(alice, f"client-{n}") for n in "abcdef")
+        ai_connections.observe(a, body=_init("app-a"))
+        ai_connections.observe(b, body=_init("app-b"))
+        arrivals = iter([(c, d), (e, f)])
+        depth_while_writing: list[int] = []
+
+        async def unavailable():
+            for newcomer in next(arrivals):
+                ai_connections.observe(newcomer, body=_init("late"))
+            depth_while_writing.append(ai_connections.pending_depth())
+            raise ConnectionError("database unavailable")
+
+        real_get_pool = ai_connections.get_pool
+        monkeypatch.setattr(ai_connections, "get_pool", unavailable)
+        for _ in range(2):
+            await ai_connections.flush_once()
+            assert ai_connections.pending_depth() <= 2
+        assert depth_while_writing == [2, 2]
+        assert ai_connections.dropped_count() == 4
+
+        monkeypatch.setattr(ai_connections, "get_pool", real_get_pool)
+        assert await ai_connections.flush_once() == 2
+        await _drain_notifications(conn)
+        rows = await conn.fetch("SELECT client_key FROM ai_connections ORDER BY client_key")
+        assert [r["client_key"] for r in rows] == ["client-a", "client-b"]
+        titles = sorted(i["title"] for i in (await inbox.list_notifications(conn, alice, "all", None, 20))["items"])
+        assert titles == [
+            "A new AI app connected to your account: app-a",
+            "A new AI app connected to your account: app-b",
+        ]
+
+        # C calls again after recovery: stored now, with one row and one notice.
+        ai_connections.observe(c, body=_init("app-c"))
+        assert await ai_connections.flush_once() == 1
+        await _drain_notifications(conn)
+        stored_c = await conn.fetchval("SELECT count(*) FROM ai_connections WHERE client_key=$1", "client-c")
+        assert stored_c == 1
+        assert await conn.fetchval("SELECT count(*) FROM notification_work") == 3
+        assert await conn.fetchval("SELECT count(*) FROM user_notifications WHERE user_id=$1", alice) == 3
 
 
 async def test_a_credential_revoked_before_the_flush_is_dropped_not_retried():
