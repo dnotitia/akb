@@ -9,6 +9,8 @@ import { Panel, PanelHeader } from "@/components/ui/panel";
 import { RoleSelect, type MemberLike } from "@/components/role-select";
 import { SkillStatusChip } from "@/components/skill/skill-status-chip";
 import { VaultList, type VaultRow } from "@/components/vault-list";
+import { HomeFirstRunDialog } from "@/components/home-first-run-dialog";
+import type { AuthConfig } from "@/lib/api";
 
 const meta = {
   title: "Components/AKB actions",
@@ -243,5 +245,23 @@ export const VaultDirectoryFavorites: Story = {
     await expect(
       canvas.getByRole("button", { name: new RegExp(`Add ${name} to favorites`, "i") }),
     ).toHaveAttribute("aria-pressed", "false");
+  },
+};
+
+const firstRunSso: AuthConfig = {
+  available: true, schema_version: 2, auth_mode: "sso",
+  local_auth: { enabled: false }, keycloak: { enabled: true, browser_session_ready: true },
+  providers: [{ provider_type: "oidc", alias: "workforce", display_name: "Company SSO", login_url: "/api/v1/auth/sso/workforce/login" }],
+  mcp_oauth: { enabled: true },
+};
+
+export const FirstRunDialogVaultReady: Story = {
+  name: "First-run dialog / first vault ready",
+  render: () => <HomeFirstRunDialog open onOpenChange={() => undefined} authConfig={firstRunSso}
+    vaults={[{ name: "jy-kim-notes" }]} onRefreshVaults={() => undefined} onStarted={() => undefined} />,
+  play: async () => {
+    const dialog = within(await within(document.body).findByRole("dialog", { name: "Your first vault is ready" }));
+    await expect(dialog.getByRole("link", { name: "Open jy-kim-notes" })).toHaveAttribute("href", "/vault/jy-kim-notes");
+    await expect(dialog.getAllByRole("link", { name: /Open in Claude Code/ })).toHaveLength(3);
   },
 };

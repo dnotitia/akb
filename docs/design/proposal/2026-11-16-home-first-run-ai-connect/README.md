@@ -1,4 +1,4 @@
-# Home first-run guide: connect an AI app, then the first Vault
+# Home first-run dialog: connect an AI app, then the first Vault
 
 Status: proposal — implemented; pending review
 Date: 2026-11-16
@@ -16,8 +16,13 @@ for someone who has just signed in.
 ## Decision
 
 When this AKB can describe its sign-in (`/api/v1/auth/config` is available)
-and the verified Vault directory is empty, Home leads with a first-run guide
-above "Your vaults":
+and the verified Vault directory is empty, Home opens a first-run dialog over
+the page the first time that account arrives. Home itself does not change: its
+layout, the "Create your first vault" panel with its orange action, and the
+compact "Connect an AI tool" launcher stay as the accepted Home workspace
+summary design describes them.
+
+The dialog walks through these steps:
 
 1. **Pick an app**: Claude Code, Codex, Claude Desktop, or Other tools.
 2. **Open the app with a prepared setup request.** The guide links to the app
@@ -31,13 +36,28 @@ above "Your vaults":
      (`claude://claude.ai/new?q=…`).
 3. **Approve** the command in the app and, with OAuth, sign in in the browser.
 4. **Ask the app for the first Vault**, again through a prepared request.
-5. When the first Vault appears, the same place shows it with three requests to
+5. When the first Vault appears, the dialog shows it with three requests to
    try next and a link to open the Vault.
 
-"Other tools" opens the existing complete setup guide (`QuickstartDialog`), so
-the floating "Connect an AI tool" launcher is hidden while the guide is shown.
-"Create your first vault" stays below as the browser alternative, with an
-outline button so the guide keeps the view's single orange action.
+The dialog is built from the Connect an AI tool dialog's parts so the two read
+as one product: the same frame (fixed header and footer, scrolling body), the
+compact app choice (`SetupChoice`), numbered `.connection-instruction` rows
+instead of a card per step, and `.connection-inline-help` for the copy
+fallback. The current step's action is the teal primary button.
+
+"Other tools" opens the existing complete setup guide (`QuickstartDialog`).
+"Skip for now" closes the dialog; "Create your first vault" on Home remains the
+browser alternative, and the launcher still opens the complete setup guide.
+
+### When it opens
+
+- Once per account in this browser: closing the dialog (Skip for now, Done,
+  Escape, or opening the Vault) records it, and it does not open by itself
+  again. Reloading before closing it shows it again.
+- Only while the verified directory is empty. An account that already has a
+  Vault never sees it.
+- If the person opened an app from the dialog, the expanded connection
+  invitation is not shown later; they have already connected.
 
 ### The sign-in follows the deployment
 
@@ -90,16 +110,19 @@ same proxy arguments. The complete setup guide therefore also offers
   running it in a real terminal (`script` on macOS and Linux, a new window with
   `Start-Process` on Windows), and asks the person to finish the sign-in within
   the five-minute window.
-- The guide is shown only when the auth config is available. Without it, Home
-  keeps the previous empty state.
+- The dialog opens only when the auth config is available. Without it, Home
+  behaves exactly as before.
+- "Seen" lives in browser storage, so the dialog can open once more on another
+  browser or after site data is cleared. AKB has no server-side first-login
+  record today.
 
 ## Acceptance
 
 - `src/lib/__tests__/ai-app-handoff.test.ts`: links, requests per app and
   credential, sign-in labels, Claude Desktop key-only setup.
-- `src/components/__tests__/home-first-run-connect.test.tsx`: OAuth and key
+- `src/components/__tests__/home-first-run-dialog.test.tsx`: OAuth and key
   flows, in-place key creation and the key-use signal, Vault waiting, the first
-  Vault view, and Other tools.
-- `src/pages/__tests__/home-working-set.test.tsx`: Home leads a new account with
-  the guide when setup is available, and keeps it in the same visit to show the
-  first Vault.
+  Vault view, Other tools, and Skip for now.
+- `src/pages/__tests__/home-working-set.test.tsx`: the dialog opens once over an
+  unchanged Home for a new account, never for an account with Vaults, and stays
+  open in the same visit to show the first Vault.

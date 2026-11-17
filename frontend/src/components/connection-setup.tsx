@@ -29,7 +29,7 @@ function SetupStep({ id, number, title, description, current, sectionRef, childr
 }
 
 /** One labelled choice, without another select box or nested setup branch. */
-function SetupChoice({ label, name, value, options, disabled, onChange, appearance = "segmented" }: {
+export function SetupChoice({ label, name, value, options, disabled, onChange, appearance = "segmented" }: {
   label: string; name: string; value: string;
   options: { value: string; label: string; accessibleName?: string }[];
   disabled: boolean; onChange: (value: string) => void;

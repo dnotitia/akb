@@ -118,6 +118,13 @@ const patCapabilities = http.get(`${API}/auth/tokens/capabilities`, () => HttpRe
   vault_scope_semantics: "write_restriction_sql_read_write",
 }));
 
+// The first-run dialog opens once per account; start each story as a new visit.
+function forgetFirstRunGuide() {
+  try {
+    Object.keys(localStorage).filter(key => key.startsWith("akb.homeFirstRunGuideSeen:")).forEach(key => localStorage.removeItem(key));
+  } catch { /* Browser storage is optional. */ }
+}
+
 export const HomeEmptyWorkspace: Story = {
   name: "Home / empty workspace",
   parameters: {
@@ -131,15 +138,18 @@ export const HomeEmptyWorkspace: Story = {
       ],
     },
   },
+  beforeEach: forgetFirstRunGuide,
   render: () => <AkbRouteTree />,
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    const page = within(document.body);
+    // Home itself is unchanged; the first-run guide opens over it as a dialog.
     await expect(await canvas.findByText("Nothing updated yet")).toBeInTheDocument();
     await expect(await canvas.findByText("Create your first vault")).toBeInTheDocument();
-    await expect(await canvas.findByRole("heading", { name: "Use AKB from your AI app" })).toBeInTheDocument();
-    await expect(await canvas.findByLabelText("Connection key name")).toBeInTheDocument();
-    await expect(await canvas.findByRole("navigation", { name: "Workspace navigation" })).toBeInTheDocument();
-    await expect(canvas.queryByRole("navigation", { name: "Vaults" })).not.toBeInTheDocument();
+    const dialog = within(await page.findByRole("dialog", { name: "Use AKB from your AI app" }));
+    await expect(await dialog.findByLabelText("Connection key name")).toBeInTheDocument();
+    await expect(await canvas.findByRole("navigation", { name: "Workspace navigation", hidden: true })).toBeInTheDocument();
+    await expect(canvas.queryByRole("navigation", { name: "Vaults", hidden: true })).not.toBeInTheDocument();
   },
 };
 
@@ -156,12 +166,12 @@ export const HomeFirstRunSignIn: Story = {
       ],
     },
   },
+  beforeEach: forgetFirstRunGuide,
   render: () => <AkbRouteTree />,
-  play: async ({ canvasElement }) => {
-    const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("heading", { name: "Use AKB from your AI app" })).toBeInTheDocument();
-    await expect(await canvas.findByRole("link", { name: "Open in Claude Code" })).toBeInTheDocument();
-    await expect(canvas.getByRole("heading", { name: "Approve and sign in with Company SSO" })).toBeInTheDocument();
+  play: async () => {
+    const dialog = within(await within(document.body).findByRole("dialog", { name: "Use AKB from your AI app" }));
+    await expect(await dialog.findByRole("link", { name: "Open in Claude Code" })).toBeInTheDocument();
+    await expect(dialog.getByRole("heading", { name: "Approve and sign in with Company SSO" })).toBeInTheDocument();
   },
 };
 

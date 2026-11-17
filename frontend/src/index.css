@@ -1907,6 +1907,12 @@ input:focus-visible + .settings-theme-option { outline: 3px solid var(--color-ri
 .connection-instruction > div { min-width: 0; }
 .connection-instruction h4 { font-weight: 600; color: var(--color-foreground); }
 .connection-instruction p { color: var(--color-foreground-muted); overflow-wrap: anywhere; }
+/* Progress through numbered instructions (Home first-run guide): the current
+   step uses the selected tint, a finished step a quiet success mark, and a
+   later step stays muted until it is reachable. */
+.connection-instruction[data-state="current"] > span { background: var(--color-surface-selected); color: var(--color-surface-selected-foreground); font-weight: 600; }
+.connection-instruction[data-state="done"] > span { background: var(--color-success-soft); color: var(--color-success-soft-foreground); }
+.connection-instruction[data-state="todo"] h4 { color: var(--color-foreground-muted); font-weight: 500; }
 @media (max-width: 639px), (pointer: coarse) {
   .connection-setup button, .connection-setup label:has(input[type=radio]), .connection-inline-help > summary { min-height: 2.75rem; }
   .help-dialog button, .connection-dialog-footer button, .connection-confirmation button { min-height: 2.75rem; }

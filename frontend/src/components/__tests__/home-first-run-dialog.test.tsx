@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
-import { HomeFirstRunConnect } from "@/components/home-first-run-connect";
+import { HomeFirstRunDialog } from "@/components/home-first-run-dialog";
 import { configureAuthTransport, listPATs, setToken, type AuthConfig } from "@/lib/api";
 import { getPatCapabilities, issuePat } from "@/lib/api-pat-issuance";
 
@@ -18,8 +18,8 @@ const sso: AuthConfig = {
 const keyOnly: AuthConfig = { ...sso, mcp_oauth: { enabled: false } };
 
 function renderGuide(config: AuthConfig, vaults: { name: string }[] = []) {
-  const props = { onRefreshVaults: vi.fn(), onStarted: vi.fn(), onDismiss: vi.fn() };
-  const view = render(<MemoryRouter><HomeFirstRunConnect authConfig={config} vaults={vaults} {...props} /></MemoryRouter>);
+  const props = { onRefreshVaults: vi.fn(), onStarted: vi.fn(), onOpenChange: vi.fn() };
+  const view = render(<MemoryRouter><HomeFirstRunDialog open authConfig={config} vaults={vaults} {...props} /></MemoryRouter>);
   return { ...props, view };
 }
 const decoded = (link: HTMLElement) => decodeURIComponent(link.getAttribute("href")!.split(/prompt=|q=/)[1]);
@@ -32,10 +32,10 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-describe("Home first-run AI connection guide", () => {
+describe("Home first-run AI connection dialog", () => {
   it("opens Claude Code with a sign-in setup request and records that the hand-off started", async () => {
     const { onStarted } = renderGuide(sso);
-    expect(screen.getByRole("heading", { name: "Use AKB from your AI app" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Use AKB from your AI app" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: /Claude Code/ })).toBeChecked();
     expect(screen.queryByLabelText("Connection key name")).toBeNull();
     const open = screen.getByRole("link", { name: "Open in Claude Code" });
@@ -86,20 +86,26 @@ describe("Home first-run AI connection guide", () => {
     const { onRefreshVaults, onStarted } = renderGuide(sso);
     fireEvent.click(screen.getByRole("link", { name: "Open the vault request" }));
     expect(onStarted).toHaveBeenCalled();
-    expect(await screen.findByText("This page updates when your first vault appears.")).toBeInTheDocument();
+    expect(await screen.findByText("This guide updates when your first vault appears.")).toBeInTheDocument();
     fireEvent(window, new Event("focus"));
     expect(onRefreshVaults).toHaveBeenCalled();
   });
 
   it("shows the first vault and requests to try next", async () => {
-    const { onDismiss } = renderGuide(sso, [{ name: "home-user-notes" }]);
-    expect(screen.getByRole("heading", { name: "Your first vault is ready" })).toBeInTheDocument();
+    const { onOpenChange } = renderGuide(sso, [{ name: "home-user-notes" }]);
+    expect(screen.getByRole("dialog", { name: "Your first vault is ready" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open home-user-notes" })).toHaveAttribute("href", "/vault/home-user-notes");
     const tries = screen.getAllByRole("link", { name: /Open in Claude Code/ });
     expect(tries).toHaveLength(3);
     expect(decoded(tries[2])).toContain("home-user-notes");
     await userEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(onDismiss).toHaveBeenCalled();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("can be skipped", async () => {
+    const { onOpenChange } = renderGuide(sso);
+    await userEvent.click(screen.getByRole("button", { name: "Skip for now" }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
   it("sends other tools to the full setup guide", async () => {

@@ -4,26 +4,9 @@ import { ArrowRight, ArrowUpRight, PlugZap, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { QuickstartDialog } from "@/components/quickstart-dialog";
 import { useModalOpen } from "@/lib/modal-visibility";
+import { connectionInvitationSeen as wasSeen, connectionInvitationStorageKeys, rememberConnectionInvitationSeen as remember } from "@/lib/home-guide-seen";
 
-const SEEN_KEY = "akb.homeConnectionInvitationSeen";
-const LEGACY_KEY = "akb.homeConnectionGuideDismissed";
-const seenInSession = new Set<string>();
 const DESKTOP_QUERY = "(min-width: 1024px) and (min-height: 600px)";
-
-function wasSeen(userId: string | null) {
-  if (!userId) return true;
-  if (seenInSession.has(userId)) return true;
-  try {
-    return localStorage.getItem(`${SEEN_KEY}:${userId}`) === "1"
-      || localStorage.getItem(`${LEGACY_KEY}:${userId}`) === "1";
-  } catch { return false; }
-}
-
-function remember(userId: string | null) {
-  if (!userId) return;
-  seenInSession.add(userId);
-  try { localStorage.setItem(`${SEEN_KEY}:${userId}`, "1"); } catch { /* Browser storage is optional. */ }
-}
 
 interface HomeConnectionInvitationProps {
   userId: string | null;
@@ -64,7 +47,7 @@ function ConnectionInvitation({ userId, eligible, oauthEnabled, onTokenCreated }
 
   useEffect(() => {
     const sync = (event: StorageEvent) => {
-      if (event.newValue === "1" && (event.key === `${SEEN_KEY}:${userId}` || event.key === `${LEGACY_KEY}:${userId}`)) {
+      if (event.newValue === "1" && event.key !== null && connectionInvitationStorageKeys(userId).includes(event.key)) {
         setMinimized(true);
       }
     };
