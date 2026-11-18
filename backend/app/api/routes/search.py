@@ -106,10 +106,6 @@ async def grep_documents(
     include_text_files: bool | None = Query(
         None, description="Native mode: include admitted searchable text Files; omitted means Documents only.",
     ),
-    measurement_include_text_files: bool | None = Query(
-        None, description="Deprecated alias for include_text_files; conflicting values are rejected.",
-        deprecated=True,
-    ),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     response = await search_service.grep(
@@ -117,7 +113,6 @@ async def grep_documents(
         regex=regex, case_sensitive=case_sensitive, limit=limit,
         count_only=count_only, files_with_matches=files_with_matches,
         include_text_files=include_text_files,
-        measurement_include_text_files=measurement_include_text_files,
         user_id=user.user_id,
         doc_types=doc_types, tags=tags, include_archived=include_archived,
         archive_scope=archive_scope,

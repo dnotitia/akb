@@ -14,25 +14,11 @@ settings.git_storage_path = tempfile.mkdtemp(prefix="akb-grep-contract-")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("canonical,alias", [(True, False), (False, True)])
-async def test_alias_conflict_before_storage(monkeypatch, canonical, alias):
-    import app.services.search_service as module
-    pool = AsyncMock(side_effect=AssertionError("must not access storage"))
-    monkeypatch.setattr(module, "get_pool", pool)
-    with pytest.raises(ValidationError, match="conflicts"):
-        await module.SearchService().grep("x", include_text_files=canonical,
-                                         measurement_include_text_files=alias)
-    pool.assert_not_called()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("arguments,files,resource_output", [
     ({}, False, False), ({"include_text_files": True}, True, True),
-    ({"measurement_include_text_files": True}, True, False),
-    ({"include_text_files": True, "measurement_include_text_files": True}, True, True),
     ({"include_text_files": False}, False, False),
 ])
-async def test_native_alias_dispatch(monkeypatch, arguments, files, resource_output):
+async def test_native_text_file_dispatch(monkeypatch, arguments, files, resource_output):
     import app.services.search_service as module
     from app.services.m1_native_grep_service import M1NativeGrepService
     monkeypatch.setattr(settings, "document_revision_backend", "postgres_native")
@@ -42,6 +28,13 @@ async def test_native_alias_dispatch(monkeypatch, arguments, files, resource_out
     await module.SearchService().grep("x", user_id=str(uuid.uuid4()), **arguments)
     assert native.call_args.kwargs["include_text_files"] is files
     assert native.call_args.kwargs["resource_output"] is resource_output
+
+
+@pytest.mark.asyncio
+async def test_removed_alias_is_not_a_service_argument():
+    import app.services.search_service as module
+    with pytest.raises(TypeError):
+        await module.SearchService().grep("x", measurement_include_text_files=True)
 
 
 @pytest.mark.asyncio
@@ -70,7 +63,6 @@ async def test_mcp_filters_and_write_acl(monkeypatch):
     ]
     for key, value in filters.items():
         assert grep.call_args.kwargs[key] == value
-    assert grep.call_args.kwargs["measurement_include_text_files"] is None
     grep.reset_mock()
     check.side_effect = [None, PermissionError("denied")]
     with pytest.raises(PermissionError):
@@ -105,8 +97,7 @@ def test_rest_dispatch_and_limit(monkeypatch):
         ])
         assert response.status_code == 200, response.text
         for key, value in dict(vault=["a", "b"], doc_types=["note"], tags=["todo"],
-                               archive_scope="unarchived", include_text_files=True,
-                               measurement_include_text_files=None).items():
+                               archive_scope="unarchived", include_text_files=True).items():
             assert grep.call_args.kwargs[key] == value
         grep.reset_mock()
         assert client.get("/grep", params={"q": "x", "limit": 51}).status_code == 422

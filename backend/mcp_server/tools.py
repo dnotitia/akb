@@ -697,10 +697,6 @@ TOOLS = [
                         "native measurement backend is active."
                     ),
                 },
-                "measurement_include_text_files": {
-                    "type": "boolean",
-                    "description": "Native mode: deprecated alias for include_text_files. If both are supplied they must agree.",
-                },
             },
             "required": ["pattern"],
         },

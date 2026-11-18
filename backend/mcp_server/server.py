@@ -927,9 +927,6 @@ async def _handle_grep(args: dict, uid: str, user: _MCPUser) -> dict:
         count_only=args.get("count_only", False),
         files_with_matches=args.get("files_with_matches", False),
         include_text_files=args.get("include_text_files"),
-        measurement_include_text_files=args.get(
-            "measurement_include_text_files", None if "include_text_files" in args else False,
-        ),
         doc_types=args.get("doc_types"),
         tags=args.get("tags"),
         include_archived=args.get("include_archived", True),
