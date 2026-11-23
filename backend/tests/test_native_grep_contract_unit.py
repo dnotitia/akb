@@ -56,7 +56,7 @@ async def test_mcp_filters_and_write_acl(monkeypatch):
     monkeypatch.setattr(module.search_service, "grep", grep)
     user = module._MCPUser(user_id="u", username="alice")
     filters = dict(vault=["a", "b"], doc_types=["note"], tags=["todo"],
-                   include_archived=False, archive_scope="unarchived", include_text_files=False)
+                   archive_scope="unarchived", include_text_files=False)
     await module._handle_grep({"pattern": "x", "replace": "y", **filters}, "u", user)
     assert [(c.args[1], c.kwargs["required_role"]) for c in check.call_args_list] == [
         ("a", "writer"), ("b", "writer"),
@@ -128,4 +128,5 @@ def test_mcp_schema_accepts_vault_lists_and_exposes_filters():
     tool = next(tool for tool in TOOLS if tool.name == "akb_grep")
     validate({"pattern": "x", "vault": ["a", "b"], "include_text_files": True,
               "doc_types": ["note"], "tags": ["todo"], "archive_scope": "archived"}, tool.input_schema)
-    assert tool.input_schema["properties"]["include_archived"]["default"] is True
+    assert "include_archived" not in tool.input_schema["properties"]
+    assert tool.input_schema["properties"]["archive_scope"]["default"] == "all"

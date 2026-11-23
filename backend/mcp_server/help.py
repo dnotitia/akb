@@ -140,7 +140,7 @@ Use a custom value when none fit (e.g. an OKF concept type).
 
 ## Document Status
 `draft` (default) → `active` → `archived`. Soft lifecycle signal; `archived`
-docs are excluded from default search/browse (pass `include_archived` to
+docs are excluded from default search/browse (pass `archive_scope="all"` to
 include them). Set on create with `akb_put(status=...)` or change later with
 `akb_update`.
 
@@ -870,8 +870,7 @@ Each item includes its `uri` for use with akb_link, akb_relations, etc.
 | content_type | | all (default), collections, documents, tables, files, or resources. Resources lists documents, tables and files without collection rows. |
 | name_query | | Literal case-insensitive name/path substring, up to 200 characters. Uses cursor paging, as do resources and collections. Default page size is 100. |
 | filter | | Filter the returned list or page by name/path. Choose filter or name_query. |
-| archive_scope | | unarchived, archived, or all. Overrides include_archived. Archived scope excludes files and tables. Collection navigation depends on content_type. |
-| include_archived | | Include archived documents when true (default false). |
+| archive_scope | | unarchived (default), archived, or all. Archived scope excludes files and tables. Collection navigation depends on content_type. |
 | page_size | | Opt into identity-bounded pages (1–200); do not combine with legacy limit/offset |
 | cursor | | Previous next_cursor for the same Vault, collection, depth, kind, archive scope and name query |
 
@@ -913,8 +912,7 @@ Combines vector similarity (meaning) with keyword matching.
 | doc_types | | Match documents of any listed type. An empty list adds no restriction. |
 | source_type | | Restrict the resource kind to `document`, `file`, or `table`. |
 | time_range | | Requires `source_type="document"`. Select `field` (`created_at` or `updated_at`) and supply at least one of `gte` (inclusive) or `lt` (exclusive). Use RFC 3339 timestamps with a UTC offset and up to six fractional digits. |
-| archive_scope | | `unarchived`, `archived`, or `all`. An explicit scope overrides `include_archived`. Archived-only searches return documents. |
-| include_archived | | Include archived documents when true (default false). |
+| archive_scope | | `unarchived` (default), `archived`, or `all`. Archived-only searches return documents. |
 | source_uris | | Restrict candidates to these resource URIs. Omit or pass an empty list for the usual search scope. |
 | tags | | Filter by tags |
 | limit | | Max results (default 10, max 50) |

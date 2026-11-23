@@ -63,9 +63,27 @@ async def test_archive_scope_alone_preserves_legacy_pagination(browse):
     args = {"vault": "v", "filter": "item", "limit": 1, "offset": 0}
     legacy = await server._handle_browse(args, "reader", None)
     browse.assert_awaited_once_with(
-        "v", collection=None, depth=1, content_type="all", include_hashes=False, include_archived=False,
+        "v", collection=None, depth=1, content_type="all", include_hashes=False,
     )
     explicit = await server._handle_browse({**args, "archive_scope": "unarchived"}, "reader", None)
     assert explicit == legacy and explicit["total"] == explicit["returned"] == 1
     assert browse.await_args.kwargs["archive_scope"] == "unarchived"
     assert "page_size" not in browse.await_args.kwargs
+
+
+def test_include_archived_is_gone_and_each_default_scope_stays():
+    """MCP exposes only archive_scope; the omitted-scope default lives in each service."""
+    import inspect
+    from app.services.search_filters import resolve_archive_scope
+    for tool in ("akb_browse", "akb_search", "akb_grep"):
+        assert "include_archived" not in server._TOOL_ARG_NAMES[tool]
+        assert "archive_scope" in server._TOOL_ARG_NAMES[tool]
+    assert "include_archived" in server._TOOL_ARG_NAMES["akb_list_vaults"]  # archived vaults, a different switch
+    defaults = {
+        name: inspect.signature(method).parameters["include_archived"].default
+        for name, method in (("browse", server.doc_service.browse), ("search", server.search_service.search),
+                             ("grep", server.search_service.grep))
+    }
+    assert {name: resolve_archive_scope(None, value) for name, value in defaults.items()} == {
+        "browse": "unarchived", "search": "unarchived", "grep": "all",
+    }

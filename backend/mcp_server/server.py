@@ -848,7 +848,6 @@ async def _handle_browse(args: dict, uid: str, user: _MCPUser) -> dict:
         depth=args.get("depth", 1),
         content_type=content_type,
         include_hashes=args.get("include_hashes", False),
-        include_archived=args.get("include_archived", False),
         **filters,
         **({"page_size": args.get("page_size", 100), "cursor": args.get("cursor")} if paged else {}),
     )
@@ -887,7 +886,6 @@ async def _handle_search(args: dict, uid: str, user: _MCPUser) -> dict:
         tags=args.get("tags"),
         limit=args.get("limit", 10),
         user_id=uid,
-        include_archived=args.get("include_archived", False),
         source_uris=args.get("source_uris"),
         **filters,
     )
@@ -929,7 +927,6 @@ async def _handle_grep(args: dict, uid: str, user: _MCPUser) -> dict:
         include_text_files=args.get("include_text_files"),
         doc_types=args.get("doc_types"),
         tags=args.get("tags"),
-        include_archived=args.get("include_archived", True),
         archive_scope=args.get("archive_scope"),
     )
     return result

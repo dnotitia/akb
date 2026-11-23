@@ -116,7 +116,7 @@ akb_history(uri="<decision uri>")     # how the note changed
 Search combines semantic and keyword matching, so both a description of the
 problem and an exact library name find the note. Archived notes, including
 replaced decisions, are hidden from search by default, so the current decision
-comes back first. Pass `include_archived=true` to see the older ones.
+comes back first. Pass `archive_scope="all"` to see the older ones.
 
 ## Automatic capture or hand curation
 
