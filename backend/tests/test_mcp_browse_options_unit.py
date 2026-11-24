@@ -87,3 +87,13 @@ def test_include_archived_is_gone_and_each_default_scope_stays():
     assert {name: resolve_archive_scope(None, value) for name, value in defaults.items()} == {
         "browse": "unarchived", "search": "unarchived", "grep": "all",
     }
+
+
+@pytest.mark.asyncio
+async def test_offset_jumps_to_a_position_in_the_legacy_listing(browse):
+    items = [BrowseItem(type="document", uri=f"akb://v/doc/{n}.md", name=str(n), path=f"{n}.md") for n in range(3)]
+    browse.return_value = BrowseResponse(vault="v", path="", items=items)
+    response = await server._handle_browse({"vault": "v", "limit": 1, "offset": 2}, "reader", None)
+    assert [it["name"] for it in response["items"]] == ["2"]
+    assert response["total"] == 3 and response["returned"] == 1
+    assert "offset" in server._TOOL_ARG_NAMES["akb_browse"]
