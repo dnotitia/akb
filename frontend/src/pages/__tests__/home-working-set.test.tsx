@@ -75,13 +75,15 @@ function TestLayout() {
   );
 }
 
-function renderPage() {
+function renderPage(path = "/") {
   return render(
     <QueryClientProvider client={new QueryClient()}>
-    <MemoryRouter initialEntries={["/"]}>
+    <MemoryRouter initialEntries={[path]}>
       <Routes>
         <Route element={<TestLayout />}>
           <Route path="/" element={<HomePage />} />
+          {/* The Settings route renders Home behind its dialog. */}
+          <Route path="/settings" element={<HomePage />} />
         </Route>
       </Routes>
     </MemoryRouter>
@@ -298,8 +300,8 @@ describe("Home working set", () => {
     listPATsMock.mockResolvedValue({ tokens: [] });
     const view = renderPage();
 
-    const dialog = await screen.findByRole("dialog", { name: "Use AKB from your AI app" });
-    expect(within(dialog).getByRole("link", { name: "Open in Claude Code" })).toBeInTheDocument();
+    const dialog = await screen.findByRole("dialog", { name: "Connect an AI tool" });
+    expect(within(dialog).getByRole("link", { name: "Open Claude Code" })).toBeInTheDocument();
     // Home underneath keeps its own first-run panel, orange action and launcher.
     expect(screen.getByRole("button", { name: "Create a vault", hidden: true })).toHaveClass("bg-accent-strong");
     // The launcher stays mounted; it only steps aside while a dialog is open.
@@ -313,6 +315,25 @@ describe("Home working set", () => {
     renderPage();
     expect(await screen.findByRole("button", { name: "Create a vault" })).toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    // Closed is not gone: the empty vault panel reopens the same guide.
+    await userEvent.click(screen.getByRole("button", { name: "ask your AI app to create it" }));
+    const reopened = await screen.findByRole("dialog", { name: "Connect an AI tool" });
+    expect(within(reopened).getByRole("link", { name: "Open Claude Code" })).toBeInTheDocument();
+    expect(within(reopened).getByRole("button", { name: "Close" })).toBeInTheDocument();
+  });
+
+  it("does not open the AI app guide by itself behind Settings", async () => {
+    getAuthConfigMock.mockResolvedValue({
+      available: true, schema_version: 2, auth_mode: "sso",
+      local_auth: { enabled: false }, keycloak: { enabled: true, browser_session_ready: true },
+      providers: [], mcp_oauth: { enabled: true },
+    });
+    listVaultsMock.mockResolvedValue({ vaults: [] });
+    listPATsMock.mockResolvedValue({ tokens: [] });
+    renderPage("/settings");
+    expect(await screen.findByRole("button", { name: "Create a vault" })).toBeInTheDocument();
+    await waitFor(() => expect(getAuthConfigMock).toHaveBeenCalled());
+    expect(screen.queryByRole("dialog", { name: "Connect an AI tool" })).not.toBeInTheDocument();
   });
 
   it("does not open the AI app guide when the account already has vaults", async () => {
@@ -324,7 +345,7 @@ describe("Home working set", () => {
     renderPage();
     expect(await screen.findByRole("heading", { name: "Your vaults" })).toBeInTheDocument();
     await waitFor(() => expect(getAuthConfigMock).toHaveBeenCalled());
-    expect(screen.queryByRole("dialog", { name: "Use AKB from your AI app" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Connect an AI tool" })).not.toBeInTheDocument();
   });
 
   it("keeps the dialog open in this visit to show the first vault once it appears", async () => {
@@ -337,11 +358,17 @@ describe("Home working set", () => {
     listPATsMock.mockResolvedValue({ tokens: [] });
     renderPage();
 
-    fireEvent.click(await screen.findByRole("link", { name: "Open the vault request" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Open Claude Code" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Create my first vault" }));
+    // The guide re-reads the vault directory only once it is waiting for the vault.
+    await screen.findByText("Press Send. This updates when your vault appears.");
+    const summaryReads = vi.mocked(getWorkspaceSummary).mock.calls.length;
     listVaultsMock.mockResolvedValue({ vaults: [{ id: "v-new", name: "home-user-notes", role: "owner", status: "active" }] });
     fireEvent(window, new Event("focus"));
 
     const dialog = await screen.findByRole("dialog", { name: "Your first vault is ready" });
+    // The summary count is refreshed once the first vault appears, not left at zero.
+    await waitFor(() => expect(vi.mocked(getWorkspaceSummary).mock.calls.length).toBeGreaterThan(summaryReads));
     expect(within(dialog).getByRole("link", { name: "Open home-user-notes" })).toHaveAttribute("href", "/vault/home-user-notes");
     // Having connected from the guide, the separate invitation never expands for this account.
     expect(localStorage.getItem("akb.homeConnectionInvitationSeen:user-home")).toBe("1");

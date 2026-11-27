@@ -8,7 +8,7 @@ import { Alert } from "@/components/ui/alert";
 import { LoadingState } from "@/components/ui/loading-state";
 import { RelativeTime } from "@/components/ui/relative-time";
 import { HomeConnectionInvitation } from "@/components/home-connection-invitation";
-import { HomeFirstRunDialog } from "@/components/home-first-run-dialog";
+import { QuickstartDialog } from "@/components/quickstart-dialog";
 import { HomeWorkspaceSummary } from "@/components/home-workspace-summary";
 import { VaultCreateDialog } from "@/components/vault-create-dialog";
 import { HomeRecentUpdates } from "@/components/home-recent-updates";
@@ -44,6 +44,8 @@ function HomeWorkspace({ userId, accessChecking, accessRevision }: { userId: str
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
   const [firstRunOpen, setFirstRunOpen] = useState(false);
   const [firstRunStarted, setFirstRunStarted] = useState(false);
+  const [connectOpen, setConnectOpen] = useState(false);
+  const connectTrigger = useRef<HTMLButtonElement | null>(null);
   const firstRunOffered = useRef(false);
   const [createOpen, setCreateOpen] = useState(false);
   const createTrigger = useRef<HTMLButtonElement | null>(null);
@@ -114,17 +116,32 @@ function HomeWorkspace({ userId, accessChecking, accessRevision }: { userId: str
   const noVaults = !loading && !error && vaults.length === 0;
   const verifyingDirectory = accessChecking || loading;
 
-  // A new account with no vaults gets the AI connection guide once, as a dialog
-  // over Home. Home's own layout and actions stay as they are underneath.
+  // A new account with no vaults gets Connect an AI tool once, opened by itself
+  // over Home. Home's own layout and actions stay as they are underneath, and
+  // the launcher and the empty vault panel reopen the same dialog later.
+  // Only on Home itself: /settings renders Home behind the Settings dialog.
+  const onHomeRoute = location.pathname === "/";
   useEffect(() => {
-    if (firstRunOffered.current || !authConfig?.available || verifyingDirectory || error || !noVaults) return;
+    if (firstRunOffered.current || !onHomeRoute || !authConfig?.available || verifyingDirectory || error || !noVaults) return;
     firstRunOffered.current = true;
     if (!firstRunGuideSeen(userId)) setFirstRunOpen(true);
-  }, [authConfig, verifyingDirectory, error, noVaults, userId]);
+  }, [onHomeRoute, authConfig, verifyingDirectory, error, noVaults, userId]);
 
-  function closeFirstRun(open: boolean) {
-    setFirstRunOpen(open);
-    if (!open) rememberFirstRunGuideSeen(userId);
+  // While the guide waits it re-reads only the directory. When the first vault
+  // appears there, refresh the summary once so its count is not left at zero.
+  const firstVaultCounted = useRef(false);
+  const hasVaults = vaults.length > 0;
+  useEffect(() => {
+    if (!firstRunStarted || !hasVaults || firstVaultCounted.current) return;
+    firstVaultCounted.current = true;
+    setSummaryRevision(revision => revision + 1);
+  }, [firstRunStarted, hasVaults]);
+
+  function closeConnect(open: boolean) {
+    if (open) return;
+    if (firstRunOpen) rememberFirstRunGuideSeen(userId);
+    setFirstRunOpen(false);
+    setConnectOpen(false);
   }
 
   function startFirstRun() {
@@ -156,6 +173,7 @@ function HomeWorkspace({ userId, accessChecking, accessRevision }: { userId: str
         <h3 className="text-lg font-semibold">Create your first vault</h3>
         <p className="mt-2 max-w-xl text-sm leading-relaxed text-foreground-muted">A vault keeps related documents, tables, and files together. You can invite your team after creating it.</p>
         <Button ref={createTrigger} variant="accent" className="mt-5" onClick={() => setCreateOpen(true)}><Plus className="h-4 w-4" aria-hidden />Create a vault</Button>
+        {authConfig?.available && <p className="mt-4 text-sm text-foreground-muted">Or <button ref={connectTrigger} type="button" className="text-link underline-offset-4 hover:underline" onClick={() => setConnectOpen(true)} aria-haspopup="dialog">ask your AI app to create it</button>.</p>}
         <p className="mt-4 text-sm text-foreground-muted">Joining an existing team? Ask a vault owner to invite you.</p>
       </Panel> : <>
         {error && <Alert className="mb-4">Could not refresh your vaults. <Button variant="link" onClick={refreshVaults}>Retry</Button></Alert>}
@@ -170,11 +188,11 @@ function HomeWorkspace({ userId, accessChecking, accessRevision }: { userId: str
       <section className="min-w-0" aria-label="Watched document updates"><HomeRecentUpdates scope="watching" /></section>
     </div>
 
-    <HomeConnectionInvitation userId={userId} eligible={connection === "unused" && setupAvailable && !firstRunStarted && !verifyingDirectory && !error && vaults.length > 0} oauthEnabled={oauthEnabled} onTokenCreated={() => setConnection("used")} />
+    <HomeConnectionInvitation userId={userId} eligible={connection === "unused" && setupAvailable && !firstRunStarted && !verifyingDirectory && !error && vaults.length > 0} oauthEnabled={oauthEnabled} authConfig={authConfig} onStarted={startFirstRun} onTokenCreated={() => setConnection("used")} />
     <VaultCreateDialog open={createOpen} onOpenChange={setCreateOpen} returnFocusRef={createTrigger}
       onCreated={name => navigate(`/vault/${encodeURIComponent(name)}`)} onOpenExisting={name => navigate(`/vault/${encodeURIComponent(name)}`)} />
-    {authConfig && <HomeFirstRunDialog open={firstRunOpen} onOpenChange={closeFirstRun} authConfig={authConfig} vaults={vaults}
-      onRefreshVaults={() => { void directory.refetch(); }} onStarted={startFirstRun} />}
+    <QuickstartDialog open={firstRunOpen || connectOpen} onOpenChange={closeConnect} authConfig={authConfig} mcpOauthEnabled={oauthEnabled}
+      firstRun={firstRunOpen} onStarted={startFirstRun} onTokenCreated={() => setConnection("used")} returnFocusRef={connectTrigger} />
   </div></>;
 }
 

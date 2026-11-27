@@ -9,7 +9,7 @@ import { Panel, PanelHeader } from "@/components/ui/panel";
 import { RoleSelect, type MemberLike } from "@/components/role-select";
 import { SkillStatusChip } from "@/components/skill/skill-status-chip";
 import { VaultList, type VaultRow } from "@/components/vault-list";
-import { HomeFirstRunDialog } from "@/components/home-first-run-dialog";
+import { QuickstartDialog } from "@/components/quickstart-dialog";
 import type { AuthConfig } from "@/lib/api";
 
 const meta = {
@@ -255,13 +255,12 @@ const firstRunSso: AuthConfig = {
   mcp_oauth: { enabled: true },
 };
 
-export const FirstRunDialogVaultReady: Story = {
-  name: "First-run dialog / first vault ready",
-  render: () => <HomeFirstRunDialog open onOpenChange={() => undefined} authConfig={firstRunSso}
-    vaults={[{ name: "jy-kim-notes" }]} onRefreshVaults={() => undefined} onStarted={() => undefined} />,
+export const ConnectAiToolQuickGuide: Story = {
+  name: "Connect an AI tool / quick guide with SSO",
+  render: () => <QuickstartDialog open onOpenChange={() => undefined} authConfig={firstRunSso} mcpOauthEnabled />,
   play: async () => {
-    const dialog = within(await within(document.body).findByRole("dialog", { name: "Your first vault is ready" }));
-    await expect(dialog.getByRole("link", { name: "Open jy-kim-notes" })).toHaveAttribute("href", "/vault/jy-kim-notes");
-    await expect(dialog.getAllByRole("link", { name: /Open in Claude Code/ })).toHaveLength(3);
+    const dialog = within(await within(document.body).findByRole("dialog", { name: "Connect an AI tool" }));
+    await expect(dialog.getByRole("link", { name: "Open Claude Code" })).toBeInTheDocument();
+    await expect(dialog.getByText("Press Send in Claude Code, then sign in with Company SSO within 5 minutes.")).toBeInTheDocument();
   },
 };

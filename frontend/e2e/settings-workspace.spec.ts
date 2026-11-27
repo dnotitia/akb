@@ -8,6 +8,9 @@ for (const width of [375, 767, 768, 874, 1024, 1440, 2560]) {
     await page.addInitScript(() => {
       localStorage.setItem("akb_token", "settings-fixture");
       localStorage.setItem("akb_theme", "light");
+      // Closing Settings lands on an empty Home; keep its one automatic
+      // Connect an AI tool opening out of this Settings test.
+      localStorage.setItem("akb.homeFirstRunGuideSeen:settings-user", "1");
     });
     await page.route("**/api/v1/**", route => {
       const path = new URL(route.request().url()).pathname;

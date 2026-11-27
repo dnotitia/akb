@@ -146,8 +146,8 @@ export const HomeEmptyWorkspace: Story = {
     // Home itself is unchanged; the first-run guide opens over it as a dialog.
     await expect(await canvas.findByText("Nothing updated yet")).toBeInTheDocument();
     await expect(await canvas.findByText("Create your first vault")).toBeInTheDocument();
-    const dialog = within(await page.findByRole("dialog", { name: "Use AKB from your AI app" }));
-    await expect(await dialog.findByLabelText("Connection key name")).toBeInTheDocument();
+    const dialog = within(await page.findByRole("dialog", { name: "Connect an AI tool" }));
+    await expect(await dialog.findByRole("button", { name: "Create a 30-day key" })).toBeInTheDocument();
     await expect(await canvas.findByRole("navigation", { name: "Workspace navigation", hidden: true })).toBeInTheDocument();
     await expect(canvas.queryByRole("navigation", { name: "Vaults", hidden: true })).not.toBeInTheDocument();
   },
@@ -169,9 +169,9 @@ export const HomeFirstRunSignIn: Story = {
   beforeEach: forgetFirstRunGuide,
   render: () => <AkbRouteTree />,
   play: async () => {
-    const dialog = within(await within(document.body).findByRole("dialog", { name: "Use AKB from your AI app" }));
-    await expect(await dialog.findByRole("link", { name: "Open in Claude Code" })).toBeInTheDocument();
-    await expect(dialog.getByRole("heading", { name: "Approve and sign in with Company SSO" })).toBeInTheDocument();
+    const dialog = within(await within(document.body).findByRole("dialog", { name: "Connect an AI tool" }));
+    await expect(await dialog.findByRole("link", { name: "Open Claude Code" })).toBeInTheDocument();
+    await expect(dialog.getByText("Press Send in Claude Code, then sign in with Company SSO within 5 minutes.")).toBeInTheDocument();
   },
 };
 

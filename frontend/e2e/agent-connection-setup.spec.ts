@@ -1,15 +1,24 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 
 test.skip(process.env.AKB_FE_E2E_MODE === "mock", "Uses isolated HTTP fixtures.");
 const userId = "00000000-0000-0000-0000-000000000001";
 const tokenId = "00000000-0000-0000-0000-000000000002";
 
+/** Connect an AI tool opens on the quick guide; Other tools leads to the complete setup. */
+async function openCompleteSetup(modal: Locator) {
+  await modal.getByRole("radio", { name: "Other tools", exact: true }).locator("..").click();
+  await modal.getByRole("button", { name: "Set up another tool", exact: true }).click();
+}
+
 async function setup(page: Page, { oauth = false, dark = false } = {}) {
   let creations = 0;
-  await page.addInitScript(({ dark }) => {
+  await page.addInitScript(({ dark, userId }) => {
     localStorage.setItem("akb_token", "connection-layout-fixture");
     localStorage.setItem("akb_theme", dark ? "dark" : "light");
-  }, { dark });
+    // This fixture has no vaults; skip the guide's one automatic opening so
+    // each test starts from the launcher.
+    localStorage.setItem(`akb.homeFirstRunGuideSeen:${userId}`, "1");
+  }, { dark, userId });
   await page.route("**/health/**", route => route.fulfill({ json: {} }));
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
@@ -33,6 +42,7 @@ for (const width of [1440, 375]) for (const oauth of [false, true]) {
     await page.goto("/");
     await page.getByRole("button", { name: "Connect an AI tool", exact: true }).click();
     const modal = page.getByRole("dialog", { name: "Connect an AI tool", exact: true });
+    await openCompleteSetup(modal);
     await expect(modal.getByRole("heading", { level: 3 })).toHaveCount(1);
     await expect(modal.getByLabel("Connection key name")).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath("choose-tool.png") });
@@ -66,13 +76,67 @@ for (const width of [1440, 375]) for (const oauth of [false, true]) {
   });
 }
 
+for (const width of [1440, 375]) {
+  test(`quick guide fits ${width}px and leads with sign-in`, async ({ page }, testInfo) => {
+    const creations = await setup(page, { oauth: true, dark: width === 375 });
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Connect an AI tool", exact: true }).click();
+    const modal = page.getByRole("dialog", { name: "Connect an AI tool", exact: true });
+    await expect(modal).toHaveAccessibleDescription(/^Press Send in Claude Code, then sign in/);
+    const open = modal.getByRole("link", { name: "Open Claude Code", exact: true });
+    await expect(open).toBeInViewport();
+    await expect(open).toHaveAttribute("href", /^claude:\/\/code\/new\?q=/);
+    expect(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("quick-guide.png") });
+    await modal.getByRole("radio", { name: "Claude Desktop", exact: true }).locator("..").click();
+    await expect(modal.getByRole("button", { name: "Create a 30-day key", exact: true })).toBeVisible();
+    expect(creations()).toBe(0);
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Connect an AI tool", exact: true })).toBeFocused();
+  });
+}
+
+test("Open Claude Code follows the setup request even though the guide moves on", async ({ page }) => {
+  await setup(page, { oauth: true });
+  // Record what the browser would follow, after the page has handled the click,
+  // and stop it there so no app is launched. A link's target is read at that
+  // point, so this is what the app would open with.
+  await page.addInitScript(() => {
+    const followed: string[] = [];
+    (window as unknown as { __followed: string[] }).__followed = followed;
+    window.addEventListener("click", event => {
+      const link = (event.target as Element | null)?.closest?.("a[href^='claude://'], a[href^='codex://']");
+      if (!link) return;
+      followed.push(decodeURIComponent(link.getAttribute("href")!.split(/[?&](?:q|prompt)=/)[1]));
+      event.preventDefault();
+    });
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Connect an AI tool", exact: true }).click();
+  const modal = page.getByRole("dialog", { name: "Connect an AI tool", exact: true });
+  await modal.getByRole("link", { name: "Open Claude Code", exact: true }).click();
+  const next = modal.getByRole("link", { name: "Create my first vault", exact: true });
+  await expect(next).toBeVisible();
+  await next.click();
+  const followed = await page.evaluate(() => (window as unknown as { __followed: string[] }).__followed);
+  expect(followed).toHaveLength(2);
+  expect(followed[0]).toContain("claude mcp add");
+  expect(followed[0]).not.toContain("Create my first vault");
+  expect(followed[1]).toContain("Create my first vault in AKB.");
+});
+
 test("a fresh key stays available across client changes and close requires acknowledgement", async ({ page }) => {
   const creations = await setup(page, { oauth: true });
   await page.goto("/");
   await page.getByRole("button", { name: "Connect an AI tool", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "Connect an AI tool" });
+  await openCompleteSetup(modal);
   await modal.getByRole("radio", { name: "Codex", exact: true }).locator("..").click();
   await modal.getByRole("button", { name: "Continue with Codex" }).click();
+  // Codex can sign in too; this test creates a key.
+  await modal.getByRole("radio", { name: "Use a connection key" }).locator("..").click();
   await modal.getByLabel("Connection key name").fill("Work laptop");
   await modal.getByRole("button", { name: "Create connection key", exact: true }).click();
   await expect(modal.getByText("Connection key created", { exact: true })).toBeVisible();
@@ -116,7 +180,7 @@ for (const width of [1440, 375]) {
     if (width === 375) { await account.click(); await page.getByRole("menuitem", { name: "Help", exact: true }).click(); }
     else await opener.click();
     await page.getByRole("button", { name: /^Use AKB in an AI tool/ }).click();
-    await page.getByRole("button", { name: "Set up an AI connection" }).click();
+    await page.getByRole("button", { name: "Open AI connections in Settings" }).click();
     await expect(page.getByRole("heading", { name: "AI connections", exact: true })).toBeVisible();
     await expect(page.getByRole("dialog")).toHaveCount(1);
     await page.getByRole("button", { name: "Continue with Claude Code" }).click();
@@ -135,6 +199,7 @@ test("short windows keep setup dismissal reachable", async ({ page }) => {
   await setup(page, { oauth: true }); await page.setViewportSize({ width: 800, height: 320 });
   await page.goto("/"); await page.getByRole("button", { name: "Connect an AI tool", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "Connect an AI tool" });
+  await openCompleteSetup(modal);
   await modal.getByRole("button", { name: "Continue with Claude Code" }).click();
   await expect(modal.getByRole("button", { name: "Close", exact: true })).toBeInViewport();
   await modal.getByRole("button", { name: "Go to step 1: Choose a tool" }).click();
@@ -174,6 +239,7 @@ test("keyboard tool selection and copying never claim a verified connection", as
   await setup(page, { oauth: true }); await page.goto("/");
   await page.getByRole("button", { name: "Connect an AI tool", exact: true }).click();
   const modal = page.getByRole("dialog", { name: "Connect an AI tool" });
+  await openCompleteSetup(modal);
   await modal.getByRole("radio", { name: "Claude Code", exact: true }).focus();
   await page.keyboard.press("ArrowRight");
   await expect(modal.getByRole("radio", { name: "Cursor", exact: true })).toBeChecked();

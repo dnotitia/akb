@@ -1,68 +1,95 @@
-# Home first-run dialog: connect an AI app, then the first Vault
+# Connect an AI tool: a quick guide first, one dialog for every entry point
 
 Status: proposal — implemented; pending review
 Date: 2026-11-16
+Updated: 2026-11-17
 
 ## Problem
 
-A person who signs up through SSO arrives on Home with no Vaults. Until now
-that account saw only the "Create your first vault" panel and a compact
-"Connect an AI tool" launcher in the corner. The expanded connection invitation
-required at least one Vault, so the people who most need the AI connection
-never saw it. The launcher opens a complete setup guide, but that guide is
-written around terminal commands and configuration files, which is a large step
-for someone who has just signed in.
+A person who signs up through SSO arrives on Home with no Vaults. That account
+saw only the "Create your first vault" panel and a compact "Connect an AI tool"
+launcher. The launcher's setup guide is written around terminal commands and
+configuration files, which is a large step for someone who has just signed in.
+
+A first version added a separate first-run dialog on Home. That made three
+surfaces for one job (the first-run dialog, Connect an AI tool, and Help, which
+sent people to Settings), and the first-run dialog could not be reopened once
+closed.
 
 ## Decision
 
-When this AKB can describe its sign-in (`/api/v1/auth/config` is available)
-and the verified Vault directory is empty, Home opens a first-run dialog over
-the page the first time that account arrives. Home itself does not change: its
-layout, the "Create your first vault" panel with its orange action, and the
-compact "Connect an AI tool" launcher stay as the accepted Home workspace
-summary design describes them.
+### One dialog for acting, three depths of content
 
-The dialog walks through these steps:
+Connecting is one action with many entry points, but people need different
+amounts of explanation at different times. The content is split by depth, and
+only the action is shared:
 
-1. **Pick an app**: Claude Code, Codex, Claude Desktop, or Other tools.
-2. **Open the app with a prepared setup request.** The guide links to the app
-   with the request already in its composer. The person reviews it and presses
-   Send; nothing is sent automatically.
+| Depth | Where | Answers | Length |
+| --- | --- | --- | --- |
+| Act | Connect an AI tool (dialog) | What do I press now? | One line and one large action per step |
+| Understand | Help › Use AKB in an AI tool | What is this, why this way, what if it fails? | Five short questions, folded |
+| Reference | `docs/guides/connecting-ai-apps.md` | Everything: every app, manual setup, keys, installations, troubleshooting | A complete guide |
+
+Facts that change with the code (commands, app list, which apps need a key)
+live once in `lib/mcp-snippets.ts`, `lib/ai-app-handoff.ts` and
+`lib/connection-guide.ts`; the dialog and Help read them. The reference guide is
+written by hand, so a change to a command updates it in the same pull request.
+Installation-specific names (an identity provider's display name) never appear
+in docs; the dialog reads them from `/api/v1/auth/config`.
+
+### Connect an AI tool opens on the quick guide
+
+When this AKB can describe its sign-in (`/api/v1/auth/config` is available),
+the dialog opens on the quick guide. Each step is one line and one large action:
+
+1. **Pick an app**: Claude Code, Codex, Claude Desktop, or Other tools. Easiest
+   first: Claude Code and Codex sign in through AKB when it offers MCP sign-in;
+   Claude Desktop chats always need a connection key.
+2. **Create a key, only when one is needed**: one "Create a 30-day key" button.
+3. **Open the app with a prepared setup request.** The link puts the request in
+   the app's composer. The person reviews it and presses Send; nothing is sent
+   automatically. With sign-in, the line says which sign-in to expect.
    - Claude Code: `claude://code/new?q=…` (the Claude desktop app's Code tab).
    - Codex: `codex://new?prompt=…` (the Codex app, or the Codex mode of the
      ChatGPT app).
    - Claude Desktop chats: a Claude Code session configures the desktop app's
-     local MCP server, then the request opens in a new chat
+     local MCP server; later requests open in a new chat
      (`claude://claude.ai/new?q=…`).
-3. **Approve** the command in the app and, with OAuth, sign in in the browser.
-4. **Ask the app for the first Vault**, again through a prepared request.
-5. When the first Vault appears, the dialog shows it with three requests to
-   try next and a link to open the Vault.
+4. **Then, depending on the account:**
+   - no Vaults: **Create my first vault** through a prepared request. When the
+     Vault appears, the dialog says so and offers one request to try and a
+     link to open it;
+   - Vaults already: **Try it in …** with one request to try.
 
-The dialog is built from the Connect an AI tool dialog's parts so the two read
-as one product: the same frame (fixed header and footer, scrolling body), the
-compact app choice (`SetupChoice`), numbered `.connection-instruction` rows
-instead of a card per step, and `.connection-inline-help` for the copy
-fallback. The current step's action is the teal primary button.
+   After a first try with Claude Code or Codex, "Also use AKB in Claude chats"
+   switches to the setup that needs a key, without leaving the dialog.
 
-"Other tools" opens the existing complete setup guide (`QuickstartDialog`).
-"Skip for now" closes the dialog; "Create your first vault" on Home remains the
-browser alternative, and the launcher still opens the complete setup guide.
+**Other tools** shows the complete, tool-by-tool setup (Cursor, VS Code,
+OpenClaw, and the manual commands) in the same dialog, with "Back to the quick
+guide". Leaving it with a key on screen asks first, exactly as closing does.
+Without the auth config, the dialog shows the complete setup directly, as
+before.
 
-### When it opens
+Each step keeps a collapsed "Link not opening? Copy the request instead"
+fallback. The line is the dialog's description, and the large action is the
+teal primary button.
 
-- Once per account in this browser: closing the dialog (Skip for now, Done,
-  Escape, or opening the Vault) records it, and it does not open by itself
-  again. Reloading before closing it shows it again.
-- Only while the verified directory is empty. An account that already has a
-  Vault never sees it.
-- If the person opened an app from the dialog, the expanded connection
-  invitation is not shown later; they have already connected.
+### Every entry point opens the same dialog
+
+- **Home, first visit of a new account with no Vaults:** the dialog opens by
+  itself once per account in this browser; its close button reads "Skip for
+  now" until the person starts. Home underneath is unchanged.
+- **Home launcher** ("Connect an AI tool"), at any time.
+- **Home empty Vault panel:** "Or ask your AI app to create it" next to the
+  orange "Create a vault".
+- **Help › Use AKB in an AI tool:** the primary button opens the dialog; links
+  lead to AI connections in Settings and to the reference guide.
+- **An empty Vault's "Connect an AI tool" step**, which used to open Settings.
+
+Settings › AI connections stays the place to manage keys and run the complete
+setup with every option.
 
 ### The sign-in follows the deployment
-
-The guide chooses the credential from the public auth config instead of
-assuming one deployment:
 
 | Deployment | Claude Code and Codex | Claude Desktop chats |
 | --- | --- | --- |
@@ -74,10 +101,11 @@ Claude Desktop chats reach remote MCP servers from Anthropic's cloud, which
 cannot reach an AKB on a private network, so they always use the local
 `akb-mcp` proxy with a key.
 
-A connection key is created in place with the existing issuance contract
-(`PatIssuanceForm`, defaulting to the app name, 30-day expiry, read and write).
-The receipt is bound to the sign-in session that created it, and the setup
-request asks the app not to repeat the key.
+A connection key is created in place with the existing issuance contract.
+`PatIssuanceForm` gains a `quick` mode: no name field, options or summary, one
+large button that states what it creates. The key is named after the app,
+expires in 30 days and can read and write; Settings keeps every option.
+Server errors still show, and a rejected field reappears.
 
 ### What the page can observe
 
@@ -85,44 +113,52 @@ The guide advances only on signals AKB already has:
 
 - A connection key reports its first use through `last_used_at` in the key list.
   The guide re-checks every five seconds and when the window regains focus.
-- An OAuth sign-in is not visible to the browser, so asking for the first Vault
-  is the next step it shows. The Vault directory is re-read every five seconds,
-  and on focus, after the Vault request is opened.
+- An OAuth sign-in is not visible to the browser, so the next request is the
+  next step it shows.
+- The guide reads the same Vault directory query as Home. While it waits for
+  the first Vault it re-reads it every five seconds and on focus, and Home
+  refreshes its summary once when that Vault appears.
 
 A server-side record of connected AI apps (planned separately) would let the
 guide confirm an OAuth connection by app name. Until then, copy never claims a
 connection the page has not observed.
 
-### Commands keep one source
-
-Install commands still come from `lib/mcp-snippets.ts`. This change adds the
-Codex OAuth command (`codex mcp add akb --url …`, which signs in while adding
-the server) and exposes `akbMcpArgs()` so the Claude Desktop request reuses the
-same proxy arguments. The complete setup guide therefore also offers
-"Sign in with AKB" for Codex.
-
 ## Constraints and risks
 
 - `claude://code/new?q=` is the route the Claude desktop app uses for its own
   "New Claude Code Session" action; it is not documented. Every step therefore
-  keeps a "Copy the requests instead" fallback.
+  keeps the copy fallback.
 - `claude mcp login` requires a terminal. The Claude Code request falls back to
   running it in a real terminal (`script` on macOS and Linux, a new window with
   `Start-Process` on Windows), and asks the person to finish the sign-in within
   the five-minute window.
-- The dialog opens only when the auth config is available. Without it, Home
-  behaves exactly as before.
-- "Seen" lives in browser storage, so the dialog can open once more on another
-  browser or after site data is cleared. AKB has no server-side first-login
-  record today.
+- A link's target is read after its click handlers have run, and React
+  re-renders at the end of a click. The guide therefore moves to the next step
+  only after the browser has followed the link. Moving inside the handler
+  swapped the setup link for the next step's link, and the app opened with the
+  first-vault request instead of the setup request.
+- "Seen" for the automatic opening lives in browser storage, so it can open
+  once more on another browser or after site data is cleared. The dialog is
+  reachable from Home, Help and an empty Vault either way.
+- The reference guide links to the public repository, so an installation
+  without internet access cannot open it; Help still answers the common
+  questions in place.
 
 ## Acceptance
 
 - `src/lib/__tests__/ai-app-handoff.test.ts`: links, requests per app and
   credential, sign-in labels, Claude Desktop key-only setup.
-- `src/components/__tests__/home-first-run-dialog.test.tsx`: OAuth and key
-  flows, in-place key creation and the key-use signal, Vault waiting, the first
-  Vault view, Other tools, and Skip for now.
+- `src/components/__tests__/connect-ai-guide.test.tsx`: OAuth and key flows,
+  one-click key creation and the key-use signal, the first Vault and the first
+  try, Claude chats offered afterwards, Skip for now only on the automatic
+  opening, and Other tools.
+- `src/components/__tests__/quickstart-dialog.test.tsx`: the quick guide first,
+  the complete setup and back, the confirmation before leaving a shown key, and
+  the complete setup alone without the auth config.
 - `src/pages/__tests__/home-working-set.test.tsx`: the dialog opens once over an
-  unchanged Home for a new account, never for an account with Vaults, and stays
-  open in the same visit to show the first Vault.
+  unchanged Home for a new account, reopens from the empty Vault panel, never
+  opens by itself for an account with Vaults, and shows the first Vault.
+- `e2e/agent-connection-setup.spec.ts`: the quick guide fits 1440 and 375
+  pixels and leads with sign-in; the complete setup paths still pass. A real
+  click records the link the browser would follow, so the setup button is
+  checked to open the setup request and not the next step's.

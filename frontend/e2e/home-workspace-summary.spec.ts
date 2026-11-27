@@ -231,6 +231,9 @@ test("Connection invitation minimizes, survives reload, and preserves a new secr
   const dialog = page.getByRole("dialog", { name: "Connect an AI tool", exact: true });
   await expect(dialog).toBeVisible();
   await expect(page.getByTestId("home-connection-invitation")).toBeHidden();
+  // The quick guide opens first; Other tools leads to the complete setup.
+  await dialog.getByRole("radio", { name: "Other tools", exact: true }).locator("..").click();
+  await dialog.getByRole("button", { name: "Set up another tool", exact: true }).click();
   await dialog.getByRole("button", { name: "Continue with Claude Code" }).click();
   await dialog.getByLabel("Connection key name", { exact: true }).fill("Example work laptop");
   await dialog.getByRole("button", { name: "Create connection key", exact: true }).click();
@@ -275,6 +278,10 @@ test("Legacy totals stay unknown; an empty workspace keeps creation primary", as
   expect(state.details).toBeLessThanOrEqual(4);
   state.vaults = 0;
   await page.reload();
+  // A new, empty workspace gets Connect an AI tool once, over Home.
+  const guide = page.getByRole("dialog", { name: "Connect an AI tool", exact: true });
+  await guide.getByRole("button", { name: "Skip for now", exact: true }).click();
+  await expect(guide).toHaveCount(0);
   await expect(totals).toContainText("0");
   await expect(totals.locator("dd")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Create a vault", exact: true })).toBeVisible();

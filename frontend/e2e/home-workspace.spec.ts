@@ -164,6 +164,9 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
     await page.screenshot({ path: testInfo.outputPath("home-workspace.png"), fullPage: true });
     await connectionLauncher.click();
     const connection = page.getByRole("dialog", { name: "Connect an AI tool" });
+    // The quick guide opens first; Other tools leads to the complete setup.
+    await connection.getByRole("radio", { name: "Other tools", exact: true }).locator("..").click();
+    await connection.getByRole("button", { name: "Set up another tool", exact: true }).click();
     await expect(connection.getByRole("group", { name: "AI tool", exact: true })).toBeVisible();
     await connection.getByRole("button", { name: "Continue with Claude Code" }).click();
     await connection.getByRole("radio", { name: "Use an existing key" }).locator("..").click();
@@ -196,6 +199,12 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
     await page.screenshot({ path: testInfo.outputPath("home-single-recent.png"), fullPage: true });
     empty = true;
     await page.reload();
+    // A new, empty workspace gets Connect an AI tool once, over an unchanged Home.
+    const guide = page.getByRole("dialog", { name: "Connect an AI tool", exact: true });
+    // This installation has no MCP sign-in, so the guide starts with a key.
+    await expect(guide.getByRole("button", { name: "Create a 30-day key", exact: true })).toBeVisible();
+    await guide.getByRole("button", { name: "Skip for now", exact: true }).click();
+    await expect(guide).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Create your first vault" })).toBeVisible();
     await expect(page.getByRole("region", { name: "Recently viewed" })).toHaveCount(0);
     await page.getByRole("button", { name: "Create a vault", exact: true }).click();

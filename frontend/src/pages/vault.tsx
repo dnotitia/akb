@@ -24,12 +24,14 @@ import { useQuery } from "@tanstack/react-query";
 import { useAccessVerification, useCurrentUser } from "@/contexts/current-user-context";
 import { useResourceNavigation } from "@/contexts/resource-navigation-context";
 import {
+  getAuthConfig,
   getDocument,
   getRecent,
   getSkillTemplate,
   getVaultActivity,
   getVaultInfo,
   importKnowledgeBundle,
+  type AuthConfig,
   type KnowledgeImportResult,
 } from "@/lib/api";
 import { LoadingState, InlineLoadingState } from "@/components/ui/loading-state";
@@ -55,6 +57,7 @@ import { VaultCollectionsWorkspace } from "@/components/vault-collections-worksp
 import { documentPreviewState } from "@/lib/document-preview-navigation";
 import { TonalIcon, type TonalIconTone } from "@/components/ui/tonal-icon";
 import { FileUploadDialog } from "@/components/file-upload-dialog";
+import { QuickstartDialog } from "@/components/quickstart-dialog";
 import { TableCreateDialog } from "@/components/table-create-dialog";
 import { CreateCollectionDialog } from "@/components/create-collection-dialog";
 import { parseFileUri } from "@/lib/uri";
@@ -821,6 +824,15 @@ function VaultEmptyOnboarding({
 }) {
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const [importing, setImporting] = useState(false);
+  // Connect an AI tool opens here, the same dialog as on Home and in Help.
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const connectTrigger = useRef<HTMLElement | null>(null);
+  function openConnect() {
+    connectTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (authConfig) { setConnectOpen(true); return; }
+    void getAuthConfig().then(config => { setAuthConfig(config); setConnectOpen(true); });
+  }
   const [importResult, setImportResult] =
     useState<KnowledgeImportResult | null>(null);
   const [importError, setImportError] = useState("");
@@ -944,14 +956,16 @@ function VaultEmptyOnboarding({
             <OnboardStep
               icon={Plug}
               tone="people"
-              to="/settings?tab=tokens"
+              onClick={openConnect}
               title="Connect an AI tool"
-              body="Create a token and let an MCP client contribute knowledge here."
+              body="Let your AI app search and write knowledge here."
             />
           </div>
         </section>
       )}
 
+      <QuickstartDialog open={connectOpen} onOpenChange={setConnectOpen} authConfig={authConfig}
+        mcpOauthEnabled={!!authConfig?.available && authConfig.mcp_oauth.enabled} returnFocusRef={connectTrigger} />
       {!isMirror && (
         <input
           ref={importInputRef}

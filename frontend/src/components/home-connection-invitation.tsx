@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ArrowRight, ArrowUpRight, PlugZap, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { QuickstartDialog } from "@/components/quickstart-dialog";
+import type { AuthConfig } from "@/lib/api";
 import { useModalOpen } from "@/lib/modal-visibility";
 import { connectionInvitationSeen as wasSeen, connectionInvitationStorageKeys, rememberConnectionInvitationSeen as remember } from "@/lib/home-guide-seen";
 
@@ -13,6 +14,9 @@ interface HomeConnectionInvitationProps {
   /** Verified PAT-empty + available setup + at least one accessible Vault. */
   eligible: boolean;
   oauthEnabled: boolean;
+  /** Opens the quick guide first when available. */
+  authConfig?: AuthConfig | null;
+  onStarted?: () => void;
   onTokenCreated?: () => void;
 }
 
@@ -22,7 +26,7 @@ export function HomeConnectionInvitation(props: HomeConnectionInvitationProps) {
   return <ConnectionInvitation key={props.userId ?? "anonymous"} {...props} />;
 }
 
-function ConnectionInvitation({ userId, eligible, oauthEnabled, onTokenCreated }: HomeConnectionInvitationProps) {
+function ConnectionInvitation({ userId, eligible, oauthEnabled, authConfig, onStarted, onTokenCreated }: HomeConnectionInvitationProps) {
   const [canIntroduce] = useState(() => !wasSeen(userId));
   const [minimized, setMinimized] = useState(false);
   const [quickstartOpen, setQuickstartOpen] = useState(false);
@@ -152,7 +156,7 @@ function ConnectionInvitation({ userId, eligible, oauthEnabled, onTokenCreated }
         <PlugZap className="h-4 w-4" aria-hidden /> Connect an AI tool <ArrowUpRight className="h-4 w-4" aria-hidden />
       </Button>}
     </aside>, document.body)}
-    <QuickstartDialog open={quickstartOpen} onOpenChange={setQuickstartOpen} mcpOauthEnabled={oauthEnabled} returnFocusRef={launcherRef}
+    <QuickstartDialog open={quickstartOpen} onOpenChange={setQuickstartOpen} mcpOauthEnabled={oauthEnabled} authConfig={authConfig} onStarted={onStarted} returnFocusRef={launcherRef}
       onTokenCreated={() => { remember(userId); setMinimized(true); onTokenCreated?.(); }} />
   </>;
 }

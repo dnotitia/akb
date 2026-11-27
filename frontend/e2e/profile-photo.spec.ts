@@ -11,11 +11,14 @@ async function setup(page: Page, { sso = false, legacy = false, dark = false } =
     userId: "b07b44b6-8569-4938-9bd0-d9d49a76971c", displayName: "Photo reviewer",
     token: "owned-photo-browser-fixture", csrf: "owned-photo-csrf",
   };
-  await page.addInitScript(({ dark, sso }) => {
+  await page.addInitScript(({ dark, sso, userId }) => {
     localStorage.setItem("akb_theme", dark ? "dark" : "light");
+    // This account has no vaults; keep Home's one automatic Connect an AI
+    // tool opening out of the profile photo flow.
+    localStorage.setItem(`akb.homeFirstRunGuideSeen:${userId}`, "1");
     if (!sso) localStorage.setItem("akb_token", "owned-photo-browser-fixture");
     else document.cookie = "akb_dev_sso_csrf=owned-photo-csrf; Path=/; SameSite=Lax";
-  }, { dark, sso });
+  }, { dark, sso, userId: fixture.userId });
   const avatar = () => ({ revision: fixture.revision, url: fixture.photo ? `/api/v1/auth/me/avatar?v=${fixture.revision}` : null, ...(fixture.photo ? { width: 512, height: 512 } : {}) });
   await page.route("**/api/**", async route => {
     const request = route.request(); const url = new URL(request.url()); const method = request.method();

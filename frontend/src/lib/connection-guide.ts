@@ -39,4 +39,7 @@ export const CONNECTION_GUIDES: Record<McpAgent, { introduction: string; locatio
   },
 };
 
+/** The complete, tool-by-tool guide that Help links to. */
+export const CONNECTION_GUIDE_URL = "https://github.com/dnotitia/akb/blob/main/docs/guides/connecting-ai-apps.md";
+
 export const CONNECTION_TEST_PROMPT = "Use AKB to list the vaults I can access. Do not create, edit or delete anything.";

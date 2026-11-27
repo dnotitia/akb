@@ -10,16 +10,22 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { SelectMenu } from "@/components/ui/select-menu";
 
-export function PatIssuanceForm({ initial, replacement = false, onCreated, onMetadataChanged, onDirtyChange, onBusyChange, ownsOperation, advancedOpen }: {
+export function PatIssuanceForm({ initial, replacement = false, onCreated, onMetadataChanged, onDirtyChange, onBusyChange, ownsOperation, advancedOpen, quick }: {
   initial?: PatDraft; replacement?: boolean; onCreated: (receipt: PatReceipt, snapshot: AuthSessionSnapshot) => void;
   onMetadataChanged?: () => void; onDirtyChange?: (dirty: boolean) => void; onBusyChange?: (busy: boolean) => void;
   ownsOperation?: () => boolean;
-  /** Start with advanced options expanded. Defaults to expanded when `initial` is given. */
+  /** Start with advanced options expanded. Defaults to expanded when `initial` is given, except in `quick` mode. */
   advancedOpen?: boolean;
+  /**
+   * One-click creation with `initial` as it is: no name field, options or
+   * summary, only one large button whose label states what it creates. Errors
+   * still show, and fields reappear when the server rejects them.
+   */
+  quick?: { label: string; className?: string };
 }) {
   const id = useId();
   const [draft, setDraft] = useState<PatDraft>(() => initial ?? defaultPatDraft());
-  const [advanced, setAdvanced] = useState(advancedOpen ?? !!initial);
+  const [advanced, setAdvanced] = useState(advancedOpen ?? (!quick && !!initial));
   const [capability, setCapability] = useState<{ data: PatCapabilities | "legacy"; snapshot: AuthSessionSnapshot } | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -110,10 +116,10 @@ export function PatIssuanceForm({ initial, replacement = false, onCreated, onMet
   const matches = vaultNames?.filter(name => draft.vaults.includes(name) || draft.prefixes.some(p => name.startsWith(p))) ?? [];
   return <form onSubmit={submit} className="min-w-0 space-y-3" aria-busy={busy || loading}>
     {(error || Object.keys(fields).length > 0) && <div ref={errorSummary} tabIndex={-1} className="rounded-[var(--radius-sm)] focus-visible:ring-2 focus-visible:ring-ring"><Alert variant="destructive"><p>{error || "Correct the highlighted fields."}</p><ul>{Object.entries(fields).map(([field, message]) => <li key={field}><a href={`#${id}-${field}`} className="underline">{message}</a></li>)}</ul></Alert></div>}
-    {loading && <p role="status">Checking token issuance support…</p>}
+    {loading && !quick && <p role="status">Checking token issuance support…</p>}
     {!loading && !capability && <Button type="button" variant="outline" onClick={() => void discover()}>Retry token support</Button>}
-    <div className="space-y-1.5"><Label htmlFor={`${id}-name`}>Connection key name</Label><Input id={`${id}-name`} value={draft.name} onChange={e => update({ name: e.target.value })} placeholder="For example, work laptop" disabled={busy} aria-invalid={!!fields.name} aria-describedby={`${id}-name-help ${errorId("name") ?? ""}`.trim()} /><p id={`${id}-name-help`} className="text-xs text-foreground-muted">A nickname you will recognise later, such as your device or AI tool. AKB creates the secret key for you.</p>{fieldError("name")}</div>
-    <Button type="button" variant="ghost" size="sm" className="-ml-2 text-link" aria-expanded={advanced} aria-controls={`${id}-advanced`} onClick={() => setAdvanced(!advanced)}>Advanced options<ChevronDown className={advanced ? "h-3.5 w-3.5 rotate-180" : "h-3.5 w-3.5"} aria-hidden /></Button>
+    {(!quick || fields.name) && <div className="space-y-1.5"><Label htmlFor={`${id}-name`}>Connection key name</Label><Input id={`${id}-name`} value={draft.name} onChange={e => update({ name: e.target.value })} placeholder="For example, work laptop" disabled={busy} aria-invalid={!!fields.name} aria-describedby={`${id}-name-help ${errorId("name") ?? ""}`.trim()} /><p id={`${id}-name-help`} className="text-xs text-foreground-muted">A nickname you will recognise later, such as your device or AI tool. AKB creates the secret key for you.</p>{fieldError("name")}</div>}
+    {!quick && <Button type="button" variant="ghost" size="sm" className="-ml-2 text-link" aria-expanded={advanced} aria-controls={`${id}-advanced`} onClick={() => setAdvanced(!advanced)}>Advanced options<ChevronDown className={advanced ? "h-3.5 w-3.5 rotate-180" : "h-3.5 w-3.5"} aria-hidden /></Button>}
     <div id={`${id}-advanced`} hidden={!advanced} className="space-y-4">
       <div className="space-y-1.5"><Label htmlFor={`${id}-expires_at`}>Expiration</Label><SelectMenu id={`${id}-expires_at`} value={draft.expiration} disabled={busy} onValueChange={value => update({ expiration: value })} options={[{ value: "none", label: "No expiration" }, ...[7, 30, 90, 365].map(days => ({ value: String(days), label: `${days} days` })), { value: "custom", label: "Custom date and time" }]} aria-invalid={!!fields.expires_at} aria-describedby={errorId("expires_at")} />
         {draft.expiration === "custom" && <><Label htmlFor={`${id}-custom-time`}>Expiration date and time ({zone})</Label><Input id={`${id}-custom-time`} type="datetime-local" step="0.001" value={draft.customTime} disabled={busy} onChange={e => update({ customTime: e.target.value })} aria-describedby={errorId("expires_at")} /><p className="text-xs text-foreground-muted">UTC: {customExpiration(draft) ?? "Choose a valid, unambiguous time"}</p></>}{fieldError("expires_at")}</div>
@@ -131,10 +137,10 @@ export function PatIssuanceForm({ initial, replacement = false, onCreated, onMet
         </div>}
       </div>
     </div>
-    <div className="space-y-1 border-l-2 border-border pl-3 text-xs leading-relaxed"><p className="font-medium">Before you create</p><p className="break-words text-foreground-muted">{draftSummary(draft)}</p><p className="text-foreground-muted">Your account permissions still apply. An expiration and limited writes are recommended.</p>{draft.restricted && <p className="text-foreground-muted">{draft.permissions === "read" ? "Writes are disabled. " : ""}Ordinary document reads are not restricted to this selection. SQL reads and writes are restricted by it.</p>}</div>
+    {!quick && <div className="space-y-1 border-l-2 border-border pl-3 text-xs leading-relaxed"><p className="font-medium">Before you create</p><p className="break-words text-foreground-muted">{draftSummary(draft)}</p><p className="text-foreground-muted">Your account permissions still apply. An expiration and limited writes are recommended.</p>{draft.restricted && <p className="text-foreground-muted">{draft.permissions === "read" ? "Writes are disabled. " : ""}Ordinary document reads are not restricted to this selection. SQL reads and writes are restricted by it.</p>}</div>}
     {capability?.data === "legacy" && <Alert variant="warning">Advanced issuance is unavailable on this server. Only explicit server-default creation is available; its restrictions cannot be verified.{(!basic || replacement) && <p>{replacement ? "Create independently and revoke separately; this server cannot preserve a reviewed replacement." : "Your restricted draft is retained. Review and reset it before creating with server defaults."}</p>}{!basic && !replacement && <Button type="button" variant="outline" onClick={() => { setDraft({ ...defaultPatDraft(), name: draft.name }); setExact(""); setPrefix(""); }}>Reset to server defaults</Button>}</Alert>}
     {replacement && <Alert variant="info">Review the preserved settings and any changes. The original token remains active until you explicitly revoke it after creating the replacement.</Alert>}
-    {uncertain ? <div className="space-y-2"><a className="text-link underline" href="/settings?tab=tokens&connectionView=keys" target="_blank" rel="noopener noreferrer">Review connection keys <span className="text-xs">(opens in a new tab)</span></a>{createdCandidate && <Button type="button" variant="destructive" onClick={() => setConfirmRevoke(true)}>Revoke identified new token</Button>}<Button type="button" variant="outline" onClick={() => { setUncertain(false); setCreatedCandidate(null); setError(""); void discover(); }}>I've checked — review another creation</Button></div> : <Button type="submit" variant="accent" loading={busy} disabled={loading || !capability || !draft.name.trim() || (capability.data === "legacy" && (!basic || replacement))}>{capability?.data === "legacy" ? "Create key with server defaults" : replacement ? "Create replacement key" : "Create connection key"}</Button>}
+    {uncertain ? <div className="space-y-2"><a className="text-link underline" href="/settings?tab=tokens&connectionView=keys" target="_blank" rel="noopener noreferrer">Review connection keys <span className="text-xs">(opens in a new tab)</span></a>{createdCandidate && <Button type="button" variant="destructive" onClick={() => setConfirmRevoke(true)}>Revoke identified new token</Button>}<Button type="button" variant="outline" onClick={() => { setUncertain(false); setCreatedCandidate(null); setError(""); void discover(); }}>I've checked — review another creation</Button></div> : <Button type="submit" variant={quick ? "default" : "accent"} size={quick ? "lg" : undefined} className={quick?.className} loading={busy || (!!quick && loading)} disabled={loading || !capability || !draft.name.trim() || (capability.data === "legacy" && (!basic || replacement))}>{capability?.data === "legacy" ? "Create key with server defaults" : replacement ? "Create replacement key" : quick ? quick.label : "Create connection key"}</Button>}
     <ConfirmDialog open={confirmRevoke} onOpenChange={setConfirmRevoke} title="Revoke the identified new token?" description="This revokes only the new token ID returned by the failed verification. It does not revoke another token with the same name." confirmLabel="Revoke new token" variant="destructive" onConfirm={async () => { if (createdCandidate) { await revokeIssuedPat(createdCandidate.snapshot, createdCandidate.id); setCreatedCandidate(null); onMetadataChanged?.(); } }} />
   </form>;
 }

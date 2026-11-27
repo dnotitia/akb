@@ -430,8 +430,9 @@ describe("vault page guide metadata", () => {
     expect(setup).toContainElement(
       screen.getByRole("button", { name: /Import knowledge bundle/i }),
     );
+    // Connect an AI tool opens the shared connection dialog in place.
     expect(setup).toContainElement(
-      screen.getByRole("link", { name: /Connect an AI tool/i }),
+      screen.getByRole("button", { name: /Connect an AI tool/i }),
     );
     expect(
       screen.getByRole("button", { name: /Write a document/ }),

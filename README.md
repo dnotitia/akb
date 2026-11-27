@@ -293,6 +293,7 @@ down*; AKB stores, versions, searches, governs, and serves it to agents. See
 
 Task-oriented guides for teams evaluating or adopting an agent knowledge layer:
 
+- [Connecting AI apps to AKB: every app, sign-in or key, and what to check](docs/guides/connecting-ai-apps.md)
 - [Sharing one agent memory across Claude Code, Cursor, and other MCP clients](docs/guides/shared-agent-memory-across-mcp-clients.md)
 - [Evaluating retrieval claims for an agent knowledge layer](docs/guides/evaluating-retrieval-claims.md)
 - [Keeping document structure in retrieval: heading-aware chunks and section reads](docs/guides/structure-aware-chunking-and-section-reads.md)

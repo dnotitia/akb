@@ -3,6 +3,9 @@ import { useNavigate } from "react-router-dom";
 import { ArrowLeft, ArrowRight, ChevronRight, CircleHelp, FileText, PlugZap, Search } from "lucide-react";
 import { useSettingsDialog } from "@/contexts/settings-dialog-context";
 import { ConnectionTroubleshooting } from "@/components/connection-troubleshooting";
+import { QuickstartDialog } from "@/components/quickstart-dialog";
+import { getAuthConfig, type AuthConfig } from "@/lib/api";
+import { CONNECTION_GUIDE_URL } from "@/lib/connection-guide";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
@@ -22,7 +25,15 @@ export function HelpDialog({ open, onOpenChange, returnFocusRef }: {
   const navigate = useNavigate();
   const pendingAction = useRef<(() => void) | null>(null);
   const leave = (action: () => void) => { pendingAction.current = action; onOpenChange(false); };
-  return <Dialog open={open} onOpenChange={onOpenChange}>
+  // Help explains; Connect an AI tool acts. Help opens that same dialog.
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  // Read the sign-in configuration only when someone actually connects.
+  function openConnect() {
+    if (authConfig) { setConnectOpen(true); return; }
+    void getAuthConfig().then(config => { setAuthConfig(config); setConnectOpen(true); });
+  }
+  return <><Dialog open={open} onOpenChange={onOpenChange}>
     <DialogContent className="help-dialog flex max-w-xl flex-col gap-0 overflow-hidden p-0" onCloseAutoFocus={event => {
       event.preventDefault();
       const action = pendingAction.current;
@@ -31,12 +42,15 @@ export function HelpDialog({ open, onOpenChange, returnFocusRef }: {
       else returnFocusRef.current?.focus({ preventScroll: true });
     }}>
       {open && <HelpContents onNavigate={href => leave(() => navigate(href))}
-        onConnect={() => leave(() => settings ? settings.openSettings("tokens", returnFocusRef.current) : navigate("/settings?tab=tokens"))} />}
+        onConnect={() => leave(openConnect)}
+        onManage={() => leave(() => settings ? settings.openSettings("tokens", returnFocusRef.current) : navigate("/settings?tab=tokens"))} />}
     </DialogContent>
-  </Dialog>;
+  </Dialog>
+  <QuickstartDialog open={connectOpen} onOpenChange={setConnectOpen} authConfig={authConfig}
+    mcpOauthEnabled={!!authConfig?.available && authConfig.mcp_oauth.enabled} returnFocusRef={returnFocusRef} /></>;
 }
 
-function HelpContents({ onNavigate, onConnect }: { onNavigate: (href: string) => void; onConnect: () => void }) {
+function HelpContents({ onNavigate, onConnect, onManage }: { onNavigate: (href: string) => void; onConnect: () => void; onManage: () => void }) {
   const [topic, setTopic] = useState<Topic | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const body = useRef<HTMLDivElement>(null);
@@ -71,15 +85,31 @@ function HelpContents({ onNavigate, onConnect }: { onNavigate: (href: string) =>
         <details className="connection-inline-help"><summary>Share a document</summary><p>Open the document’s publishing controls if your role permits publishing. Review public access and expiration before sharing the link. Manage published resources in Publications.</p></details>
       </div>}
       {topic === "connect" && <div className="space-y-4">
-        <p>Your AI tool can use AKB to find and work with knowledge your account can access. Reading and writing in this website is already available; connecting an AI tool is optional.</p>
-        <ol className="list-decimal space-y-3 pl-5"><li>Choose the AI application you use, such as Claude Code or Cursor.</li><li>Add AKB using the instructions for that tool, then approve sign-in or provide a personal connection key.</li><li>Ask the AI tool to list your accessible Vaults and check its actual AKB response.</li></ol>
-        <p className="text-foreground-muted">Signing in to this website is separate from authorising an AI tool. The setup guide explains where to run each action.</p>
-        <Button onClick={onConnect}>Set up an AI connection<ArrowRight className="h-4 w-4" aria-hidden /></Button>
+        <p>Connect Claude Code, Codex or another AI app once. It then searches and writes in AKB with your account’s permissions.</p>
+        <Button onClick={onConnect} aria-haspopup="dialog">Connect an AI tool<ArrowRight className="h-4 w-4" aria-hidden /></Button>
+        <div className="space-y-2">
+          <details className="connection-inline-help"><summary>What can a connected app do?</summary>
+            <p>The same as you, no more. It reads and writes only the Vaults your account can access. Signing in to this website does not connect an app; you connect each app once.</p></details>
+          <details className="connection-inline-help"><summary>Sign-in or connection key?</summary>
+            <p>When this AKB offers sign-in, Claude Code and Codex sign in through your browser and need no key. Claude Desktop chats, and every app when sign-in is not offered, use a connection key.</p>
+            <p className="mt-2">A key from Connect an AI tool is named after the app, expires in 30 days, and can read and write. AI connections in Settings offers other expirations, read-only keys and Vault limits.</p></details>
+          <details className="connection-inline-help"><summary>Why do Claude Desktop chats need a key?</summary>
+            <p>Claude Desktop reaches online connectors from Anthropic’s servers, which cannot reach an AKB on a private network. A small helper on your computer, akb-mcp, connects instead. It needs Node.js and a key; the setup request installs Node.js when it is missing.</p></details>
+          <details className="connection-inline-help"><summary>What happens when I press Send?</summary>
+            <p>The app only shows the prepared request; nothing runs until you press Send, and the app asks before it runs a command. With sign-in, a browser window opens. Claude Code needs the sign-in finished within 5 minutes.</p></details>
+          <details className="connection-inline-help"><summary>How do I check or stop a connection?</summary>
+            <p>Ask the app to use AKB to list the vaults you can access. AI connections in Settings lists your keys and when each was last used; revoke a key there to stop the app that uses it. To disconnect a signed-in app, remove AKB from the app, for example with <code>claude mcp remove akb</code> or <code>codex mcp remove akb</code>.</p></details>
+        </div>
+        <div className="flex flex-wrap gap-x-5 gap-y-2">
+          <button type="button" className="text-link underline-offset-4 hover:underline" onClick={onManage}>Open AI connections in Settings</button>
+          <a className="text-link underline-offset-4 hover:underline" href={CONNECTION_GUIDE_URL} target="_blank" rel="noopener noreferrer">Read the full guide <span className="text-xs">(opens GitHub)</span></a>
+          <button type="button" className="text-link underline-offset-4 hover:underline" onClick={() => select("trouble")}>Something not working?</button>
+        </div>
       </div>}
       {topic === "trouble" && <div className="space-y-4">
         <p className="text-foreground-muted">Choose the symptom you see. Keep the current account and the selected AI application in mind when checking access.</p>
         <ConnectionTroubleshooting />
-        <Button variant="outline" onClick={onConnect}>Open AI connections</Button>
+        <Button variant="outline" onClick={onManage}>Open AI connections</Button>
       </div>}
     </div>
   </>;
