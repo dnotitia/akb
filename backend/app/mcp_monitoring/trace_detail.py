@@ -15,12 +15,12 @@ from app.db.postgres import get_pool
 EXPORT_GRACE = timedelta(minutes=2)
 
 
-def _missing_span(finished_at: datetime, trace_id: UUID, cfg: McpMonitoringSettings, *, trace_found: bool) -> HTTPException:
+def _missing_span(finished_at: datetime, cfg: McpMonitoringSettings, *, trace_found: bool) -> HTTPException:
     now = datetime.now(UTC)
     age = now - finished_at
 
     def notice(status: int, code: str, message: str) -> HTTPException:
-        return HTTPException(status, detail={"code": code, "message": message, "trace_id": trace_id.hex},
+        return HTTPException(status, detail={"code": code, "message": message},
                              headers={"Cache-Control": "no-store"})
 
     if not trace_found:
@@ -59,11 +59,11 @@ def project_spans(data: TracesData, trace_id: bytes, span_id: bytes, tool: str):
     for name, item in (("/mcp", parent), (f"tools/call {tool}", call)):
         if item is not None:
             result.append({
-                "name": name, "span_id": item.span_id.hex(),
+                "name": name,
                 "start": datetime.fromtimestamp(item.start_time_unix_nano / 1e9, UTC),
                 "duration_ms": max(0, item.end_time_unix_nano - item.start_time_unix_nano) / 1e6,
             })
-    return {"trace_id": trace_id.hex(), "spans": result}
+    return {"spans": result}
 
 
 async def load_trace(observation_id: UUID):
@@ -82,7 +82,7 @@ async def load_trace(observation_id: UUID):
         async with httpx.AsyncClient(timeout=5, trust_env=False) as client:
             async with client.stream("GET", url, headers={"Accept": "application/protobuf"}) as response:
                 if response.status_code == 404:
-                    raise _missing_span(row["finished_at"], trace_id, cfg, trace_found=False)
+                    raise _missing_span(row["finished_at"], cfg, trace_found=False)
                 response.raise_for_status()
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -94,5 +94,5 @@ async def load_trace(observation_id: UUID):
         raise HTTPException(503, "Trace store is unavailable") from exc
     detail = project_spans(data, trace_id.bytes, row["span_id"], row["tool"])
     if detail is None:
-        raise _missing_span(row["finished_at"], trace_id, cfg, trace_found=True)
+        raise _missing_span(row["finished_at"], cfg, trace_found=True)
     return detail

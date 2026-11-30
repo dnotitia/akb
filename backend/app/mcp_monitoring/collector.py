@@ -48,7 +48,7 @@ def _request_trace_id(ctx: ServerRequestContext) -> UUID | None:
     return None
 
 
-def _agent_turn_id(meta: Mapping[str, Any]) -> UUID | None:
+def _agent_turn_id(meta: Mapping[str, object]) -> UUID | None:
     for key in ("com.dnotitia.akb/turn", "x-codex-turn-metadata"):
         turn = meta.get(key)
         if isinstance(turn, dict):

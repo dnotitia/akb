@@ -34,6 +34,7 @@ from app.exceptions import (
     ExternalAuthDisabledError,
     ExternalIdentityConflictError,
     ExternalProfileReadOnlyError,
+    ForbiddenError,
     MembershipRequiredError,
     NotFoundError,
     PasswordLifecycleUnavailableError,
@@ -42,7 +43,7 @@ from app.exceptions import (
 from app.models.vault_scope import VaultScope
 from app.repositories.events_repo import emit_event
 from app.services.admission_service import record_arrival
-from app.services.auth_policy import require_local_auth_enabled
+from app.services.auth_policy import require_local_auth_enabled, require_pat_enabled
 from app.services.auth_verifier_profiles import (
     KEYCLOAK_ACCESS_V1,
     KEYCLOAK_SERVICE_AUTHORITY_V1,
@@ -96,6 +97,7 @@ class AuthenticatedUser:
     # caller that presented a valid token with zero scopes is rejected by the
     # dispatcher's `vault:read|write` requirement.
     oauth_scopes: list[str] | None = None
+    oauth_audience: str | None = None
     # Token-table class for PAT/service-key paths. None for JWT/OAuth.
     key_class: str | None = None
     # Coarse read/write/admin scopes carried by tokens.scopes. None means
@@ -366,63 +368,52 @@ async def register(username: str, email: str, password: str, display_name: str |
     }
 
 
+async def verify_local_login(conn, username: str, password: str, *, monitoring: bool | None = None):
+    username = username.strip()
+    row = await conn.fetchrow(
+        """
+        SELECT id, username, email, password_hash, display_name, is_admin,
+               session_generation, auth_provider, account_status, credential_change_required,
+               account_kind, monitoring_access
+          FROM users
+         WHERE username = $1 OR username = lower($1) OR lower(email) = lower($1)
+         ORDER BY CASE WHEN username = $1 THEN 0 WHEN username = lower($1) THEN 1 ELSE 2 END
+         LIMIT 1
+           FOR SHARE
+        """,
+        username,
+    )
+    if row is None or row["monitoring_access"] is not monitoring:
+        raise AuthenticationError("Invalid credentials")
+    if row["account_status"] != "active" and row["account_kind"] == "human":
+        if monitoring:
+            raise AuthenticationError("Invalid credentials")
+        raise AccountSuspendedError()
+    if row["auth_provider"] != "local" or row["account_kind"] != "human":
+        raise AuthenticationError("Invalid credentials")
+    if not await verify_password_async(password, row["password_hash"]):
+        raise AuthenticationError("Invalid credentials")
+    return row
+
+
 async def login(username: str, password: str) -> dict:
     require_local_auth_enabled()
-    username = username.strip()
     pool = await get_pool()
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            canonical_username = await conn.fetchval(
-                "SELECT lower($1::text)", username
-            )
-            row = await conn.fetchrow(
-                """
-                SELECT id, username, email, password_hash, display_name, is_admin,
-                       tokens_revoked_before, session_generation, auth_provider,
-                       account_status, account_kind
-                 FROM users
-                 WHERE username = $1
-                    OR username = $2
-                    OR lower(email) = lower($1)
-                 ORDER BY CASE
-                              WHEN username = $1 THEN 0
-                              WHEN username = $2 THEN 1
-                              ELSE 2
-                          END
-                 LIMIT 1
-                   FOR SHARE
-                """,
-                username,
-                canonical_username,
-            )
-            if row and row["account_status"] != "active" and row["account_kind"] == "human":
-                raise AccountSuspendedError()
-            # SSO-provisioned accounts have no usable local password. Reject
-            # the local-login path explicitly with the same generic message
-            # so we don't leak which accounts are SSO-backed.
-            if row and (row["auth_provider"] != "local" or row["account_kind"] != "human"):
-                raise AuthenticationError("Invalid credentials")
-            if not row or not await verify_password_async(password, row["password_hash"]):
-                raise AuthenticationError("Invalid credentials")
-
-            # FOR SHARE serializes issuance with revocation's row UPDATE.
-            # Generation is authoritative, so freshly issued JWTs need no
-            # future iat/nbf to escape the legacy whole-second cutoff.
-            token = create_jwt(
-                str(row["id"]),
-                row["username"],
-                session_generation=row["session_generation"],
-            )
-            return {
-                "token": token,
-                "user": {
-                    "id": str(row["id"]),
-                    "username": row["username"],
-                    "email": row["email"],
-                    "display_name": row["display_name"],
-                    "is_admin": row["is_admin"],
-                },
-            }
+    async with pool.acquire() as conn, conn.transaction():
+        row = await verify_local_login(conn, username, password)
+        token = create_jwt(
+            str(row["id"]), row["username"], session_generation=row["session_generation"],
+        )
+        return {
+            "token": token,
+            "user": {
+                "id": str(row["id"]),
+                "username": row["username"],
+                "email": row["email"],
+                "display_name": row["display_name"],
+                "is_admin": row["is_admin"],
+            },
+        }
 
 
 # ── Keycloak SSO (optional external IdP) ─────────────────────────────
@@ -492,7 +483,7 @@ def _optional_external_string(claims: dict, name: str) -> str | None:
 def _assert_active_human(row) -> None:
     if row["account_status"] != "active":
         raise AccountSuspendedError()
-    if row["account_kind"] != "human":
+    if row["account_kind"] != "human" or row["monitoring_access"] is not None:
         raise ExternalIdentityConflictError()
 
 
@@ -512,7 +503,7 @@ async def _bound_external_user(conn, issuer: str, subject: str, *, lock_user: bo
     query = """
         SELECT u.id, u.username, u.email, u.display_name, u.is_admin,
                u.tokens_revoked_before, u.auth_provider,
-               u.account_status, u.account_kind,
+               u.account_status, u.account_kind, u.monitoring_access,
                e.id AS external_identity_id
           FROM external_identities e
           JOIN users u ON u.id = e.user_id
@@ -576,9 +567,10 @@ async def _refresh_bound_external_user(conn, row, claims: dict):
                  WHERE id = $1
                    AND account_status = 'active'
                    AND account_kind = 'human'
+                   AND monitoring_access IS NULL
              RETURNING id, username, email, display_name, is_admin,
                        tokens_revoked_before, auth_provider,
-                       account_status, account_kind
+                       account_status, account_kind, monitoring_access
                 """,
                 row["id"],
                 email_snapshot,
@@ -656,7 +648,7 @@ async def _adopt_authoritative_user(conn, issuer: str, subject: str, claims: dic
             """
             SELECT id, username, email, display_name, is_admin,
                    tokens_revoked_before, auth_provider,
-                   account_status, account_kind, is_recovery_admin
+                   account_status, account_kind, is_recovery_admin, monitoring_access
               FROM users WHERE lower(email) = $1
              ORDER BY id
                FOR UPDATE
@@ -670,10 +662,7 @@ async def _adopt_authoritative_user(conn, issuer: str, subject: str, claims: dic
         if len(targets) != 1:
             raise ExternalIdentityConflictError()
         target = targets[0]
-        if target["account_status"] != "active":
-            raise AccountSuspendedError()
-        if target["account_kind"] != "human":
-            raise ExternalIdentityConflictError()
+        _assert_active_human(target)
         if target["is_recovery_admin"]:
             raise ExternalIdentityConflictError()
         has_issuer_binding = await conn.fetchval(
@@ -744,7 +733,7 @@ async def _adopt_authoritative_user(conn, issuer: str, subject: str, claims: dic
         """
         SELECT id, username, email, display_name, is_admin,
                tokens_revoked_before, auth_provider,
-               account_status, account_kind
+               account_status, account_kind, monitoring_access
           FROM users WHERE id = $1
         """,
         target["id"],
@@ -955,7 +944,7 @@ async def _resolve_unbound_keycloak_user(
         """
         SELECT id, username, email, display_name, is_admin,
                tokens_revoked_before, auth_provider,
-               account_status, account_kind
+               account_status, account_kind, monitoring_access
           FROM users WHERE id = $1
         """,
         user_id,
@@ -1020,6 +1009,7 @@ async def _project_keycloak_principal(
             is_admin=resolved["is_admin"],
             auth_method="oauth",
             oauth_scopes=scopes,
+            oauth_audience=principal.audience,
         )
     )
 
@@ -1292,8 +1282,10 @@ async def create_pat(
     """
     import json
 
-    pool = await get_pool()
     key_class = _normalize_issuable_key_class(key_class)
+    if key_class == "pat":
+        require_pat_enabled()
+    pool = await get_pool()
     token_scopes = normalize_token_scopes(scopes)
     dedicated_operation_request_scope = SSO_OPERATION_REQUEST_SCOPE in token_scopes
     if dedicated_operation_request_scope:
@@ -1329,7 +1321,7 @@ async def create_pat(
     async with pool.acquire() as conn:
         async with role_authority_transaction(conn):
             if issuer is None:
-                user_row = await conn.fetchrow("SELECT account_status FROM users WHERE id=$1 FOR UPDATE", uuid.UUID(user_id))
+                user_row = await conn.fetchrow("SELECT account_status, monitoring_access FROM users WHERE id=$1 FOR UPDATE", uuid.UUID(user_id))
             else:
                 await conn.execute("SET LOCAL lock_timeout='5s'")
                 user_rows = await conn.fetch("SELECT * FROM users WHERE id=ANY($1::uuid[]) ORDER BY id FOR UPDATE",
@@ -1342,6 +1334,8 @@ async def create_pat(
                 raise NotFoundError("User", user_id)
             if user_row["account_status"] != "active":
                 raise AccountSuspendedError()
+            if user_row["monitoring_access"] is not None:
+                raise ForbiddenError("Monitoring accounts cannot hold API credentials")
             issued_at = datetime.now(timezone.utc)
             if expires_days:
                 try:
@@ -1651,6 +1645,19 @@ async def _verify_sso_rest_bearer(token: str) -> VerifiedPrincipal | None:
     return await verify_keycloak_access_v1(token, "api")
 
 
+async def resolve_tool_control_authorization(authorization: str) -> AuthenticatedUser | None:
+    """Choose a verifier by audience. A verifier refusal ends the request."""
+    token = _bearer_token(authorization)
+    if token is None:
+        return None
+    resource = settings.mcp_oauth_audience_effective
+    if resource and not token.startswith("akb_"):
+        audience = _unverified_claim(token, "aud")
+        if audience == resource or (isinstance(audience, list) and resource in audience):
+            return await resolve_mcp_authorization(authorization)
+    return await resolve_rest_user_authorization(authorization)
+
+
 async def resolve_mcp_authorization(authorization: str) -> AuthenticatedUser | None:
     """Resolve only token-store credentials or the MCP access-token profile."""
     _reset_request_credential_context()
@@ -1726,7 +1733,7 @@ async def _project_local_session_principal(
                        CEIL(EXTRACT(EPOCH FROM tokens_revoked_before))::bigint
                            AS revoked_epoch_ceil
                   FROM users
-                 WHERE id = $1 AND account_status = 'active'
+                 WHERE id = $1 AND account_status = 'active' AND monitoring_access IS NULL
                    FOR SHARE
                 """,
                 uuid.UUID(principal.subject),
@@ -1789,13 +1796,15 @@ async def _resolve_pat(raw_token: str) -> AuthenticatedUser | None:
               FROM users u
              WHERE t.user_id = u.id
                AND t.token_hash = $1
+               AND ($2::boolean OR t.key_class = 'service')
                AND (t.expires_at IS NULL OR t.expires_at > NOW())
-               AND u.account_status = 'active'
+               AND u.account_status = 'active' AND u.monitoring_access IS NULL
             RETURNING t.id AS token_id, t.user_id, t.scopes, t.vault_scope, t.key_class,
                       t.expires_at, u.username, u.email, u.display_name, u.is_admin,
                       u.account_kind
             """,
             token_hash,
+            settings.pat_enabled,
         )
         if not row:
             return None

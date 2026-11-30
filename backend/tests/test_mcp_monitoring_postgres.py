@@ -11,11 +11,13 @@ from app.mcp_monitoring.collector import Collector, Observation
 from app.mcp_monitoring.report import read_report
 from tests.test_event_tail_postgres import _fresh_database
 
+pytestmark = pytest.mark.live_services
 
-async def test_upgrade_preserves_existing_observations_and_metric_definitions():
+
+async def test_upgrade_preserves_existing_observations_and_metric_definitions(application_schema_template):
     from app.db import postgres
 
-    async with _fresh_database() as pool:
+    async with _fresh_database(application_schema_template) as pool:
         observation, actor, trace = uuid4(), uuid4(), uuid4()
         await pool.execute("""
             INSERT INTO mcp_monitoring.tool_calls
@@ -48,8 +50,8 @@ async def test_upgrade_preserves_existing_observations_and_metric_definitions():
         """) == "Empty"
 
 
-async def test_replica_flush_replay_and_retention():
-    async with _fresh_database() as pool:
+async def test_replica_flush_replay_and_retention(application_schema_template):
+    async with _fresh_database(application_schema_template) as pool:
         now = datetime.now(UTC)
         actor, pat = uuid4(), uuid4()
         original = Observation(uuid4(), now, actor, "human", "pat", pat, "akb_help", "ok", 2)
@@ -70,11 +72,15 @@ async def test_replica_flush_replay_and_retention():
         await first.tick()
         assert await pool.fetchval("SELECT COUNT(*) FROM mcp_monitoring.tool_calls") == 3
         end = datetime.now(UTC)
-        result = await read_report(now, end, actor, "pat", pat, None, 0, 0, 0)
+        unfiltered = await read_report(now, end, actor, "pat", None, None, 0, 0, 0)
+        credential, = unfiltered["credentials"]
+        ref = credential["pat_ref"]
+        assert ref != pat
+        result = await read_report(now, end, actor, "pat", ref, None, 0, 0, 0)
         assert result["summary"]["calls"] == 2 and result["summary"]["active_users"] == 1
-        assert result["credentials"][0]["label"] is None
+        assert result["credentials"][0]["label"] == credential["label"]
         with pytest.raises(NotFoundError):
-            await read_report(now, end, uuid4(), "pat", pat, None, 0, 0, 0)
+            await read_report(now, end, uuid4(), "pat", ref, None, 0, 0, 0)
         result = await read_report(now - timedelta(seconds=1), now, None, None, None, None, 0, 0, 0)
         assert result["summary"]["calls"] == 0
         assert await pool.fetchval("""
@@ -83,8 +89,8 @@ async def test_replica_flush_replay_and_retention():
         """)
 
 
-async def test_credential_status_uses_current_catalog_for_a_historical_window():
-    async with _fresh_database() as pool:
+async def test_credential_status_uses_current_catalog_for_a_historical_window(application_schema_template):
+    async with _fresh_database(application_schema_template) as pool:
         start = datetime.now(UTC) - timedelta(days=2)
         end = start + timedelta(hours=1)
         owner = await pool.fetchval(
@@ -115,22 +121,25 @@ async def test_credential_status_uses_current_catalog_for_a_historical_window():
         result = await report(owner)
         assert result["summary"]["calls"] == 4
         assert result["credential_status_as_of"] > expired_at
-        statuses = {pat: name for name, pat in keys.items()} | {None: "session_unverified"}
+        refs = {r["credential_status"]: r["pat_ref"] for r in result["credentials"]}
+        assert len(set(refs.values())) == 4
+        assert not set(keys.values()) & set(refs.values())
+        statuses = {ref: state for state, ref in refs.items()}
         for section in ("credentials", "recent_calls"):
-            assert {r["pat_id"]: r["credential_status"] for r in result[section]} == statuses
-            assert next(r["pat_expires_at"] for r in result[section] if r["pat_id"] == keys["expired"]) == expired_at
+            assert {r["pat_ref"]: r["credential_status"] for r in result[section]} == statuses
+            assert next(r["pat_expires_at"] for r in result[section] if r["pat_ref"] == refs["expired"]) == expired_at
         assert next(r["last_observed_at"] for r in result["credentials"] if r["auth_kind"] == "oauth") == observed
         await pool.execute("UPDATE users SET account_status='suspended' WHERE id=$1", owner)
         suspended = await report(owner)
-        assert {r["pat_id"]: r["credential_status"] for r in suspended["credentials"]} == {
-            **statuses, keys["active"]: "account_suspended",
+        assert {r["pat_ref"]: r["credential_status"] for r in suspended["credentials"]} == {
+            **statuses, refs["active"]: "account_suspended",
         }
 
 
-async def test_coverage_gaps_and_untruncated_totals():
+async def test_coverage_gaps_and_untruncated_totals(application_schema_template):
     start = datetime.now(UTC).replace(microsecond=0) - timedelta(hours=6)
     hour = timedelta(hours=1)
-    async with _fresh_database() as pool:
+    async with _fresh_database(application_schema_template) as pool:
         writer = uuid4()
         await pool.execute(
             "INSERT INTO mcp_monitoring.writers VALUES ($1,$2,$3,$3,true,1)", writer, start + hour, start + 4 * hour
@@ -183,8 +192,8 @@ async def test_coverage_gaps_and_untruncated_totals():
         assert paused["series"][0]["calls"] is None and paused["series"][0]["coverage"] == "unmeasured"
 
 
-async def test_usage_groups_from_observations_and_old_rows():
-    async with _fresh_database() as pool:
+async def test_usage_groups_from_observations_and_old_rows(application_schema_template):
+    async with _fresh_database(application_schema_template) as pool:
         since = datetime.now(UTC)
         user, pat = uuid4(), uuid4()
         # Older replicas can still flush their own column layout during rollout.
@@ -201,7 +210,9 @@ async def test_usage_groups_from_observations_and_old_rows():
                      search_returned,browse_page_size,browse_depth,browse_followup)
                 VALUES (gen_random_uuid(),$1,$2,'human','pat',$3,$4,'ok',$5,$6,$7,$8,$9)
             """, since, actor, pat, tool, duration, count, size, depth, followup)
-        args = (since, datetime.now(UTC), user, "pat", pat, None, 0, 0, 0)
+        end = datetime.now(UTC)
+        unfiltered = await read_report(since, end, user, "pat", None, None, 0, 0, 0)
+        args = (since, end, user, "pat", unfiltered["credentials"][0]["pat_ref"], None, 0, 0, 0)
         report = await read_report(*args)
         assert report["search_results"] == {"measured": 2, "empty": 1}
         assert len(report["browse_latency"]) == 3
@@ -215,13 +226,13 @@ async def test_usage_groups_from_observations_and_old_rows():
         ]
 
 
-async def test_added_and_retired_metric_history(monkeypatch):
+async def test_added_and_retired_metric_history(monkeypatch, application_schema_template):
     import json
 
     from app.mcp_monitoring.usage import ZeroRate
     from mcp_server.tools import TOOL_METRICS
 
-    async with _fresh_database():
+    async with _fresh_database(application_schema_template):
         tool = "fixture_lookup"
         monkeypatch.setitem(TOOL_METRICS, tool, (ZeroRate("miss", "Lookup misses", "returned"),))
         since = datetime.now(UTC)
@@ -238,10 +249,10 @@ async def test_added_and_retired_metric_history(monkeypatch):
         assert archived == {**active, "active": False}
 
 
-async def test_operations_are_actor_scoped_ordered_and_independent_of_recent_limit():
+async def test_operations_are_actor_scoped_ordered_and_independent_of_recent_limit(application_schema_template):
     from app.mcp_monitoring.report import read_operation_calls
 
-    async with _fresh_database():
+    async with _fresh_database(application_schema_template):
         start = datetime.now(UTC) - timedelta(minutes=5)
         end = start + timedelta(minutes=4)
         actor, other, pat, trace = (uuid4() for _ in range(4))
@@ -270,24 +281,27 @@ async def test_operations_are_actor_scoped_ordered_and_independent_of_recent_lim
         assert len(result["recent_calls"]) == 50
         assert len(result["operations"]) == 4
         op = next(r for r in result["operations"] if r["actor_id"] == actor and r["correlated"])
-        assert (op["id"], op["calls"], op["started_at"], op["elapsed_ms"]) == (trace, 52, start, 1500)
+        assert op["id"] != trace
+        assert (op["calls"], op["started_at"], op["elapsed_ms"]) == (52, start, 1500)
+        actor_report = await read_report(start, end, actor, "pat", None, None, 0, 0, 0)
+        pat_ref = actor_report["credentials"][0]["pat_ref"]
         assert len({r["id"] for r in result["operations"] if not r["correlated"]}) == 2
-        detail = await read_operation_calls(start, end, actor, None, None, None, trace, 0)
+        detail = await read_operation_calls(start, end, actor, None, None, None, op["id"], 0)
         assert detail["has_more"] and [c["tool"] for c in detail["calls"][:2]] == ["slow", "legacy"]
-        last = await read_operation_calls(start, end, actor, None, None, None, trace, 1)
+        last = await read_operation_calls(start, end, actor, None, None, None, op["id"], 1)
         assert not last["has_more"] and [c["position"] for c in last["calls"]] == [51, 52]
-        filtered = await read_operation_calls(start, end, actor, "pat", pat, "fast", trace, 0)
+        filtered = await read_operation_calls(start, end, actor, "pat", pat_ref, "fast", op["id"], 0)
         assert len(filtered["calls"]) == 50 and not filtered["has_more"]
-        assert not (await read_operation_calls(start, end, other, "pat", pat, None, trace, 0))["calls"]
-        subset = await read_report(start, end, actor, "pat", pat, "fast", 0, 0, 0)
+        assert not (await read_operation_calls(start, end, other, "pat", pat_ref, None, op["id"], 0))["calls"]
+        subset = await read_report(start, end, actor, "pat", pat_ref, "fast", 0, 0, 0)
         assert [(r["calls"], r["elapsed_ms"]) for r in subset["operations"]] == [(50, 50)]
 
 
-async def test_turn_and_trace_with_equal_keys_have_separate_sequences(monkeypatch):
+async def test_turn_and_trace_with_equal_keys_have_separate_sequences(monkeypatch, application_schema_template):
     from app.config import settings
     from app.mcp_monitoring.report import read_operation_calls
 
-    async with _fresh_database():
+    async with _fresh_database(application_schema_template):
         start = datetime.now(UTC) - timedelta(minutes=1)
         end = datetime.now(UTC)
         key, actor, other, pat = (uuid4() for _ in range(4))
@@ -304,17 +318,19 @@ async def test_turn_and_trace_with_equal_keys_have_separate_sequences(monkeypatc
             (actor, "turn", 2), (other, "turn", 1), (actor, "trace", 1),
         }
         monkeypatch.setattr(settings.mcp_monitoring, "tempo_query_url", "http://localhost")
-        detail = await read_operation_calls(start, end, actor, None, None, None, key, 0, "turn")
+        refs = {r["kind"]: r["id"] for r in result["operations"] if r["actor_id"] == actor}
+        assert len(set(refs.values())) == 2 and key not in refs.values()
+        detail = await read_operation_calls(start, end, actor, None, None, None, refs["turn"], 0, "turn")
         assert [(c["observation_id"], c["trace_available"]) for c in detail["calls"]] == [
             (call.observation_id, False), (sampled.observation_id, True),
         ]
-        assert len((await read_operation_calls(start, end, actor, None, None, None, key, 0))["calls"]) == 1
+        assert len((await read_operation_calls(start, end, actor, None, None, None, refs["trace"], 0))["calls"]) == 1
 
 
-async def test_conversation_takes_precedence_and_preserves_unlabelled_history():
+async def test_conversation_takes_precedence_and_preserves_unlabelled_history(application_schema_template):
     from app.mcp_monitoring.report import read_operation_calls
 
-    async with _fresh_database():
+    async with _fresh_database(application_schema_template):
         start = datetime.now(UTC) - timedelta(minutes=1)
         actor, key, pat, first_turn, parent = (uuid4() for _ in range(5))
         base = Observation(uuid4(), start, actor, "human", "oauth", None, "akb_help", "ok", 1,
@@ -340,17 +356,19 @@ async def test_conversation_takes_precedence_and_preserves_unlabelled_history():
         assert {(r["kind"], r["calls"], r["agent"]) for r in report["operations"]} == {
             ("conversation", 6, "Codex"), ("trace", 1, None), ("turn", 2, None), ("individual", 1, None),
         }
-        detail = await read_operation_calls(start, end, actor, None, None, None, key, 0, "conversation")
+        refs = {r["kind"]: r["id"] for r in report["operations"]}
+        pat_ref = next(r["pat_ref"] for r in report["credentials"] if r["auth_kind"] == "pat")
+        detail = await read_operation_calls(start, end, actor, None, None, None, refs["conversation"], 0, "conversation")
         assert [r["observation_id"] for r in detail["calls"]] == [e.observation_id for e in events]
-        assert len((await read_operation_calls(start, end, actor, None, None, None, key, 0))["calls"]) == 1
-        filtered = await read_operation_calls(start, end, actor, "pat", pat, None, key, 0, "conversation")
+        assert len((await read_operation_calls(start, end, actor, None, None, None, refs["trace"], 0))["calls"]) == 1
+        filtered = await read_operation_calls(start, end, actor, "pat", pat_ref, None, refs["conversation"], 0, "conversation")
         assert [r["observation_id"] for r in filtered["calls"]] == [e.observation_id for e in events[:3]]
 
 
-async def test_service_jobs_and_details_stay_out_of_human_reports():
+async def test_service_jobs_and_details_stay_out_of_human_reports(application_schema_template):
     from app.mcp_monitoring.report import read_operation_calls
 
-    async with _fresh_database():
+    async with _fresh_database(application_schema_template):
         actor, job, pat = uuid4(), uuid4(), uuid4()
         start = datetime.now(UTC) - timedelta(minutes=1)
         service = Observation(uuid4(), start, actor, "service", "service", None, "akb_put", "ok", 2,
@@ -371,11 +389,14 @@ async def test_service_jobs_and_details_stay_out_of_human_reports():
         assert machine["summary"]["service_key_calls"] == 2
         assert len(machine["operations"]) == 1 and machine["operations"][0]["calls"] == 3
         assert {r["auth_kind"] for r in machine["recent_calls"]} == {"service", "pat"}
-        detail = await read_operation_calls(*args, job, 0, "conversation", "service")
+        matching_operation = machine["operations"][0]
+        assert matching_operation["agent"] == "MCP client" and matching_operation["id"] != job
+        detail = await read_operation_calls(*args, matching_operation["id"], 0, "conversation", "service")
         assert {r["observation_id"] for r in detail["calls"]} == {r["observation_id"] for r in machine["recent_calls"]}
-        assert len((await read_operation_calls(*args, job, 0, "conversation"))["calls"]) == 1
+        assert len((await read_operation_calls(*args, human["operations"][0]["id"], 0, "conversation"))["calls"]) == 1
         # Revoked service-owned PATs have no live token row.
-        filtered = await read_report(start, end, actor, "pat", pat, None, 0, 0, 0, caller_kind="service")
+        pat_ref = next(r["pat_ref"] for r in machine["credentials"] if r["auth_kind"] == "pat")
+        filtered = await read_report(start, end, actor, "pat", pat_ref, None, 0, 0, 0, caller_kind="service")
         assert filtered["summary"]["calls"] == 1
 
 
@@ -399,7 +420,7 @@ async def test_failure_history_preserves_full_sequences_and_ranks_before_paging(
         end = datetime.now(UTC)
         args = (start, end, actor, None, None, None)
         report = await read_report(*args, 0, 0, 0, history_errors_only=True, tool_sort="errors")
-        available = await pool.fetchval("SELECT applied_at FROM schema_migrations WHERE filename='138_mcp_call_error_code.py'")
+        available = await pool.fetchval("SELECT applied_at FROM schema_migrations WHERE filename='139_mcp_call_error_code.py'")
         assert available and report["collection"]["error_codes_supported_from"] == available
         assert report["summary"]["calls"] == 57
         assert sum(i["succeeded"] or 0 for i in report["series"]) == 56
