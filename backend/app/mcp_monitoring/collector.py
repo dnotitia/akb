@@ -15,7 +15,7 @@ from typing import Any, NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
-from mcp.shared.exceptions import MCPError
+from mcp.shared.jsonrpc_dispatcher import handler_exception_to_error_data
 from mcp.types import CallToolResult
 from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
@@ -323,8 +323,10 @@ async def _observe_completion(
         outcome = "cancelled"
         raise
     except Exception as exc:
-        if isinstance(exc, MCPError):
-            capture_error_code(str(exc.code))
+        # Record the code the SDK puts on the wire, including -32602 for
+        # malformed params that raise a pydantic ValidationError.
+        if (error := handler_exception_to_error_data(exc)) is not None:
+            capture_error_code(str(error.code))
         outcome = "rpc_error"
         raise
     finally:

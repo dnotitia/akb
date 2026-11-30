@@ -4,6 +4,8 @@ from uuid import uuid4
 
 import pytest
 from mcp.shared.exceptions import MCPError
+from mcp.types import CallToolRequestParams
+from pydantic import ValidationError
 from starlette.datastructures import Headers
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
@@ -64,9 +66,18 @@ async def test_concurrent_failures_keep_only_their_own_catalog_codes(monkeypatch
     async def rpc_failure(_ctx):
         raise MCPError(-32602, "sensitive error message")
 
+    async def malformed_params(_ctx):
+        # The SDK raises ValidationError for malformed tools/call params and answers -32602.
+        CallToolRequestParams.model_validate({"name": "akb_help", "arguments": "sensitive"})
+
     await asyncio.gather(tool_failure("not_found"), tool_failure("sensitive-error-code"))
     with pytest.raises(MCPError):
         await module.observe_tool(ctx, rpc_failure)
+    with pytest.raises(ValidationError):
+        await module.observe_tool(ctx, malformed_params)
+    assert [(r.outcome, r.error_code) for r in recorder.queue if r.outcome == "rpc_error"] == [
+        ("rpc_error", "-32602"), ("rpc_error", "-32602"),
+    ]
     assert {(r.outcome, r.error_code) for r in recorder.queue} == {
         ("tool_error", "not_found"), ("tool_error", None), ("rpc_error", "-32602"),
     }
@@ -207,14 +218,13 @@ def test_only_calls_already_outside_a_completed_policy_get_the_historical_notice
     end = datetime.now(UTC) - timedelta(days=1)
     prior = TempoRetentionPeriod(ended_at=end, hours=48)
     cfg = McpMonitoringSettings(tempo_retention_hours=720, tempo_retention_history=[prior])
-    trace = uuid4()
     boundary = end - timedelta(hours=48)
-    old = _missing_span(boundary, trace, cfg, trace_found=False)
+    old = _missing_span(boundary, cfg, trace_found=False)
     assert old.status_code == 410 and old.detail["code"] == "trace_outside_previous_retention"
-    assert "48-hour" in old.detail["message"] and old.detail["trace_id"] == trace.hex
+    assert "48-hour" in old.detail["message"] and "trace_id" not in old.detail
     for retained in (boundary + timedelta(microseconds=1), end):
-        assert _missing_span(retained, trace, cfg, trace_found=False).detail["code"] == "trace_not_found"
-    assert _missing_span(boundary, trace, cfg, trace_found=True).detail["code"] == "trace_span_not_found"
+        assert _missing_span(retained, cfg, trace_found=False).detail["code"] == "trace_not_found"
+    assert _missing_span(boundary, cfg, trace_found=True).detail["code"] == "trace_span_not_found"
     with pytest.raises(ValidationError):
         McpMonitoringSettings(tempo_retention_history=[prior, prior])
 

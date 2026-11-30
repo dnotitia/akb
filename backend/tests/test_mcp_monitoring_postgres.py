@@ -400,10 +400,10 @@ async def test_service_jobs_and_details_stay_out_of_human_reports(application_sc
         assert filtered["summary"]["calls"] == 1
 
 
-async def test_failure_history_preserves_full_sequences_and_ranks_before_paging():
+async def test_failure_history_preserves_full_sequences_and_ranks_before_paging(application_schema_template):
     from app.mcp_monitoring.report import read_operation_calls
 
-    async with _fresh_database() as pool:
+    async with _fresh_database(application_schema_template) as pool:
         start = datetime.now(UTC) - timedelta(minutes=5)
         actor, job = uuid4(), uuid4()
         base = Observation(uuid4(), start, actor, "human", "oauth", None, "akb_browse", "tool_error", 22,
@@ -430,8 +430,9 @@ async def test_failure_history_preserves_full_sequences_and_ranks_before_paging(
         assert failed["error_code"] == "invalid_argument" and failed["error_reason"]
         assert failed["error_diagnostic"] == base.error_diagnostic
         [operation] = report["operations"]
-        assert (operation["id"], operation["calls"], operation["succeeded"], operation["errors"]) == (job, 2, 1, 1)
-        seq = await read_operation_calls(*args, job, 0, "conversation")
+        assert operation["id"] != job  # Reports expose the scoped operation reference.
+        assert (operation["calls"], operation["succeeded"], operation["errors"]) == (2, 1, 1)
+        seq = await read_operation_calls(*args, operation["id"], 0, "conversation")
         assert {(r["error_code"], r["error_diagnostic"]) for r in seq["calls"]} == {
             ("invalid_argument", base.error_diagnostic), (None, None),
         }

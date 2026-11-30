@@ -245,19 +245,21 @@ it("drills from tool errors into a failed call and opens the single operation's 
     started_at: report.window.from, finished_at: report.window.to, elapsed_ms: 1, user_label: call.user_label,
     trace_calls: 1, trace_observation_id: call.observation_id };
   vi.mocked(getMcpMonitoring).mockResolvedValue({ ...report, operations: [op], recent_calls: [call],
-    tools: [{ ...report.tools[0], errors: 1 }] });
+    summary: { ...summary, errors: 1 }, tools: [{ ...report.tools[0], errors: 1 }] });
   vi.mocked(getMcpCallTrace).mockResolvedValue({ spans: [] });
   renderPage();
   const operations = within(await screen.findByRole("table", { name: "Operations" }));
   expect(operations.getByText("Failed")).toBeVisible();
   await userEvent.click(operations.getByRole("button", { name: "View trace" }));
-  expect(await within(await screen.findByRole("dialog")).findByText("test-trace")).toBeVisible();
+  expect(await within(await screen.findByRole("dialog")).findByText(call.observation_id)).toBeVisible();
   await userEvent.keyboard("{Escape}");
   await userEvent.click(screen.getByRole("button", { name: "Inspect 1 error for akb_help" }));
   const recent = within(await screen.findByRole("table", { name: "Recent calls" }));
   expect(recent.getByText("permission_denied")).toBeVisible();
   expect(recent.getByText(failure.error_reason)).toBeVisible();
   expect(screen.getByRole("checkbox", { name: "Errors only" })).toBeChecked();
+  // The only failed call is shown, so the 3 total calls must not read as truncation.
+  expect(screen.queryByText(/Showing the latest/)).toBeNull();
   const params = vi.mocked(getMcpMonitoring).mock.lastCall![0];
   expect(params.get("tool")).toBe("akb_help");
   expect(params.get("history_errors_only")).toBe("true");

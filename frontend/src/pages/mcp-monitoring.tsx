@@ -57,15 +57,17 @@ function CredentialState({ info }: { info: CredentialInfo }) {
   </div>;
 }
 
-function RecentCalls({ report, service }: { report: MonitoringReport; service: boolean }) {
+function RecentCalls({ report, service, errorsOnly }: { report: MonitoringReport; service: boolean; errorsOnly: boolean }) {
   const calls = report.recent_calls;
+  const total = errorsOnly ? report.summary.errors : report.summary.calls;
+  const noun = errorsOnly ? "failed calls" : "calls";
   const [selected, setSelected] = useState<MonitoringReport["recent_calls"][number] | null>(null);
   return (
     <Panel>
       <PanelHeader label="Recent calls" />
-      {!calls.length ? <p className="p-4 text-sm text-foreground-muted">No observed calls in this selection.</p> : <>
-        {calls.length < report.summary.calls && <p className="px-4 pt-3 text-sm text-foreground-muted">
-          Showing the latest {calls.length} of {report.summary.calls} calls.
+      {!calls.length ? <p className="p-4 text-sm text-foreground-muted">No observed {noun} in this selection.</p> : <>
+        {calls.length < total && <p className="px-4 pt-3 text-sm text-foreground-muted">
+          Showing the latest {calls.length} of {total} {noun}.
         </p>}
         <div className="overflow-x-auto"><table aria-label="Recent calls" className="w-full text-left text-sm tabular-nums">
           <thead className="text-xs text-foreground-muted"><tr>
@@ -97,7 +99,8 @@ export default function McpMonitoringPage() {
   const service = caller === "service";
   const titles = { users: service ? "Service callers" : "Users", credentials: "Credentials" };
   const [days, setDays] = useState("7");
-  const jumpToHistory = useRef(false);
+  const [jumpRequest, setJumpRequest] = useState(0);
+  const handledJump = useRef(0);
   const historyRef = useRef<HTMLDivElement>(null);
   const [errorsOnly, setErrorsOnly] = useState(false);
   const [toolSort, setToolSort] = useState("calls");
@@ -136,16 +139,16 @@ export default function McpMonitoringPage() {
     update({ ...filters, tool });
     setHistoryView("recent");
     setErrorsOnly(true);
-    jumpToHistory.current = true;
+    setJumpRequest(n => n + 1);
   }
   const report = query.data;
   useEffect(() => {
-    if (report && jumpToHistory.current) {
-      jumpToHistory.current = false;
+    if (report && jumpRequest !== handledJump.current) {
+      handledJump.current = jumpRequest;
       historyRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
       historyRef.current?.scrollIntoView?.({ block: "start" });
     }
-  }, [report, historyView, errorsOnly]);
+  }, [report, jumpRequest]);
   const measured = report?.series.some((point) => point.coverage !== "unmeasured");
   const denied = query.error instanceof ApiError && [401, 403].includes(query.error.status);
   async function signOut() {
@@ -222,7 +225,7 @@ export default function McpMonitoringPage() {
               <McpOperations key={params.toString()} report={report} filters={params} page={pages.operations}
                 setPage={operations => setPages({ ...pages, operations })} />
             </TabsContent>
-            <TabsContent value="recent"><RecentCalls report={report} service={service} /></TabsContent>
+            <TabsContent value="recent"><RecentCalls report={report} service={service} errorsOnly={errorsOnly} /></TabsContent>
           </Tabs>
           <McpToolUsage metrics={report.metrics} onView={(key, group, page) =>
             setMetricViews(previous => ({ ...previous, [key]: { group, page } }))} />
