@@ -15,12 +15,14 @@ from typing import Any, NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp.shared.jsonrpc_dispatcher import handler_exception_to_error_data
 from mcp.types import CallToolResult
 from opentelemetry import trace
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
 from app.config import settings
 from app.db.postgres import get_pool
+from app.mcp_monitoring.errors import CallFailure, capture_error_code, current_failure
 from app.mcp_monitoring.usage import CallMeasurements, current_usage
 from app.services._backfill import BackfillRunner
 from app.services.auth_service import AuthenticatedUser
@@ -115,6 +117,8 @@ class Observation(NamedTuple):
     agent_turn_id: UUID | None = None
     conversation_key: UUID | None = None
     conversation_agent: str | None = None
+    error_code: str | None = None
+    error_diagnostic: str | None = None
 
 
 class Collector:
@@ -155,6 +159,7 @@ class Collector:
         parent = _request_trace_id(ctx)
         actor = UUID(user.user_id)
         conversation, agent = _conversation(ctx, actor)
+        failure = current_failure.get() if outcome in ("tool_error", "rpc_error") else None
         self.queue.append(
             Observation(
                 uuid4(),
@@ -174,6 +179,8 @@ class Collector:
                 _agent_turn_id(ctx.meta or {}) if parent is None else None,
                 conversation,
                 agent,
+                failure.code if failure else None,
+                failure.diagnostic if failure else None,
             )
         )
 
@@ -205,8 +212,8 @@ class Collector:
                     """
                     INSERT INTO mcp_monitoring.tool_calls
                         (observation_id,finished_at,actor_id,account_kind,auth_kind,pat_id,tool,outcome,duration_ms,trace_id,span_id,
-                         usage,started_at,request_trace_id,agent_turn_id,conversation_key,conversation_agent)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) ON CONFLICT (observation_id) DO NOTHING
+                         usage,started_at,request_trace_id,agent_turn_id,conversation_key,conversation_agent,error_code,error_diagnostic)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) ON CONFLICT (observation_id) DO NOTHING
                 """,
                     batch,
                 )
@@ -291,8 +298,9 @@ async def observe_tool(ctx: ServerRequestContext[Any, Any], call_next: CallNext)
     from mcp_server.tools import TOOL_METRICS, catalog_tool_name
 
     tool = catalog_tool_name((ctx.params or {}).get("name"))
-    if collector.running and settings.mcp_monitoring.enabled and (metrics := TOOL_METRICS.get(tool)):
-        with current_usage.set(CallMeasurements(metrics)):
+    if collector.running and settings.mcp_monitoring.enabled:
+        metrics = TOOL_METRICS.get(tool)
+        with current_failure.set(CallFailure()), current_usage.set(CallMeasurements(metrics) if metrics else None):
             return await _observe_completion(ctx, call_next, user, tool)
     return await _observe_completion(ctx, call_next, user, tool)
 
@@ -314,7 +322,11 @@ async def _observe_completion(
     except asyncio.CancelledError:
         outcome = "cancelled"
         raise
-    except Exception:
+    except Exception as exc:
+        # Record the code the SDK puts on the wire, including -32602 for
+        # malformed params that raise a pydantic ValidationError.
+        if (error := handler_exception_to_error_data(exc)) is not None:
+            capture_error_code(str(error.code))
         outcome = "rpc_error"
         raise
     finally:
