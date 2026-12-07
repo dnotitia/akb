@@ -18,7 +18,7 @@
     "@modelcontextprotocol/client": "2.4.0"
   },
   "devDependencies": {
-    "@modelcontextprotocol/inspector": "2.4.0"
+    "@modelcontextprotocol/inspector": "2.18.0"
   },
   "files": ["bin/", "lib/", "CHANGELOG.md"],
   "keywords": ["mcp", "akb", "knowledge-base", "claude-code", "cursor", "copilot", "ai-agent"],

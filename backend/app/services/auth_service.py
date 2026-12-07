@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import secrets
 import uuid
@@ -1614,16 +1615,14 @@ def _unverified_authorized_party(token: str) -> str | None:
 
 
 def _unverified_claim(token: str, name: str):
+    # Read the payload segment only. This peek selects which verifier runs, so
+    # it must not depend on the signature segment: PyJWT >= 2.15 rejects a
+    # malformed signature even with verify_signature=False, which would send a
+    # tampered tool token to the REST verifier instead of the one it names.
     try:
-        claims = jwt.decode(
-            token,
-            options={
-                "verify_signature": False,
-                "verify_exp": False,
-                "verify_aud": False,
-            },
-        )
-    except (jwt.PyJWTError, TypeError, ValueError):
+        _header, payload, _signature = token.split(".")
+        claims = json.loads(jwt.utils.base64url_decode(payload))
+    except (TypeError, ValueError):
         return None
     return claims.get(name) if isinstance(claims, dict) else None
 

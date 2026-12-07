@@ -7,6 +7,11 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- Security dependency updates: `pillow==13.0.0`, `pyjwt==2.15.1`,
+  `gitpython==3.2.1`, `mcp[cli]==2.2.0` / `mcp-types==2.2.0`. Bearer routing
+  by audience now reads the token payload directly, so a token with a
+  malformed signature is still refused by the verifier its audience names
+  instead of falling through to the REST verifier.
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain
   their existing receipts and policy errors. A pending call observes a grant

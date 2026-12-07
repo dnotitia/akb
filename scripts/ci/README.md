@@ -371,7 +371,7 @@ runtime check. The supported package runtime floors follow the
 [October 2026 Node.js security release](https://nodejs.org/en/blog/vulnerability/october-2026-security-releases).
 
 The smoke uses security-patched Node.js (`^22.23.4 || ^24.22.1 || ^26.12.1`) and the exact-pinned
-`@modelcontextprotocol/inspector@2.4.0` public executable. For each selected
+`@modelcontextprotocol/inspector@2.18.0` public executable. For each selected
 transport it runs `initialize`, `tools/list --strict --format json`, and
 `akb_list_vaults({})` through the actual Inspector child process. It reports
 HTTP and stdio independently, retains Inspector diagnostics and warnings,
