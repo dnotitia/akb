@@ -4,3 +4,7 @@ allowBuilds:
   esbuild: true
   msw: true
 engineStrict: true
+overrides:
+  glob@<14.0.6: ^14.0.6
+  minimatch@<11.0.8: ^11.0.8
+  postcss-selector-parser@<6.1.5: ^6.1.5
