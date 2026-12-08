@@ -1176,17 +1176,17 @@ def _edge_type_property() -> dict[str, Any]:
 def _resource_label_properties() -> dict[str, Any]:
     """Optional fields a graph node and a relation row carry about their resource.
 
-    Set only when the resource resolves in the vault. ``name`` (a separate,
-    always-present property) is the title when the resource has one; these add
-    the parts a client needs to draw it without a second request, and when it
-    last changed (``updated_at``, absent when the store has no time for it).
+    Set only when the resource resolves in the vault (a document's ``path``
+    always). ``name`` (a separate property) is the title; these add the parts
+    a client needs to draw it without a second request, and when it last
+    changed (``updated_at``, absent when the store has no time for it).
     """
     return {
         "title": {
             "type": "string",
             "description": (
-                "A document's real title, absent when it has none (its `name` is then its path); "
-                "a table's or file's name."
+                "A document's title, as the document API serves it; a table's or file's name. "
+                "Absent when the vault does not hold the resource."
             ),
         },
         "doc_type": {
@@ -1207,8 +1207,8 @@ def _resource_label_properties() -> dict[str, Any]:
             "format": "date-time",
             "description": (
                 "When the resource last changed, UTC to the second (`2026-10-20T13:08:25Z`); "
-                "absent when unknown. A document: its head revision's time on a native "
-                "installation, its catalog `updated_at` otherwise. A table: its creation or last "
+                "absent when unknown. A document: when its head revision was published on a "
+                "native installation, its catalog `updated_at` otherwise. A table: its creation or last "
                 "schema change (writing rows does not move it). A file: its last confirmed "
                 "upload, replacement or size update."
             ),

@@ -51,13 +51,13 @@ class KnowledgeResponse(BaseModel):
 
 
 class GraphNode(KnowledgeResponse):
-    """A resource in a graph. ``name`` is its title when it has one.
+    """A resource in a graph. ``name`` is its title.
 
-    ``title`` / ``doc_type`` / ``tags`` / ``path`` are set only when the
-    resource resolves in the vault: a document carries all four (``title``
-    only if it has a real one), a table or file just ``title``.
-    ``updated_at`` (UTC, ``YYYY-MM-DDTHH:MM:SSZ``) says when the resource last
-    changed and is left out when that is unknown.
+    ``title`` / ``doc_type`` / ``tags`` are set only when the resource
+    resolves in the vault: a document carries all three, a table or file just
+    ``title``. A document also carries its ``path``. ``updated_at`` (UTC,
+    ``YYYY-MM-DDTHH:MM:SSZ``) says when the resource last changed and is left
+    out when that is unknown.
     """
 
     uri: str
@@ -87,8 +87,8 @@ class RelationItem(KnowledgeResponse):
     resource_type: ResourceType
     kind: EdgeKind
     edge_type: EdgeType
-    # The resource at the other end: ``name`` is its title when it has one, and
-    # the rest follow `GraphNode` (set only when the resource resolves).
+    # The resource at the other end: ``name`` is its title, and the rest
+    # follow `GraphNode` (set only when the resource resolves).
     name: str | None = None
     title: str | None = None
     doc_type: str | None = None

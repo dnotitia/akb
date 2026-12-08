@@ -2809,16 +2809,15 @@ export const grepDocs = (query: string, vaults?: string[] | string, limit = 20, 
 export type EdgeType = "strong" | "weak";
 export interface GraphApiNode {
   uri: string;
-  // The node's title when it has one; a document without a title is named by
-  // its path.
+  // The node's title; a document the vault does not hold is named by its path.
   name?: string;
   resource_type?: string;
   degree?: number | null;
   depth?: number | null;
   // What the server knows about the resource, set only when it resolves in the
   // vault and optional so an older server stays valid. `title` is a document's
-  // real title (absent when it has none) or a table's / file's name; `doc_type`,
-  // `tags` and `path` are documents only.
+  // title or a table's / file's name; `doc_type`, `tags` and `path` are
+  // documents only.
   title?: string;
   doc_type?: string;
   tags?: string[];
@@ -2929,8 +2928,8 @@ export interface RelationRow {
   resource_type?: string;
   kind: "implicit" | "explicit";
   edge_type?: EdgeType;
-  // The other side's title when it has one (else its path), plus the same
-  // optional fields as GraphApiNode.
+  // The other side's title (its path when the vault does not hold it), plus the
+  // same optional fields as GraphApiNode.
   name?: string;
   title?: string;
   doc_type?: string;

@@ -1255,10 +1255,9 @@ or Markdown link that generated them. Each row also includes `edge_type`
 (`strong` or `weak`): implicit rows are always `weak`, and an explicit row is
 `strong` unless it was linked as `weak`. Relations never cross vaults.
 
-Each row names the resource at the other end: `name` is its title when it has
-one (a document without a title is named by its path). A document row also
-carries `title` (only when it has a real one), `doc_type`, `tags` and `path`; a
-table or file row carries `title`. Each row also has `updated_at` (UTC, e.g.
+Each row names the resource at the other end: `name` is its title. A document
+row also carries `title`, `doc_type`, `tags` and `path`; a table or file row
+carries `title`. Each row also has `updated_at` (UTC, e.g.
 `2026-10-20T13:08:25Z`): when that resource last changed; absent if unknown.""",
 
     "akb_graph": """# akb_graph — Knowledge Graph (Cross-Type)
@@ -1280,11 +1279,10 @@ Pass either `vault` (full vault graph) or `uri` (graph anchored on one resource)
 Each edge carries `kind` (`explicit` | `implicit`) and `edge_type` (`strong` |
 `weak`; implicit edges are always `weak`).
 
-Each node's `name` is its title when it has one (a document without a title is
-named by its path). A document node also carries `title` (only when it has a
-real one), `doc_type`, `tags` and `path`; a table or file node carries `title`.
-Each node also has `updated_at` (UTC, e.g. `2026-10-20T13:08:25Z`): when its
-resource last changed; absent when unknown.
+Each node's `name` is its title. A document node also carries `title`,
+`doc_type`, `tags` and `path`; a table or file node carries `title`. Each node
+also has `updated_at` (UTC, e.g. `2026-10-20T13:08:25Z`): when its resource
+last changed; absent when unknown.
 
 `edge_type` restricts the walk itself: a neighbour reachable only through an
 edge of the other strength is not visited, so `limit` is spent on the
