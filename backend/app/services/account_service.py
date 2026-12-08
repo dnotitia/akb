@@ -16,10 +16,12 @@ from app.exceptions import (
     ExternalIdentityConflictError,
     ExternalIdentityAdoptionNotRequestedError,
     ExternalIdentityIssuerMismatchError,
+    ForbiddenError,
     NotFoundError,
     RecoveryAdminProtectedError,
     ServiceIdentityAdoptionError,
     ValidationError,
+    AKBError,
 )
 from app.repositories.events_repo import emit_event
 from app.services.account_markers import (
@@ -167,6 +169,19 @@ async def ensure_human_external_identity(
                     issuer,
                     subject,
                 )
+                try:
+                    actor_uuid = uuid.UUID(actor_id)
+                except (TypeError, ValueError):
+                    actor_uuid = None
+                machine_actor = actor_uuid is not None and await conn.fetchval(
+                    "SELECT account_kind='service' FROM users WHERE id=$1", actor_uuid,
+                )
+                if bound is None and machine_actor and existing_user_uuid is not None:
+                    # Activation, ACL and offboarding of an admitted UUID do
+                    # not require another login binding. Adding a new binding
+                    # to that UUID is an exact, human-granted operation.
+                    raise AKBError("An exact identity operation is required.", 403,
+                                   code="bounded_identity_operation_required")
                 if bound is not None:
                     if is_retired_recovery_admin_password(bound["password_hash"]):
                         raise RecoveryAdminProtectedError()
@@ -244,7 +259,7 @@ async def ensure_human_external_identity(
                         )
                         if len(rows) > 1:
                             raise ExternalIdentityConflictError()
-                        if rows and not adopt_unbound_email:
+                        if rows and (machine_actor or not adopt_unbound_email):
                             raise ExternalIdentityAdoptionNotRequestedError(
                                 str(rows[0]["id"])
                             )
@@ -731,7 +746,6 @@ async def get_managed_account_state(
         settings.sso_human_auth_enabled
         and settings.keycloak_enabled
         and settings.keycloak_enrollment_mode == "invite_only"
-        and not settings.keycloak_link_by_email
         and settings.keycloak_require_verified_email
     )
     if not profile_ready:
@@ -754,7 +768,7 @@ async def set_user_admin(user_id: str, *, is_admin: bool, actor_id: str) -> dict
         async with role_authority_transaction(conn):
             current = await conn.fetchrow(
                 """
-                SELECT account_status, account_kind, is_recovery_admin
+                SELECT account_status, account_kind, is_recovery_admin, monitoring_access
                   FROM users WHERE id = $1
                    FOR UPDATE
                 """,
@@ -764,6 +778,8 @@ async def set_user_admin(user_id: str, *, is_admin: bool, actor_id: str) -> dict
                 raise NotFoundError("Human user", user_id)
             if not is_admin and current["is_recovery_admin"]:
                 raise RecoveryAdminProtectedError()
+            if is_admin and current["monitoring_access"] is not None:
+                raise ForbiddenError("Monitoring accounts cannot become administrators")
             if is_admin and current["account_status"] != "active":
                 raise AccountSuspendedError()
             row = await conn.fetchrow(

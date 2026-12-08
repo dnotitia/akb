@@ -23,12 +23,14 @@ async function fixture(page: Page, dark = false, count = 4) {
     };
     if (path.endsWith("/auth/config"))
       json = {
-        schema_version: 2,
+        schema_version: 3,
         auth_mode: "local",
         local_auth: { enabled: true },
         keycloak: { enabled: false, browser_session_ready: false },
         providers: [],
         mcp_oauth: { enabled: false },
+        personal_access_tokens: { enabled: true },
+        mcp_endpoint_url: "https://akb.example.test/mcp/",
       };
     else if (path.endsWith("/auth/me"))
       json = {
@@ -93,7 +95,7 @@ for (const dark of [false, true])
       const roster = page.getByRole("table", { name: "Vault members" });
       await expect(roster).toBeVisible();
       await expect(
-        page.getByRole("heading", { level: 2, name: "Members", exact: true }),
+        page.getByRole("heading", { level: 1, name: "Members", exact: true }),
       ).toBeVisible();
       await expect(
         page.getByRole("link", { name: "Change in Settings", exact: true }),

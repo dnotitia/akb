@@ -16,7 +16,7 @@ async function fixture(page: Page, { compact = false, dark = false } = {}) {
   await page.route("**/health/**", route => route.fulfill({ json: {} }));
   await page.route("**/api/v1/**", route => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 2, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false } } });
+    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 3, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/" } });
     if (path.endsWith("/auth/me")) return route.fulfill({ json: { user_id: "sidebar-user", username: "reader", display_name: "Workspace reader", email: "reader@example.invalid", is_admin: false, auth_method: "local", key_class: null } });
     if (path.endsWith("/vaults")) return route.fulfill({ json: { vaults: [{ id: "team-id", name: "team", role: "owner" }] } });
     if (path.endsWith("/info")) return route.fulfill({ json: { name: "team", role: "owner", document_count: 1, collection_count: 1 } });
@@ -56,18 +56,16 @@ test("Vault expansion survives internal routes and history, then resets across t
   const sidebar = page.getByTestId("app-sidebar");
   await expectCompact(page, true);
   const sections = page.getByRole("navigation", { name: "Vault sections" });
-  const vaultMenu = page.getByRole("button", { name: "Navigate in team", exact: true });
   const currentPage = page.getByRole("navigation", { name: "Current page", exact: true }).locator('[aria-current="page"]');
   await sidebar.getByRole("button", { name: "Expand sidebar", exact: true }).click();
-  await vaultMenu.click();
-  await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
+  await page.getByRole("navigation", { name: "Vault pages", exact: true }).getByRole("link", { name: "Settings", exact: true }).click();
   await expect(page).toHaveURL(/\/vault\/team\/settings$/);
   await expect(currentPage).toHaveText("Settings");
   await expect(sections).toHaveCount(0);
   await expectCompact(page, false);
   await page.goBack();
   await expect(page).toHaveURL(/\/vault\/team$/);
-  await expect(currentPage).toHaveText("Overview");
+  await expect(currentPage).toHaveText("team");
   await expect(sections).toHaveCount(0);
   await expectCompact(page, false);
   await page.goForward();

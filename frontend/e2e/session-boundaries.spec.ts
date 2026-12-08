@@ -7,7 +7,7 @@ async function fixture(page: Page) {
   await page.route("**/health**", route => route.fulfill({ json: {} }));
   await page.route("**/api/v1/**", route => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 2, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false } } });
+    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 3, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/" } });
     if (path.endsWith("/auth/me")) return route.fulfill({ json: { user_id: "boundary-a", username: "alice", display_name: "Alice", email: "alice@example.test", auth_method: "local", is_admin: false } });
     if (path.endsWith("/vaults")) return route.fulfill({ json: { vaults: [{ id: "fixture-vault", name: "fixture", role: "owner" }] } });
     if (path.endsWith("/info")) return route.fulfill({ json: { name: "fixture", description: "Fixture vault", role: "owner", role_source: "member", public_access: "none", is_archived: false, is_external_git: false } });
@@ -53,20 +53,25 @@ test("Settings protects indexed browser Back and Forward, then replays each appr
   await expect(settings(page)).toHaveCount(0);
 });
 
-test("Guide draft protects a global sidebar link and approved leave does not ask twice", async ({ page }) => {
+test("Guide draft guards modal dismissal and approved leave does not ask twice", async ({ page }) => {
   await fixture(page);
   await page.goto("/vault/fixture/settings#skill");
   await page.getByRole("button", { name: "Edit guide", exact: true }).click();
-  await page.getByRole("textbox", { name: "Vault guide body" }).fill("Keep this guide draft");
-  await page.getByRole("link", { name: "AKB home — Agent Knowledgebase" }).click();
-  const prompt = page.getByRole("dialog", { name: "Discard unsaved settings changes?" });
+  const guide = page.getByRole("dialog", { name: "Document preview", exact: true });
+  const body = guide.getByRole("textbox", { name: "Vault guide body" });
+  const close = guide.getByRole("button", { name: "Close dialog", exact: true });
+  await body.fill("Keep this guide draft");
+  await close.click();
+  const prompt = page.getByRole("dialog", { name: "Leave this document?" });
   await expect(prompt).toBeVisible();
   await prompt.getByRole("button", { name: "Keep editing" }).click();
-  await expect(page.getByRole("textbox", { name: "Vault guide body" })).toHaveValue("Keep this guide draft");
-  await page.getByRole("link", { name: "AKB home — Agent Knowledgebase" }).click();
-  await prompt.getByRole("button", { name: "Discard changes and leave" }).click();
-  await expect(page).toHaveURL(/\/$/);
+  await expect(body).toContainText("Keep this guide draft");
+  await close.click();
+  await prompt.getByRole("button", { name: "Leave document" }).click();
+  await expect(page).toHaveURL(/\/vault\/fixture\/settings#skill$/);
   await expect(prompt).toHaveCount(0);
+  await page.getByRole("link", { name: "AKB home — Agent Knowledgebase" }).click();
+  await expect(page).toHaveURL(/\/$/);
 });
 
 test("Password form errors preserve the session and success explains its real revocation", async ({ page }) => {
@@ -207,7 +212,7 @@ test("Settings history approval does not bypass or obscure a dirty underlying do
   await expect(preview).toHaveCount(0);
   const document = page.getByRole("region", { name: "Document workspace", exact: true });
   await expect(document).toHaveAttribute("data-presentation", "page");
-  await document.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByRole("group", { name: "Document reading tools", exact: true }).getByRole("button", { name: "Edit", exact: true }).click();
   await expect(document.getByRole("textbox", { name: "Document body (markdown)", exact: true })).toBeVisible();
   await document.getByLabel("Document title", { exact: true }).fill("Underlying draft");
   await openSettings(page);

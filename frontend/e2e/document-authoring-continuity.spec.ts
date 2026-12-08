@@ -15,7 +15,7 @@ async function fixture(page: Page, dark = false, content = "# Reading\n\nKeep th
   await page.route("**/health/**", route => route.fulfill({ json: {} }));
   await page.route("**/api/v1/**", route => {
     const pathname = new URL(route.request().url()).pathname;
-    if (pathname.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 2, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false } } });
+    if (pathname.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 3, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/" } });
     if (pathname.endsWith("/auth/me")) return route.fulfill({ json: { user_id: "continuity-user", username: "fixture", display_name: "Author", auth_method: "local", is_admin: false } });
     if (pathname.endsWith("/vaults")) return route.fulfill({ json: { vaults: [{ id: "fixture-vault", name: "fixture", role: "writer" }] } });
     if (pathname.endsWith("/info")) return route.fulfill({ json: { name: "fixture", role: "writer", is_archived: false, is_external_git: false, document_count: 1 } });
@@ -115,7 +115,7 @@ test("image file selection stays in the preview and uploading blocks every exit"
     await upload;
     await route.fulfill({ json: { id: assetId, name: "diagram.png", mime_type: "image/png", size_bytes: bytes.length, target: `/api/assets/${assetId}`, unclaimed_expires_at: "2099-01-01T00:00:00Z" } });
   });
-  await page.route(`**/api/assets/${assetId}?*`, route => route.fulfill({ contentType: "image/png", body: bytes }));
+  await page.route(`**/api/assets/${assetId}*`, route => route.fulfill({ contentType: "image/png", body: bytes }));
   const preview = await openPreview(page);
   await preview.getByRole("button", { name: "Edit", exact: true }).click();
   await expect(preview.locator('input[type="file"]')).toHaveCount(1);
@@ -176,12 +176,12 @@ for (const presentation of ["page", "preview"]) test(`${presentation} returns to
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeFocused();
   await expect.poll(() => canvas.evaluate(element => element.scrollTop)).toBe(position);
-  await page.getByRole("tab", { name: "Raw", exact: true }).click();
-  await expect(page.getByRole("tab", { name: "Raw", exact: true })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("radio", { name: "Raw markdown", exact: true }).click();
+  await expect(page.getByRole("radio", { name: "Raw markdown", exact: true })).toBeChecked();
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByRole("textbox", { name: "Summary", exact: true }).fill("Updated summary");
   await page.getByRole("button", { name: "Save changes", exact: true }).click();
-  await expect(page.getByRole("tab", { name: "Raw", exact: true })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("radio", { name: "Raw markdown", exact: true })).toBeChecked();
   await expect(page.getByTestId("document-preview-dialog")).toHaveCount(presentation === "preview" ? 1 : 0);
 });
 

@@ -7,11 +7,14 @@ import importlib.util
 import json
 import os
 import uuid
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 import asyncpg
+import httpx
 import pytest
+import pytest_asyncio
+
+from tests.helpers.pg_database import database_template, temporary_database
 
 from app.config import settings
 from app.exceptions import ConflictError, ForbiddenError
@@ -20,10 +23,11 @@ from app.services import app_resource_service as resources
 from app.services import app_rollout_service as rollout
 from app.services import app_rollout_worker as worker
 from app.services import access_service
+from app.services import auth_service
 from app.services.app_identity_service import AppPrincipal
 from app.services.auth_service import AuthenticatedUser
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _INIT_SQL = (_BACKEND / "app" / "db" / "init.sql").read_text()
@@ -44,20 +48,6 @@ _DSN = os.environ.get(
 _ADMIN_ID = uuid.uuid4()
 
 
-async def _can_connect() -> bool:
-    try:
-        conn = await asyncpg.connect(_DSN, timeout=2)
-    except (OSError, asyncpg.PostgresError):
-        return False
-    await conn.close()
-    return True
-
-
-def _database_dsn(name: str) -> str:
-    base, _ = _DSN.rsplit("/", 1)
-    return f"{base}/{name}"
-
-
 def _load_migration(path: Path):
     spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
@@ -66,26 +56,16 @@ def _load_migration(path: Path):
     return module
 
 
-@asynccontextmanager
-async def _fresh_database():
-    if not await _can_connect():
-        if os.environ.get("REQUIRE_REAL_PG") == "1":
-            pytest.fail(f"Required PostgreSQL is not reachable at {_DSN}")
-        pytest.skip(f"Postgres not reachable at {_DSN}")
-    admin = await asyncpg.connect(_DSN)
-    name = f"akb_app_installation_{uuid.uuid4().hex[:12]}"
-    await admin.execute(f'CREATE DATABASE "{name}"')
-    pool = await asyncpg.create_pool(_database_dsn(name), min_size=1, max_size=12)
-    try:
-        async with pool.acquire() as conn:
-            await conn.execute(_INIT_SQL)
-            for path in _MIGRATIONS:
-                await _load_migration(path).migrate(conn=conn)
-        yield pool
-    finally:
-        await pool.close()
-        await admin.execute(f'DROP DATABASE "{name}" WITH (FORCE)')
-        await admin.close()
+async def _initialize(conn):
+    await conn.execute(_INIT_SQL)
+    for path in _MIGRATIONS:
+        await _load_migration(path).migrate(conn=conn)
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def db_template():
+    async with database_template(_DSN, "akb_app_installation_template_", _initialize) as template:
+        yield template
 
 
 async def _app(pool, label: str) -> uuid.UUID:
@@ -187,8 +167,11 @@ async def _command(pool, app_id, vault_id, release_id, *, mode="install", capabi
 
 
 @pytest.fixture
-async def lifecycle_pool(monkeypatch):
-    async with _fresh_database() as pool:
+async def lifecycle_pool(monkeypatch, db_template):
+    async with (
+        temporary_database(_DSN, "akb_app_installation_", template=db_template) as database,
+        asyncpg.create_pool(database.dsn, min_size=1, max_size=12) as pool,
+    ):
         async with pool.acquire() as conn:
             await conn.execute(
                 """
@@ -538,9 +521,14 @@ async def test_app_status_requires_a_live_installation_read_grant(lifecycle_pool
         )
 
 
-async def test_member_active_status_reads_live_lifecycle_and_requires_real_membership(
-    lifecycle_pool,
+async def test_active_status_reads_live_lifecycle_and_enforces_vault_authority(
+    lifecycle_pool, monkeypatch, tmp_path,
 ):
+    monkeypatch.setattr(settings, "git_storage_path", str(tmp_path))
+    monkeypatch.setattr(settings, "auth_mode", "local")
+    monkeypatch.setattr(auth_service, "get_pool", lambda: lifecycle_pool)
+    from app.main import app
+
     app_id = await _app(lifecycle_pool, "member-status")
     release_id = await _release(lifecycle_pool, app_id, "1.0.0")
     next_release_id = await _release(lifecycle_pool, app_id, "2.0.0")
@@ -559,7 +547,6 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
                 (vault_id, reader_id, "reader", _ADMIN_ID),
                 (vault_id, writer_id, "writer", _ADMIN_ID),
                 (vault_id, vault_admin_id, "admin", _ADMIN_ID),
-                (vault_id, _ADMIN_ID, "admin", _ADMIN_ID),
                 (foreign_vault_id, foreign_admin_id, "admin", _ADMIN_ID),
             ],
         )
@@ -584,21 +571,74 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
         (writer_id, "writer"),
         (vault_admin_id, "vault-admin"),
     ]
-    for user_id, label in members:
-        before = await lifecycle_pool.fetchval(
-            "SELECT count(*) FROM vault_app_installations WHERE id=$1", installation_id
+    admin_token = auth_service.create_jwt(str(_ADMIN_ID), _admin().username)
+    member_tokens = {
+        label: auth_service.create_jwt(str(user_id), label) for user_id, label in members
+    }
+    path = f"/api/v1/apps/{app_id}/installations/{vault_id}"
+
+    async def get(path: str, token: str) -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ) as client:
+            return await client.get(path, headers={"Authorization": f"Bearer {token}"})
+
+    async def assert_active(path: str, token: str, expected: bool) -> None:
+        response = await get(f"{path}/active", token)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"active": expected}
+        assert response.headers["cache-control"] == "no-store"
+
+    async def assert_denied(path: str, token: str) -> None:
+        response = await get(f"{path}/active", token)
+        assert response.status_code == 403, response.text
+        assert response.json()["code"] == "permission_denied"
+        assert response.headers["cache-control"] == "no-store"
+
+    async def issue_token(user_id: uuid.UUID, key_class: str, vault_scope: dict | None = None) -> str:
+        token, token_hash, prefix = auth_service.generate_pat(key_class)
+        await lifecycle_pool.execute(
+            """
+            INSERT INTO tokens (user_id, name, token_hash, token_prefix, scopes, vault_scope, key_class)
+            VALUES ($1, 'installation-status', $2, $3, '{read}', $4::jsonb, $5)
+            """,
+            user_id,
+            token_hash,
+            prefix,
+            json.dumps(vault_scope) if vault_scope is not None else None,
+            key_class,
         )
-        status = await installation.get_member_installation_active_status(
-            app_id,
-            vault_id,
-            user=_member_session(user_id, label),
-            correlation_id=str(uuid.uuid4()),
-        )
-        after = await lifecycle_pool.fetchval(
-            "SELECT count(*) FROM vault_app_installations WHERE id=$1", installation_id
-        )
-        assert status == {"active": True}
-        assert after == before
+        return token
+
+    detail = await get(path, admin_token)
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["installation_id"] == str(installation_id)
+    await assert_active(path, admin_token, True)
+
+    service_admin_id = await _user(lifecycle_pool, "service-admin")
+    await lifecycle_pool.execute(
+        "UPDATE users SET account_kind='service', is_admin=TRUE WHERE id=$1", service_admin_id,
+    )
+    service_admin_token = await issue_token(service_admin_id, "service")
+    assert (await get(path, service_admin_token)).status_code == 200
+    await assert_active(path, service_admin_token, True)
+
+    scoped_admin_token = await issue_token(_ADMIN_ID, "pat", {"prefixes": ["member-foreign-"]})
+    assert (await get(path, scoped_admin_token)).status_code == 403
+    await assert_denied(path, scoped_admin_token)
+
+    service_member_id = await _user(lifecycle_pool, "service-member")
+    await lifecycle_pool.execute("UPDATE users SET account_kind='service' WHERE id=$1", service_member_id)
+    await lifecycle_pool.execute(
+        "INSERT INTO vault_access (vault_id, user_id, role, granted_by) VALUES ($1, $2, 'reader', $3)",
+        vault_id,
+        service_member_id,
+        _ADMIN_ID,
+    )
+    await assert_denied(path, await issue_token(service_member_id, "service"))
+
+    for token in member_tokens.values():
+        await assert_active(path, token, True)
 
     for lifecycle, desired, current, blocked_reason, expected_active in (
         ("installing", release_id, None, None, False),
@@ -623,13 +663,8 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
                 current,
                 blocked_reason,
             )
-        status = await installation.get_member_installation_active_status(
-            app_id,
-            vault_id,
-            user=_member_session(reader_id, "reader"),
-            correlation_id=str(uuid.uuid4()),
-        )
-        assert status == {"active": expected_active}
+        for token in (member_tokens["reader"], admin_token):
+            await assert_active(path, token, expected_active)
 
     async with lifecycle_pool.acquire() as conn:
         await conn.execute(
@@ -664,12 +699,7 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
         user=_admin(),
         correlation_id=str(uuid.uuid4()),
     )
-    assert await installation.get_member_installation_active_status(
-        app_id,
-        vault_id,
-        user=_member_session(reader_id, "reader"),
-        correlation_id=str(uuid.uuid4()),
-    ) == {"active": False}
+    await assert_active(path, member_tokens["reader"], False)
     restored = await _command(
         lifecycle_pool,
         app_id,
@@ -678,12 +708,7 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
         mode="restore",
     )
     assert restored["lifecycle"] == "active"
-    assert await installation.get_member_installation_active_status(
-        app_id,
-        vault_id,
-        user=_member_session(reader_id, "reader"),
-        correlation_id=str(uuid.uuid4()),
-    ) == {"active": True}
+    await assert_active(path, member_tokens["reader"], True)
 
     without_installation_vault_id = await _vault(
         lifecycle_pool, "member-status-empty", owner_id=owner_id
@@ -695,39 +720,22 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
             reader_id,
             _ADMIN_ID,
         )
-    assert await installation.get_member_installation_active_status(
-        app_id,
-        without_installation_vault_id,
-        user=_member_session(reader_id, "reader"),
-        correlation_id=str(uuid.uuid4()),
-    ) == {"active": False}
-
-    missing = await installation.get_member_installation_active_status(
-        uuid.uuid4(),
-        vault_id,
-        user=_member_session(reader_id, "reader"),
-        correlation_id=str(uuid.uuid4()),
-    )
-    assert missing == {"active": False}
+    empty_path = f"/api/v1/apps/{app_id}/installations/{without_installation_vault_id}"
+    await assert_active(f"/api/v1/apps/{uuid.uuid4()}/installations/{vault_id}", member_tokens["reader"], False)
+    await assert_active(empty_path, admin_token, False)
+    await assert_active(empty_path, member_tokens["reader"], False)
 
     async with lifecycle_pool.acquire() as conn:
         await conn.execute("UPDATE vaults SET public_access='reader' WHERE id=$1", vault_id)
-    denials: list[str] = []
-    for user, requested_app_id, requested_vault_id in (
-        (_member_session(outsider_id, "outsider"), app_id, vault_id),
-        (_member_session(foreign_admin_id, "foreign-admin"), app_id, vault_id),
-        (_admin(), app_id, vault_id),
-        (_member_session(outsider_id, "outsider"), uuid.uuid4(), uuid.uuid4()),
-    ):
-        with pytest.raises(ForbiddenError) as denied:
-            await installation.get_member_installation_active_status(
-                requested_app_id,
-                requested_vault_id,
-                user=user,
-                correlation_id=str(uuid.uuid4()),
-            )
-        denials.append(denied.value.message)
-    assert denials == ["Installation request denied"] * len(denials)
+    outsider_token = auth_service.create_jwt(str(outsider_id), "outsider")
+    foreign_admin_token = auth_service.create_jwt(str(foreign_admin_id), "foreign-admin")
+    await assert_denied(path, outsider_token)
+    await assert_denied(path, foreign_admin_token)
+    missing_vault_path = f"/api/v1/apps/{app_id}/installations/{uuid.uuid4()}"
+    await assert_denied(missing_vault_path, outsider_token)
+    missing_vault = await get(f"{missing_vault_path}/active", admin_token)
+    assert missing_vault.status_code == 404, missing_vault.text
+    assert missing_vault.headers["cache-control"] == "no-store"
 
     async with lifecycle_pool.acquire() as conn:
         await conn.execute(
@@ -735,13 +743,12 @@ async def test_member_active_status_reads_live_lifecycle_and_requires_real_membe
             vault_id,
             reader_id,
         )
-    with pytest.raises(ForbiddenError, match="Installation request denied"):
-        await installation.get_member_installation_active_status(
-            app_id,
-            vault_id,
-            user=_member_session(reader_id, "reader"),
-            correlation_id=str(uuid.uuid4()),
-        )
+    await assert_denied(path, member_tokens["reader"])
+
+    async with lifecycle_pool.acquire() as conn:
+        await conn.execute("UPDATE vaults SET status='archived' WHERE id=$1", vault_id)
+    await assert_denied(path, admin_token)
+    await assert_active(path, member_tokens["owner"], True)
 
 
 async def test_uninstall_revokes_immediately_and_replays_without_deleting_resources(
@@ -971,3 +978,98 @@ async def test_fresh_rejects_retained_resources_and_clears_old_current_pointer(
     assert fresh["current_release"] is None
     assert fresh["desired_release"]["id"] == str(release_b)
     assert fresh["desired_grant_generation"] == 2
+
+
+async def test_member_active_vault_collection_is_complete_current_and_read_only(lifecycle_pool, monkeypatch):
+    app_id = await _app(lifecycle_pool, "member-list")
+    other_app = await _app(lifecycle_pool, "other-list")
+    release = await _release(lifecycle_pool, app_id, "1.0.0")
+    other_release = await _release(lifecycle_pool, other_app, "1.0.0")
+    owner = await _user(lifecycle_pool, "list-owner")
+    member = await _user(lifecycle_pool, "list-member")
+    outsider = await _user(lifecycle_pool, "list-outsider")
+    vaults = [await _vault(lifecycle_pool, f"list-{i:02d}", owner_id=owner) for i in range(32)]
+    roles = ("reader", "writer", "admin")
+    async with lifecycle_pool.acquire() as conn:
+        await conn.executemany(
+            "INSERT INTO vault_access (vault_id,user_id,role,granted_by) VALUES ($1,$2,$3,$4)",
+            [(vault_id, member, roles[i % 3], _ADMIN_ID) for i, vault_id in enumerate(vaults[:30])],
+        )
+        await conn.execute("UPDATE vaults SET public_access='reader' WHERE id=$1", vaults[30])
+    for vault_id in vaults:
+        await _command(lifecycle_pool, app_id, vault_id, release)
+    await _command(lifecycle_pool, other_app, vaults[0], other_release)
+    async with lifecycle_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE vault_app_installations SET lifecycle='active', current_release_id=desired_release_id WHERE app_id=$1 AND vault_id=ANY($2::uuid[])",
+            app_id, vaults[:31],
+        )
+        before = await conn.fetchval("SELECT json_agg(row_to_json(i) ORDER BY id)::text FROM vault_app_installations i")
+
+    user = _member_session(member, "member")
+    query_count = 0
+
+    class CountingConnection:
+        def __init__(self, conn):
+            self.conn = conn
+
+        async def fetch(self, *args):
+            nonlocal query_count
+            query_count += 1
+            return await self.conn.fetch(*args)
+
+    class CountingAcquire:
+        async def __aenter__(self):
+            self.acquisition = lifecycle_pool.acquire()
+            return CountingConnection(await self.acquisition.__aenter__())
+
+        async def __aexit__(self, *args):
+            return await self.acquisition.__aexit__(*args)
+
+    class CountingPool:
+        def acquire(self):
+            return CountingAcquire()
+
+    async def counting_pool():
+        return CountingPool()
+
+    monkeypatch.setattr(access_service, "get_pool", counting_pool)
+
+    async def read(selected_app=app_id):
+        return (await installation.list_member_active_installation_vaults(
+            selected_app, user=user, correlation_id=str(uuid.uuid4())
+        ))["vaults"]
+    result = await read()
+    large_query_count = query_count
+    assert len(result) == 30
+    assert {row["id"] for row in result} == {str(v) for v in vaults[:30]}
+    assert [(r["name"], r["id"]) for r in result] == sorted((r["name"], r["id"]) for r in result)
+    assert {r["id"]: r["role"] for r in result} == {str(v): roles[i % 3] for i, v in enumerate(vaults[:30])}
+    assert await read(other_app) == []
+    assert await read(uuid.uuid4()) == []
+    query_count = 0
+    await read(other_app)
+    assert query_count == large_query_count
+    assert (await installation.list_member_active_installation_vaults(
+        app_id, user=_member_session(owner, "owner"), correlation_id="owner"
+    ))["vaults"] and len((await installation.list_member_active_installation_vaults(
+        app_id, user=_member_session(owner, "owner"), correlation_id="owner"
+    ))["vaults"]) == 31
+    assert (await installation.list_member_active_installation_vaults(
+        app_id, user=_member_session(outsider, "outsider"), correlation_id="outsider"
+    ))["vaults"] == []
+    assert await read() == result
+    async with lifecycle_pool.acquire() as conn:
+        assert await conn.fetchval("SELECT json_agg(row_to_json(i) ORDER BY id)::text FROM vault_app_installations i") == before
+        await conn.execute("DELETE FROM vault_access WHERE vault_id=$1 AND user_id=$2", vaults[0], member)
+        await conn.execute("UPDATE vault_app_installations SET lifecycle='uninstalled', desired_release_id=NULL WHERE app_id=$1 AND vault_id=$2", app_id, vaults[1])
+    result = await read()
+    assert len(result) == 28
+    assert str(vaults[0]) not in {r["id"] for r in result}
+    assert str(vaults[1]) not in {r["id"] for r in result}
+    async with lifecycle_pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE vault_app_installations SET lifecycle='active', desired_release_id=$3 WHERE app_id=$1 AND vault_id=$2",
+            app_id, vaults[1], release,
+        )
+    assert str(vaults[1]) in {r["id"] for r in await read()}

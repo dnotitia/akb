@@ -23,7 +23,6 @@ import { authLogin, authRegister, getMe, getToken, setToken } from "@/lib/api";
 vi.mock("@/lib/api", () => ({
   authLogin: vi.fn(),
   authRegister: vi.fn(),
-  clearLegacySsoSession: vi.fn(),
   setToken: vi.fn(),
   // null → not signed in, so AuthPage's authed-guard doesn't redirect on mount.
   getToken: vi.fn(() => null),
@@ -32,7 +31,7 @@ vi.mock("@/lib/api", () => ({
   // hidden and AuthPage's mount effect resolves cleanly.
   getAuthConfig: vi.fn().mockResolvedValue({
     available: true,
-    schema_version: 2,
+    schema_version: 3,
     auth_mode: "local",
     local_auth: { enabled: true },
     keycloak: {
@@ -41,6 +40,8 @@ vi.mock("@/lib/api", () => ({
     },
     providers: [],
     mcp_oauth: { enabled: false },
+    personal_access_tokens: { enabled: true },
+    mcp_endpoint_url: "https://akb.example.test/mcp/",
   }),
 }));
 

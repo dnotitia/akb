@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- Keep section-toggle widgets attached to their own headings during visual
+  heading-level and anchor changes. Editor-owned heading node views preserve
+  live controls without cloning content or changing serialized Markdown.
+
+- Add a source-isolated before-content viewer slot and per-heading
+  level normalization for canonical document-title layouts.
+- Add footnote references and multiline definitions to the shared schema, with
+  isolated viewer numbering and return links that never enter serialization.
+- Add section-toggle slots and presentation-only section folding. Explicit target
+  reveal and bounded text finding open ancestors before navigation. Presentation
+  decorations are scoped to the current document during content replacement.
+
+- Add optional viewer-only code/image toolbar slots, code folding and bounded
+  literal-text search decorations. Reading controls and matches never enter
+  authored Markdown, editor history or serialized output.
+- Export `findReadingTextMatches` for products with a separate raw-text view.
+
 ## 0.17.1
 
 - Decode escaped braced person identities for exact resolver lookup and preserve
