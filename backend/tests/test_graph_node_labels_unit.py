@@ -1,40 +1,38 @@
 """Graph node and relation labels — DB-free coverage.
 
-A graph node, a vault-overview node and a relation row each name a resource, and
-they were all naming a document by its collection path and file name even though
-it had a real title. The lookup behind them (``_batch_resolve_labels``) asked the
-legacy ``documents`` catalog alone; a document written by the native ledger has
-no row there (its title lives in the head revision's frontmatter), so on a
-native-authoritative installation every document missed and fell back to its path.
+A graph node, a vault-overview node, a health hub and a relation row each name a
+resource through ``kg_service._batch_resolve_names``. Its document arm reads
+``_graph_document_rows``, the helper every graph read shares, so a document is
+named by its title from the selected authority: the current Native Head
+frontmatter (with the retained-row fill) or the legacy catalog. Besides the name,
+a label carries ``title``, ``doc_type``, ``tags``, ``path`` and ``updated_at`` for
+a document, and ``title`` and ``updated_at`` for a table or file.
 
-This file pins what needs no database: the label shape, the fallbacks, the
-installation-authority switch, the query budget (a constant number of statements
-however many nodes — never one per node) and how every projection applies the
-label. What the SQL itself does with real native and catalog rows runs against
-PostgreSQL in ``test_graph_node_labels_postgres.py``.
+This file pins what needs no database: the label shape and its fallbacks, the
+label fields ``_graph_document_rows`` returns on each authority, the query budget
+(one document lookup and one statement per other resource type, however many
+nodes), the UTC stamp, and how every projection applies a label. What the SQL and
+the Native ledger do with real rows runs against PostgreSQL in
+``test_graph_node_labels_postgres.py``.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
-from typing import Any
 
 import pytest
 
 from app.services import kg_service
 from app.services.document_service import _compose_markdown
+from app.services.native_revision_service import NativeRevisionService
 from app.services.uri_service import doc_uri, file_uri, table_uri
 
 VAULT = "labels"
 OTHER = "elsewhere"
 VAULT_ID = uuid.uuid4()
 A, B, C = "specs/a.md", "specs/b.md", "notes/c.md"
-
-# The window the first read uses (+1: see `_native_doc_labels`) and the wider one
-# a document with a very long frontmatter gets.
-FIRST_WINDOW = 8 * 1024 + 1
-RETRY_WINDOW = 128 * 1024
 
 # Two moments a store can date a resource by, and what the label serves for them
 # (UTC to the second, truncated). T1 carries microseconds on purpose.
@@ -63,53 +61,68 @@ class _Pool:
         return _Acquire(self.conn)
 
 
+def _use_connection(monkeypatch, conn) -> None:
+    async def _pool():
+        return _Pool(conn)
+
+    monkeypatch.setattr(kg_service, "get_pool", _pool)
+
+
 def _authority(monkeypatch, *, native: bool) -> None:
     monkeypatch.setattr(
         "app.services.document_counters.native_documents_are_authoritative", lambda: native,
     )
 
 
-def _body(title: str | None = "T", **fm: Any) -> bytes:
-    meta = {} if title is None else {"title": title}
-    return _compose_markdown({**meta, **fm}, "body text").encode()
+def _row(path: str, title: str, doc_type=None, tags=None, updated_at=None) -> dict:
+    """A document as ``_graph_document_rows(label_fields=True)`` returns it."""
+    return {"path": path, "title": title, "doc_type": doc_type, "tags": tags, "updated_at": updated_at}
 
 
-class _LabelConn:
-    """Answers the label queries from in-memory catalogs and records them.
+class _Documents:
+    """Stands in for ``kg_service._graph_document_rows``.
 
-    ``legacy`` rows are what the ``documents`` catalog holds; ``native`` maps a
-    path to the body bytes of a live native head. The native query joins both
-    (the real one is in ``kg_service._NATIVE_DOC_LABELS_SQL``), so the fake does
-    too: a retained catalog row is matched by id when a native resource holds the
-    path, by path when none does.
+    It holds the rows the selected authority would return and records every call,
+    so a test can see what the resolver asked for and how often.
     """
 
-    def __init__(self, *, legacy=(), native=None, native_times=None, tables=(), files=()) -> None:
-        self.legacy = {row["path"]: row for row in legacy}
-        self.native: dict[str, dict] = {
-            path: {"resource_id": uuid.uuid4(), "body": body}
-            for path, body in (native or {}).items()
-        }
-        # `native_resources.updated_at` by path; a path left out has no time.
-        self.native_times: dict[str, datetime] = dict(native_times or {})
+    def __init__(self, *rows: dict) -> None:
+        self.rows = {row["path"]: row for row in rows}
+        self.calls: list[dict] = []
+
+    async def __call__(
+        self, conn, vault_id, *, paths=None, excluded_paths=None, limit=None,
+        include_archived=False, label_fields=False,
+    ) -> list[dict]:
+        self.calls.append({
+            "vault_id": vault_id, "paths": paths, "excluded_paths": excluded_paths, "limit": limit,
+            "include_archived": include_archived, "label_fields": label_fields,
+        })
+        keys = ("path", "title", "doc_type", "tags", "updated_at") if label_fields else ("path", "title")
+        found = [
+            {key: row[key] for key in keys}
+            for path, row in self.rows.items()
+            if (paths is None or path in paths) and path not in (excluded_paths or ())
+        ]
+        return found if limit is None else found[:limit]
+
+
+def _documents(monkeypatch, *rows: dict) -> _Documents:
+    documents = _Documents(*rows)
+    monkeypatch.setattr(kg_service, "_graph_document_rows", documents)
+    return documents
+
+
+class _CatalogConn:
+    """Answers the table and file label statements and records them."""
+
+    def __init__(self, *, tables=(), files=()) -> None:
         self.tables = list(tables)
         self.files = list(files)
         self.queries: list[str] = []
-        self.native_windows: list[tuple[int, list[str]]] = []
-
-    @property
-    def document_queries(self) -> list[str]:
-        return [q for q in self.queries if "FROM documents" in q or "native_resources" in q]
 
     async def fetch(self, query: str, *args):
         self.queries.append(query)
-        if "native_resources" in query:
-            _vault_id, paths, window = args
-            self.native_windows.append((window, list(paths)))
-            return [self._native_row(path, window) for path in paths]
-        if "FROM documents" in query:
-            paths, _vault_id = args
-            return [self.legacy[p] for p in paths if p in self.legacy]
         if "FROM vault_tables" in query:
             names, _vault_id = args
             return [row for row in self.tables if row["name"] in names]
@@ -118,44 +131,9 @@ class _LabelConn:
             return [row for row in self.files if row["id"] in ids]
         raise AssertionError(f"unexpected query: {query}")
 
-    def _native_row(self, path: str, window: int) -> dict:
-        resource = self.native.get(path)
-        # A retained catalog row: by id when a native resource holds the path
-        # (the fake models the bridge, where the two ids are equal), else by path.
-        catalog = self.legacy.get(path)
-        body = resource["body"] if resource else None  # None: a head with no payload row
-        row = {
-            "path": path,
-            "resource_id": resource["resource_id"] if resource else None,
-            # COALESCE(r.updated_at, dp.updated_at): the resource's time when the
-            # ledger holds the path, else the catalog row's (which only joins then).
-            "updated_at": (
-                self.native_times.get(path) if resource
-                else (catalog.get("updated_at") if catalog is not None else None)
-            ),
-            "body_size": len(body) if body is not None else None,
-            "body_slice": body[:window] if body is not None else None,
-            "legacy_id": None,
-            "legacy_title": None,
-            "legacy_doc_type": None,
-            "legacy_tags": None,
-        }
-        if catalog is not None:
-            row.update(
-                legacy_id=catalog.get("id", uuid.uuid4()),
-                legacy_title=catalog["title"],
-                legacy_doc_type=catalog.get("doc_type"),
-                legacy_tags=catalog.get("tags"),
-            )
-        return row
-
-
-def _catalog(path: str, title: str, doc_type: str | None = None, tags=None, updated_at=None) -> dict:
-    return {"path": path, "title": title, "doc_type": doc_type, "tags": tags, "updated_at": updated_at}
-
 
 async def _labels(conn, *uris_and_types: tuple[str, str], vault: str = VAULT) -> dict:
-    return await kg_service._batch_resolve_labels(
+    return await kg_service._batch_resolve_names(
         conn, list(uris_and_types), vault_id=VAULT_ID, vault_name=vault,
     )
 
@@ -164,15 +142,14 @@ def _doc(path: str, vault: str = VAULT) -> tuple[str, str]:
     return doc_uri(vault, path), "doc"
 
 
-# ── The label of a document, legacy catalog ──────────────────────────────
+# ── The label of a document ──────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_a_document_is_named_by_its_title_and_described(monkeypatch):
-    _authority(monkeypatch, native=False)
-    conn = _LabelConn(legacy=[_catalog(A, "Alpha spec", "spec", ["x", "y"])])
+    _documents(monkeypatch, _row(A, "Alpha spec", "spec", ["x", "y"]))
 
-    labels = await _labels(conn, _doc(A))
+    labels = await _labels(_CatalogConn(), _doc(A))
 
     assert labels == {
         doc_uri(VAULT, A): {
@@ -186,43 +163,52 @@ async def test_a_document_is_named_by_its_title_and_described(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("title", ["", "   ", None])
-async def test_a_document_without_a_title_is_named_by_its_path(monkeypatch, title):
-    """Today's value is kept — and no title is invented to stand in for it."""
-    _authority(monkeypatch, native=False)
-    conn = _LabelConn(legacy=[_catalog(B, title)])
+async def test_a_document_whose_title_is_empty_brings_no_name(monkeypatch):
+    """The name stays the caller's fallback, exactly as before the label fields."""
+    _documents(monkeypatch, _row(B, ""))
 
-    label = (await _labels(conn, _doc(B)))[doc_uri(VAULT, B)]
+    label = (await _labels(_CatalogConn(), _doc(B)))[doc_uri(VAULT, B)]
 
-    assert label["name"] == B
-    assert "title" not in label
-    assert (label["doc_type"], label["tags"], label["path"]) == ("note", [], B)
+    assert label == {"doc_type": "note", "tags": [], "path": B}
 
 
 @pytest.mark.asyncio
 async def test_a_document_the_vault_does_not_hold_is_named_by_its_path_only(monkeypatch):
-    _authority(monkeypatch, native=False)
+    _documents(monkeypatch)
 
-    labels = await _labels(_LabelConn(), _doc(A))
+    labels = await _labels(_CatalogConn(), _doc(A))
 
     assert labels == {doc_uri(VAULT, A): {"name": A, "path": A}}
 
 
 @pytest.mark.asyncio
 async def test_a_uri_from_another_vault_is_ignored_not_echoed(monkeypatch):
-    _authority(monkeypatch, native=False)
-    conn = _LabelConn(legacy=[_catalog(A, "Alpha spec")])
+    documents = _documents(monkeypatch, _row(A, "Alpha spec"))
 
-    labels = await _labels(conn, _doc(A, vault=OTHER), _doc(A))
+    labels = await _labels(_CatalogConn(), _doc(A, vault=OTHER), _doc(A))
 
     assert set(labels) == {doc_uri(VAULT, A)}
+    assert [call["paths"] for call in documents.calls] == [[A]]
+
+
+@pytest.mark.asyncio
+async def test_every_spelling_of_a_document_gets_its_label(monkeypatch):
+    """An edge may name a document in the legacy or the canonical URI form; both
+    spellings are one identifier and one lookup."""
+    documents = _documents(monkeypatch, _row(A, "Alpha spec"))
+    legacy_spelling = f"akb://{VAULT}/doc/{A}"
+
+    labels = await _labels(_CatalogConn(), (legacy_spelling, "doc"), _doc(A))
+
+    assert labels[legacy_spelling]["name"] == labels[doc_uri(VAULT, A)]["name"] == "Alpha spec"
+    assert [call["paths"] for call in documents.calls] == [[A]]
 
 
 @pytest.mark.asyncio
 async def test_tables_and_files_keep_their_name_and_repeat_it_as_title(monkeypatch):
-    _authority(monkeypatch, native=False)
+    _documents(monkeypatch)
     file_id = str(uuid.uuid4())
-    conn = _LabelConn(
+    conn = _CatalogConn(
         tables=[
             {"name": "metrics", "description": "Key metrics"},
             {"name": "plain", "description": None},
@@ -247,22 +233,6 @@ async def test_tables_and_files_keep_their_name_and_repeat_it_as_title(monkeypat
     assert labels[file_uri(VAULT, "no-such-file")] == {"name": "no-such-file"}
 
 
-@pytest.mark.asyncio
-async def test_every_label_has_a_name_that_says_something(monkeypatch):
-    _authority(monkeypatch, native=False)
-    conn = _LabelConn(
-        legacy=[_catalog(A, "")],
-        tables=[{"name": "t", "description": ""}],
-        files=[{"id": "f1", "name": ""}],
-    )
-
-    labels = await _labels(
-        conn, _doc(A), (table_uri(VAULT, "t"), "table"), (file_uri(VAULT, "f1"), "file"),
-    )
-
-    assert all(label["name"] for label in labels.values())
-
-
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
@@ -283,18 +253,15 @@ def test_tags_are_a_list_of_non_blank_strings(raw, expected):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [1, 7, 200])
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_labels_cost_one_query_per_resource_type_however_many_nodes(monkeypatch, native, count):
+async def test_labels_cost_one_lookup_per_resource_type_however_many_nodes(monkeypatch, count):
     """The reason the label is batched: a 200-node graph is not 200 lookups."""
-    _authority(monkeypatch, native=native)
     paths = [f"bulk/doc-{i}.md" for i in range(count)]
     names = [f"t{i}" for i in range(count)]
     file_ids = [str(uuid.uuid4()) for _ in range(count)]
-    conn = _LabelConn(
-        legacy=[] if native else [_catalog(p, f"Title {p}") for p in paths],
-        native={p: _body(f"Title {p}") for p in paths} if native else None,
-        tables=[{"name": n, "description": None} for n in names],
-        files=[{"id": fid, "name": fid} for fid in file_ids],
+    documents = _documents(monkeypatch, *[_row(p, f"Title {p}", updated_at=T1) for p in paths])
+    conn = _CatalogConn(
+        tables=[{"name": n, "description": None, "updated_at": T2} for n in names],
+        files=[{"id": fid, "name": fid, "updated_at": T2} for fid in file_ids],
     )
 
     labels = await _labels(
@@ -305,241 +272,191 @@ async def test_labels_cost_one_query_per_resource_type_however_many_nodes(monkey
     )
 
     assert len(labels) == 3 * count
-    assert len(conn.queries) == 3, conn.queries  # documents, tables, files
-    assert len(conn.document_queries) == 1
+    # One document lookup for every path, archived documents included, with the
+    # label fields; one statement each for tables and files.
+    assert documents.calls == [{
+        "vault_id": VAULT_ID, "paths": paths, "excluded_paths": None, "limit": None,
+        "include_archived": True, "label_fields": True,
+    }]
+    assert len(conn.queries) == 2, conn.queries
+    # The times came out of those same statements.
+    assert {labels[doc_uri(VAULT, p)]["updated_at"] for p in paths} == {T1_STAMP}
+    assert {labels[table_uri(VAULT, n)]["updated_at"] for n in names} == {T2_STAMP}
+    assert {labels[file_uri(VAULT, fid)]["updated_at"] for fid in file_ids} == {T2_STAMP}
 
 
 @pytest.mark.asyncio
 async def test_nothing_to_resolve_asks_nothing(monkeypatch):
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn()
+    documents = _documents(monkeypatch)
+    conn = _CatalogConn()
 
     assert await _labels(conn) == {}
-    assert conn.queries == []
+    assert documents.calls == [] and conn.queries == []
 
 
-# ── The installation authority ───────────────────────────────────────────
+# ── The label fields `_graph_document_rows` reads on each authority ──────
+
+
+class _LegacyConn:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.queries: list[tuple[str, tuple]] = []
+
+    async def fetch(self, query: str, *args):
+        self.queries.append((query, args))
+        return self.rows
 
 
 @pytest.mark.asyncio
-async def test_a_legacy_installation_never_queries_the_native_ledger(monkeypatch):
+async def test_the_legacy_catalog_gives_the_label_fields_only_when_asked(monkeypatch):
     _authority(monkeypatch, native=False)
-    conn = _LabelConn(legacy=[_catalog(A, "Alpha spec")])
+    plain = _LegacyConn([{"path": A, "title": "Alpha"}])
+    labelled = _LegacyConn([_row(A, "Alpha", "spec", ["x"], T1)])
 
-    await _labels(conn, _doc(A))
-
-    assert conn.queries and not any("native_" in query for query in conn.queries)
-
-
-@pytest.mark.asyncio
-async def test_a_native_document_is_named_by_the_title_in_its_head_frontmatter(monkeypatch):
-    """The reported bug: no catalog row exists, and the title is in the body."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(native={A: _body("Alpha design", type="spec", tags=["graph", "design"])})
-
-    labels = await _labels(conn, _doc(A))
-
-    assert labels == {
-        doc_uri(VAULT, A): {
-            "name": "Alpha design",
-            "title": "Alpha design",
-            "doc_type": "spec",
-            "tags": ["graph", "design"],
-            "path": A,
-        },
-    }
-
-
-@pytest.mark.asyncio
-async def test_a_native_document_without_a_title_is_named_by_its_path(monkeypatch):
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(native={B: _body(None)})
-
-    label = (await _labels(conn, _doc(B)))[doc_uri(VAULT, B)]
-
-    assert label == {"name": B, "doc_type": "note", "tags": [], "path": B}
-
-
-@pytest.mark.asyncio
-async def test_a_plain_markdown_native_body_has_no_frontmatter_to_read(monkeypatch):
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(native={B: b"# just a heading\n\nand prose\n"})
-
-    label = (await _labels(conn, _doc(B)))[doc_uri(VAULT, B)]
-
-    assert (label["name"], label["doc_type"]) == (B, "note")
-
-
-@pytest.mark.asyncio
-async def test_a_retained_catalog_row_fills_only_what_the_native_frontmatter_leaves_out(monkeypatch):
-    """A document migrated at cutover keeps its row; its preserved body may not
-    state the metadata the catalog served. Native states first, the row fills."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(
-        native={A: _body(None, type="decision"), B: _body("Fresh title", tags=["new"])},
-        legacy=[_catalog(A, "Catalog title", "note", ["old"]), _catalog(B, "Stale title", "spec", ["old"])],
+    rows = await kg_service._graph_document_rows(plain, VAULT_ID, paths=[A], include_archived=True)
+    with_fields = await kg_service._graph_document_rows(
+        labelled, VAULT_ID, paths=[A], include_archived=True, label_fields=True,
     )
 
-    labels = await _labels(conn, _doc(A), _doc(B))
+    ((plain_query, plain_args),) = plain.queries
+    ((query, args),) = labelled.queries
+    assert plain_query.startswith("SELECT path, title FROM documents WHERE ")
+    assert query.startswith("SELECT path, title, doc_type, tags, updated_at FROM documents WHERE ")
+    assert plain_args == args == (VAULT_ID, [A])
+    assert rows == [{"path": A, "title": "Alpha"}]
+    assert with_fields == [_row(A, "Alpha", "spec", ["x"], T1)]
 
-    assert labels[doc_uri(VAULT, A)] == {
-        "name": "Catalog title", "title": "Catalog title",
-        "doc_type": "decision",  # stated by the body, so the row does not override it
-        "tags": ["old"],  # not stated by the body, so the row supplies it
-        "path": A,
-    }
-    assert labels[doc_uri(VAULT, B)] == {
-        "name": "Fresh title", "title": "Fresh title",  # the body wins over a stale row
-        "doc_type": "spec",
-        "tags": ["new"],
-        "path": B,
-    }
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """The fields of a live Head snapshot `_graph_document_rows` reads."""
+
+    path: str
+    text: str
+    resource_id: uuid.UUID
+    resource_updated_at: datetime
+
+
+class _Transaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+
+class _NativeConn:
+    """The caller's connection on a Native installation: a read-only snapshot and
+    the retained-row lookup for Heads whose frontmatter is incomplete."""
+
+    def __init__(self, retained: list[dict] = ()) -> None:
+        self.retained = {row["id"]: row for row in retained}
+        self.queries: list[str] = []
+        self.transactions: list[dict] = []
+
+    def transaction(self, **kwargs):
+        self.transactions.append(kwargs)
+        return _Transaction()
+
+    async def fetch(self, query: str, *args):
+        self.queries.append(query)
+        assert "FROM documents" in query and "id = ANY" in query, query
+        _vault_id, ids = args
+        return [self.retained[i] for i in ids if i in self.retained]
+
+
+def _heads(monkeypatch, conn: _NativeConn, *snapshots: _Snapshot) -> list[dict]:
+    """Serve ``snapshots`` as the one page of live Heads; record each listing."""
+    _authority(monkeypatch, native=True)
+    _use_connection(monkeypatch, conn)
+    listings: list[dict] = []
+
+    async def _list(_self, **kwargs):
+        listings.append(kwargs)
+        return list(snapshots) if len(listings) == 1 else []
+
+    monkeypatch.setattr(NativeRevisionService, "list_live_head_snapshots", _list)
+    return listings
+
+
+def _head(path: str, *, at: datetime = T1, body: str = "body", **frontmatter) -> _Snapshot:
+    return _Snapshot(path, _compose_markdown(frontmatter, body), uuid.uuid4(), at)
 
 
 @pytest.mark.asyncio
-async def test_a_pre_cutover_document_only_the_catalog_holds_still_resolves(monkeypatch):
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(legacy=[_catalog(C, "Old note", "note", ["t"])])
+async def test_a_native_head_gives_its_frontmatter_fields_and_the_resource_time(monkeypatch):
+    """The time is the resource's, never one the body states for itself."""
+    conn = _NativeConn()
+    head = _head(
+        A, at=T1, title="Alpha design", type="spec", tags=["graph"], status="active",
+        created_at="1998-01-01T00:00:00Z", updated_at="1999-01-01T00:00:00Z",
+    )
+    listings = _heads(monkeypatch, conn, head)
 
-    label = (await _labels(conn, _doc(C)))[doc_uri(VAULT, C)]
+    rows = await kg_service._graph_document_rows(
+        conn, VAULT_ID, paths=[A], include_archived=True, label_fields=True,
+    )
 
-    assert label == {"name": "Old note", "title": "Old note", "doc_type": "note", "tags": ["t"], "path": C}
-
-
-@pytest.mark.asyncio
-async def test_a_document_in_neither_catalog_is_named_by_its_path_on_a_native_installation(monkeypatch):
-    _authority(monkeypatch, native=True)
-
-    labels = await _labels(_LabelConn(), _doc(A))
-
-    assert labels == {doc_uri(VAULT, A): {"name": A, "path": A}}
-
-
-@pytest.mark.asyncio
-async def test_a_native_head_with_no_readable_payload_degrades_to_the_path(monkeypatch):
-    """A label is decoration: a damaged head must not take the graph down."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(native={A: None})  # the resource is there, its payload row is not
-
-    labels = await _labels(conn, _doc(A))
-
-    assert labels == {doc_uri(VAULT, A): {"name": A, "doc_type": "note", "tags": [], "path": A}}
-
-
-# ── A frontmatter longer than the first read window ──────────────────────
-
-
-def _wide_body(title: str, *, entries: int) -> bytes:
-    """A hub whose relation list pushes `title` (sorted late) past the first window."""
-    related = [f"akb://{VAULT}/coll/hub/doc/child-{i:04d}.md" for i in range(entries)]
-    return _body(title, related_to=related, type="index")
+    assert rows == [_row(A, "Alpha design", "spec", ["graph"], T1)]
+    assert [(listing["paths"], listing["conn"]) for listing in listings] == [([A], conn)]
+    assert conn.transactions == [{"isolation": "repeatable_read", "readonly": True}]
+    assert conn.queries == []  # a complete frontmatter needs no retained row
 
 
 @pytest.mark.asyncio
-async def test_a_wide_frontmatter_gets_one_wider_read_for_those_documents_only(monkeypatch):
-    _authority(monkeypatch, native=True)
-    wide = _wide_body("Hub index", entries=300)
-    assert FIRST_WINDOW < len(wide) < RETRY_WINDOW
-    conn = _LabelConn(native={"hub/index.md": wide, A: _body("Alpha")})
+async def test_without_label_fields_a_native_row_keeps_its_shape(monkeypatch):
+    conn = _NativeConn()
+    _heads(monkeypatch, conn, _head(A, title="Alpha design", type="spec", tags=["graph"]))
 
-    labels = await _labels(conn, _doc("hub/index.md"), _doc(A))
+    rows = await kg_service._graph_document_rows(conn, VAULT_ID, paths=[A], include_archived=True)
 
-    assert labels[doc_uri(VAULT, "hub/index.md")]["title"] == "Hub index"
-    assert labels[doc_uri(VAULT, "hub/index.md")]["doc_type"] == "index"
-    assert labels[doc_uri(VAULT, A)]["title"] == "Alpha"
-    assert [(window, sorted(paths)) for window, paths in conn.native_windows] == [
-        (FIRST_WINDOW, sorted(["hub/index.md", A])),
-        (RETRY_WINDOW, ["hub/index.md"]),  # only the one that did not fit
+    assert rows == [{"path": A, "title": "Alpha design"}]
+
+
+@pytest.mark.asyncio
+async def test_a_retained_row_fills_only_what_the_head_leaves_out_and_never_dates_it(monkeypatch):
+    """A document migrated at cutover keeps its catalog row; its preserved body may
+    not state the metadata the catalog served. The Head states first, the row fills."""
+    untitled = _head(A, at=T2, type="decision")
+    stated = _head(B, at=T2, title="Fresh title", tags=["new"])
+    conn = _NativeConn(retained=[
+        {"id": untitled.resource_id, "title": "Catalog title", "doc_type": "note", "tags": ["old"],
+         "updated_at": T1},
+        {"id": stated.resource_id, "title": "Stale title", "doc_type": "spec", "tags": ["old"],
+         "updated_at": T1},
+    ])
+    _heads(monkeypatch, conn, untitled, stated)
+
+    rows = await kg_service._graph_document_rows(
+        conn, VAULT_ID, paths=[A, B], include_archived=True, label_fields=True,
+    )
+
+    assert rows == [
+        # The body states the type, so the row does not override it; the row
+        # supplies the title and tags the body leaves out.
+        _row(A, "Catalog title", "decision", ["old"], T2),
+        # The body wins over a stale row; the row fills only the type.
+        _row(B, "Fresh title", "spec", ["new"], T2),
     ]
+    assert len(conn.queries) == 1  # one retained-row lookup for the page
 
 
 @pytest.mark.asyncio
-async def test_a_short_body_with_a_broken_envelope_is_not_read_again(monkeypatch):
-    """Nothing lies beyond the window, so a second read could only repeat it."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(native={B: b"---\ntitle: never closed\n\nbody\n"})
+async def test_a_native_head_without_a_title_is_named_by_its_file_name(monkeypatch):
+    """As the Native document API names it."""
+    conn = _NativeConn()
+    _heads(monkeypatch, conn, _Snapshot(B, "# just a heading\n\nand prose\n", uuid.uuid4(), T1))
 
-    label = (await _labels(conn, _doc(B)))[doc_uri(VAULT, B)]
-
-    assert label["name"] == B and "title" not in label
-    assert len(conn.native_windows) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_frontmatter_wider_than_the_second_window_falls_back_to_the_path(monkeypatch):
-    _authority(monkeypatch, native=True)
-    huge = _wide_body("Never seen", entries=6000)
-    assert len(huge) > RETRY_WINDOW
-    conn = _LabelConn(native={"hub/huge.md": huge})
-
-    label = (await _labels(conn, _doc("hub/huge.md")))[doc_uri(VAULT, "hub/huge.md")]
-
-    assert label["name"] == "hub/huge.md" and "title" not in label
-    assert [window for window, _ in conn.native_windows] == [FIRST_WINDOW, RETRY_WINDOW]
-
-
-@pytest.mark.asyncio
-async def test_the_wider_read_is_bounded_in_rows(monkeypatch):
-    """A writer must not be able to turn a label into an unbounded read — and the
-    documents the bound leaves unread keep what the first read already fetched,
-    their time included."""
-    _authority(monkeypatch, native=True)
-    count = kg_service._LABEL_RETRY_MAX_ROWS + 10
-    paths = [f"hub/wide-{i:03d}.md" for i in range(count)]
-    # Every document has a moment of its own, so a label that lost its time cannot
-    # pass for one that kept a neighbour's. Written out here, not by the code under test.
-    moments = {p: T1 + timedelta(seconds=i) for i, p in enumerate(paths)}
-    conn = _LabelConn(
-        native={p: _wide_body(f"Title {p}", entries=300) for p in paths}, native_times=moments,
+    rows = await kg_service._graph_document_rows(
+        conn, VAULT_ID, paths=[B], include_archived=True, label_fields=True,
     )
+    label = kg_service._doc_label(rows[0])
 
-    labels = await _labels(conn, *[_doc(p) for p in paths])
-
-    assert len(labels) == count  # every document is still labelled
-    assert len(conn.native_windows[1][1]) == kg_service._LABEL_RETRY_MAX_ROWS
-    unread = [uri for uri, label in labels.items() if "title" not in label]
-    assert len(unread) == 10 and all(labels[uri]["name"] == labels[uri]["path"] for uri in unread)
-    # The first statement fetched every document's time whether or not its
-    # frontmatter closed inside the window. The ten the cap left unread still state it.
-    assert {uri: label.get("updated_at") for uri, label in labels.items()} == {
-        doc_uri(VAULT, p): moments[p].strftime("%Y-%m-%dT%H:%M:%SZ") for p in paths
-    }
-    assert all(labels[doc_uri(VAULT, p)]["path"] == p for p in paths)
-
-
-@pytest.mark.asyncio
-async def test_a_document_the_cap_leaves_unread_keeps_what_the_first_read_knew(monkeypatch):
-    """The retained catalog row and the resource's time both come out of the first
-    statement. A document that never gets the wider read is named by that row,
-    exactly as one whose frontmatter outgrows the wider window is."""
-    _authority(monkeypatch, native=True)
-    count = kg_service._LABEL_RETRY_MAX_ROWS + 5
-    paths = [f"hub/wide-{i:03d}.md" for i in range(count)]
-    conn = _LabelConn(
-        native={p: _wide_body(f"Body title {p}", entries=300) for p in paths},
-        native_times={p: T2 for p in paths},
-        legacy=[_catalog(p, f"Catalog title {p}", "decision", ["kept"]) for p in paths],
-    )
-
-    labels = await _labels(conn, *[_doc(p) for p in paths])
-
-    read = [label for label in labels.values() if label.get("title", "").startswith("Body title")]
-    unread = [label for label in labels.values() if label.get("title", "").startswith("Catalog title")]
-    assert (len(read), len(unread)) == (kg_service._LABEL_RETRY_MAX_ROWS, 5)
-    for label in read:  # the body states its own type; the row fills the tags it leaves out
-        assert (label["doc_type"], label["tags"]) == ("index", ["kept"])
-    for label in unread:  # no body was read: the row says everything it knows
-        assert (label["doc_type"], label["tags"]) == ("decision", ["kept"])
-    assert {label["updated_at"] for label in labels.values()} == {T2_STAMP}
-    assert {label["name"] for label in unread} == {label["title"] for label in unread}
+    assert label == {"name": "b.md", "title": "b.md", "doc_type": "note", "tags": [], "path": B,
+                     "updated_at": T1_STAMP}
 
 
 # ── When the resource last changed ───────────────────────────────────────
-#
-# `updated_at` rides in the same statements as the rest of the label. What it
-# means on each authority is pinned against real rows in the PostgreSQL file;
-# here: the shape of the stamp, which store dates which resource, and that a
-# resource with no time states none.
 
 
 @pytest.mark.parametrize(
@@ -575,11 +492,10 @@ def test_a_time_is_served_as_utc_to_the_second_or_not_at_all(value, expected):
 
 
 @pytest.mark.asyncio
-async def test_a_legacy_document_carries_its_catalog_time(monkeypatch):
-    _authority(monkeypatch, native=False)
-    conn = _LabelConn(legacy=[_catalog(A, "Alpha spec", "spec", ["x"], updated_at=T1)])
+async def test_a_document_carries_the_time_its_row_gives(monkeypatch):
+    _documents(monkeypatch, _row(A, "Alpha spec", "spec", ["x"], updated_at=T1))
 
-    labels = await _labels(conn, _doc(A))
+    labels = await _labels(_CatalogConn(), _doc(A))
 
     assert labels == {
         doc_uri(VAULT, A): {
@@ -594,69 +510,10 @@ async def test_a_legacy_document_carries_its_catalog_time(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_native_document_is_dated_by_its_resource_not_by_its_body(monkeypatch):
-    """A body kept byte for byte from Git, or one that simply says so, states a
-    time of its own; the moment the head was published is the resource's."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(
-        native={A: _body("Alpha design", updated_at="1999-01-01T00:00:00Z", created_at="1998-01-01T00:00:00Z")},
-        native_times={A: T1},
-    )
-
-    label = (await _labels(conn, _doc(A)))[doc_uri(VAULT, A)]
-
-    assert label["updated_at"] == T1_STAMP
-    assert label["name"] == "Alpha design"
-
-
-@pytest.mark.asyncio
-async def test_a_retained_catalog_row_never_dates_a_native_document(monkeypatch):
-    """The row a document kept at cutover is frozen; the resource's time is not.
-    It stays the answer whether the row says earlier or later."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(
-        native={A: _body("Alpha"), B: _body("Beta")},
-        native_times={A: T2, B: T1},
-        legacy=[_catalog(A, "Frozen A", updated_at=T1), _catalog(B, "Frozen B", updated_at=T2)],
-    )
-
-    labels = await _labels(conn, _doc(A), _doc(B))
-
-    assert labels[doc_uri(VAULT, A)]["updated_at"] == T2_STAMP
-    assert labels[doc_uri(VAULT, B)]["updated_at"] == T1_STAMP
-
-
-@pytest.mark.asyncio
-async def test_a_pre_cutover_document_only_the_catalog_holds_is_dated_by_its_row(monkeypatch):
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(legacy=[_catalog(C, "Old note", "note", ["t"], updated_at=T1)])
-
-    label = (await _labels(conn, _doc(C)))[doc_uri(VAULT, C)]
-
-    assert label["updated_at"] == T1_STAMP
-
-
-@pytest.mark.asyncio
-async def test_a_wider_read_of_a_wide_frontmatter_keeps_the_resource_time(monkeypatch):
-    """The second window re-selects the document; its time comes with it."""
-    _authority(monkeypatch, native=True)
-    conn = _LabelConn(
-        native={"hub/index.md": _wide_body("Hub index", entries=300), A: _body("Alpha")},
-        native_times={"hub/index.md": T1, A: T2},
-    )
-
-    labels = await _labels(conn, _doc("hub/index.md"), _doc(A))
-
-    assert len(conn.native_windows) == 2  # the wide one really was read twice
-    assert labels[doc_uri(VAULT, "hub/index.md")]["updated_at"] == T1_STAMP
-    assert labels[doc_uri(VAULT, A)]["updated_at"] == T2_STAMP
-
-
-@pytest.mark.asyncio
 async def test_tables_and_files_are_dated_by_their_own_rows(monkeypatch):
-    _authority(monkeypatch, native=False)
+    _documents(monkeypatch)
     file_id = str(uuid.uuid4())
-    conn = _LabelConn(
+    conn = _CatalogConn(
         tables=[
             {"name": "metrics", "description": "Key metrics", "updated_at": T1},
             {"name": "plain", "description": None, "updated_at": T2},
@@ -681,14 +538,11 @@ async def test_tables_and_files_are_dated_by_their_own_rows(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_a_resource_with_no_time_states_none(monkeypatch, native):
+async def test_a_resource_with_no_time_states_none(monkeypatch):
     """Absent, never null and never a made-up date: the row is the only source."""
-    _authority(monkeypatch, native=native)
+    _documents(monkeypatch, _row(A, "Alpha", updated_at=None))
     file_id = str(uuid.uuid4())
-    conn = _LabelConn(
-        legacy=[] if native else [_catalog(A, "Alpha", updated_at=None)],
-        native={A: _body("Alpha")} if native else None,  # no entry in native_times
+    conn = _CatalogConn(
         tables=[{"name": "metrics", "description": None, "updated_at": None}],
         files=[{"id": file_id, "name": "diagram.png"}],  # no `updated_at` key at all reads like a null
     )
@@ -702,17 +556,11 @@ async def test_a_resource_with_no_time_states_none(monkeypatch, native):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_a_resource_the_vault_does_not_hold_states_no_time(monkeypatch, native):
-    _authority(monkeypatch, native=native)
-    conn = _LabelConn(
-        legacy=[_catalog(B, "Other", updated_at=T1)],
-        native={B: _body("Other")} if native else None,
-        native_times={B: T1},
-    )
+async def test_a_resource_the_vault_does_not_hold_states_no_time(monkeypatch):
+    _documents(monkeypatch, _row(B, "Other", updated_at=T1))
 
     labels = await _labels(
-        conn, _doc(A), (table_uri(VAULT, "ghost"), "table"), (file_uri(VAULT, "no-such-file"), "file"),
+        _CatalogConn(), _doc(A), (table_uri(VAULT, "ghost"), "table"), (file_uri(VAULT, "no-such-file"), "file"),
     )
 
     assert labels == {
@@ -722,57 +570,11 @@ async def test_a_resource_the_vault_does_not_hold_states_no_time(monkeypatch, na
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("count", [1, 7, 200])
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_times_cost_no_statement_however_many_nodes(monkeypatch, native, count):
-    """The time is one more column of the statements that already name the nodes."""
-    _authority(monkeypatch, native=native)
-    paths = [f"bulk/doc-{i}.md" for i in range(count)]
-    names = [f"t{i}" for i in range(count)]
-    file_ids = [str(uuid.uuid4()) for _ in range(count)]
-    conn = _LabelConn(
-        legacy=[] if native else [_catalog(p, f"Title {p}", updated_at=T1) for p in paths],
-        native={p: _body(f"Title {p}") for p in paths} if native else None,
-        native_times={p: T1 for p in paths},
-        tables=[{"name": n, "description": None, "updated_at": T2} for n in names],
-        files=[{"id": fid, "name": fid, "updated_at": T2} for fid in file_ids],
-    )
-
-    labels = await _labels(
-        conn,
-        *[_doc(p) for p in paths],
-        *[(table_uri(VAULT, n), "table") for n in names],
-        *[(file_uri(VAULT, fid), "file") for fid in file_ids],
-    )
-
-    assert len(labels) == 3 * count
-    assert len(conn.queries) == 3, conn.queries  # documents, tables, files — as before
-    assert {labels[doc_uri(VAULT, p)]["updated_at"] for p in paths} == {T1_STAMP}
-    assert {labels[table_uri(VAULT, n)]["updated_at"] for n in names} == {T2_STAMP}
-    assert {labels[file_uri(VAULT, fid)]["updated_at"] for fid in file_ids} == {T2_STAMP}
-
-
-def test_every_label_statement_selects_the_time():
-    """A guard on the SQL text itself: a column dropped from a statement would
-    leave the fakes above agreeing with themselves."""
-    assert "COALESCE(r.updated_at, dp.updated_at) AS updated_at" in kg_service._NATIVE_DOC_LABELS_SQL
-    # The retained catalog row (`dn`) must never be the source of a native document's time.
-    assert "dn.updated_at" not in kg_service._NATIVE_DOC_LABELS_SQL
-
-
 # ── The label reaches every projection ───────────────────────────────────
 
 
-def _use_connection(monkeypatch, conn) -> None:
-    async def _pool():
-        return _Pool(conn)
-
-    monkeypatch.setattr(kg_service, "get_pool", _pool)
-
-
-class _GraphConn(_LabelConn):
-    """Edges for the projections, plus the label catalogs."""
+class _GraphConn(_CatalogConn):
+    """Edges for the projections, plus the table and file catalogs."""
 
     def __init__(self, *, edges=(), **kwargs) -> None:
         super().__init__(**kwargs)
@@ -797,7 +599,9 @@ class _GraphConn(_LabelConn):
                 {"uri": u, "rtype": "doc", "degree": d}
                 for u, d in sorted(degree.items()) if d >= floor
             ]
-        if "relation_type, kind" in query:
+        if "UNION" in query:  # the connected set
+            return [{"uri": u} for e in self.edges for u in e[:2]]
+        if "relation_type, kind" in query and "ANY($3" in query:  # the overview's induced edges
             return [self._row(e) for e in self.edges]
         if "source_uri = ANY" in query or "e.source_uri = $1" in query:
             seeds = args[0] if isinstance(args[0], list) else [args[0]]
@@ -815,143 +619,12 @@ class _GraphConn(_LabelConn):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_a_relation_row_names_the_other_end_by_its_title(monkeypatch, native):
-    _authority(monkeypatch, native=native)
-    conn = _GraphConn(
-        edges=[(doc_uri(VAULT, A), doc_uri(VAULT, B), "references")],
-        legacy=[] if native else [_catalog(B, "Beta notes", "note", ["n"])],
-        native={B: _body("Beta notes", tags=["n"])} if native else None,
-    )
-    _use_connection(monkeypatch, conn)
-
-    (row,) = await kg_service.get_resource_relations(VAULT, doc_uri(VAULT, A), vault_id=VAULT_ID)
-
-    assert row == {
-        "direction": "outgoing", "relation": "references", "uri": doc_uri(VAULT, B),
-        "resource_type": "doc", "kind": "explicit", "edge_type": "strong",
-        "name": "Beta notes", "title": "Beta notes", "doc_type": "note", "tags": ["n"], "path": B,
-    }
-    assert len(conn.document_queries) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_neighbourhood_and_overview_nodes_carry_the_label(monkeypatch, native):
-    _authority(monkeypatch, native=native)
-    edges = [(doc_uri(VAULT, A), doc_uri(VAULT, B), "references")]
-    conn = _GraphConn(
-        edges=edges,
-        legacy=[] if native else [_catalog(A, "Alpha", "spec", ["a"]), _catalog(B, "Beta")],
-        native={A: _body("Alpha", type="spec", tags=["a"]), B: _body("Beta")} if native else None,
-    )
-    _use_connection(monkeypatch, conn)
-
-    graph = await kg_service.get_graph(VAULT, doc_uri(VAULT, A), hops=1, vault_id=VAULT_ID)
-    overview = await kg_service.get_overview(VAULT, vault_id=VAULT_ID, include_orphans=False)
-
-    for nodes in (graph["nodes"], overview["nodes"]):
-        by_uri = {n["uri"]: n for n in nodes}
-        assert by_uri[doc_uri(VAULT, A)]["name"] == "Alpha"
-        assert by_uri[doc_uri(VAULT, A)]["title"] == "Alpha"
-        assert by_uri[doc_uri(VAULT, A)]["doc_type"] == "spec"
-        assert by_uri[doc_uri(VAULT, A)]["tags"] == ["a"]
-        assert by_uri[doc_uri(VAULT, A)]["path"] == A
-        assert by_uri[doc_uri(VAULT, B)]["name"] == "Beta"
-        assert by_uri[doc_uri(VAULT, B)]["doc_type"] == "note"
-    # Existing node fields are untouched.
-    assert {n["uri"]: n["depth"] for n in graph["nodes"]} == {doc_uri(VAULT, A): 0, doc_uri(VAULT, B): 1}
-    assert {n["degree"] for n in overview["nodes"]} == {1}
-
-
-@pytest.mark.asyncio
-async def test_the_overview_resolves_all_its_nodes_in_one_batch(monkeypatch):
-    _authority(monkeypatch, native=True)
-    hub = doc_uri(VAULT, "hub.md")
-    spokes = [f"spokes/s-{i}.md" for i in range(60)]
-    conn = _GraphConn(
-        edges=[(hub, doc_uri(VAULT, s), "references") for s in spokes],
-        native={"hub.md": _body("Hub"), **{s: _body(f"Spoke {s}") for s in spokes}},
-    )
-    _use_connection(monkeypatch, conn)
-
-    overview = await kg_service.get_overview(VAULT, vault_id=VAULT_ID, include_orphans=False)
-
-    assert len(overview["nodes"]) == 61
-    assert {n["name"] for n in overview["nodes"] if n["uri"] != hub} == {f"Spoke {s}" for s in spokes}
-    assert len(conn.document_queries) == 1
-
-
-@pytest.mark.asyncio
-async def test_health_hubs_carry_the_label_too(monkeypatch):
-    _authority(monkeypatch, native=False)
-    hub = doc_uri(VAULT, A)
-    spokes = [doc_uri(VAULT, f"s/{i}.md") for i in range(5)]
-
-    class _HealthConn(_GraphConn):
-        async def fetch(self, query: str, *args):
-            if "FROM documents WHERE vault_id" in query:  # the orphan scan
-                return []
-            return await super().fetch(query, *args)
-
-    conn = _HealthConn(
-        edges=[(hub, s, "references") for s in spokes],
-        legacy=[_catalog(A, "Alpha spec", "spec", ["x"])],
-    )
-    _use_connection(monkeypatch, conn)
-
-    health = await kg_service.get_health(VAULT, vault_id=VAULT_ID, hub_threshold=5)
-
-    (top,) = health["hubs"]
-    assert (top["uri"], top["name"], top["degree"]) == (hub, "Alpha spec", 5)
-    assert (top["title"], top["doc_type"], top["tags"], top["path"]) == ("Alpha spec", "spec", ["x"], A)
-
-
-@pytest.mark.asyncio
-async def test_orphan_nodes_are_labelled_like_connected_ones(monkeypatch):
-    class _OrphanConn:
-        async def fetch(self, query: str, *_args):
-            if "FROM documents" in query:
-                return [{"path": A, "title": "Alpha spec", "doc_type": "spec", "tags": ["x"]},
-                        {"path": B, "title": "", "doc_type": None, "tags": None}]
-            if "FROM vault_tables" in query:
-                return [{"name": "metrics", "description": "Key metrics", "coll": None}]
-            return [{"id": "f1", "name": "diagram.png", "coll": None}]
-
-    nodes, truncated = await kg_service._fetch_orphan_nodes(
-        _OrphanConn(), VAULT, VAULT_ID, doc_paths=set(), table_names=set(), file_ids=set(), limit=10,
-    )
-
-    by_uri = {n["uri"]: n for n in nodes}
-    assert truncated is False
-    assert by_uri[doc_uri(VAULT, A)] == {
-        "uri": doc_uri(VAULT, A), "resource_type": "doc", "degree": 0, "name": "Alpha spec",
-        "title": "Alpha spec", "doc_type": "spec", "tags": ["x"], "path": A,
-    }
-    untitled = by_uri[doc_uri(VAULT, B)]
-    assert (untitled["name"], untitled["doc_type"], untitled["tags"]) == (B, "note", [])
-    assert "title" not in untitled
-    assert by_uri[table_uri(VAULT, "metrics")]["title"] == "Key metrics"
-    assert by_uri[file_uri(VAULT, "f1")]["title"] == "diagram.png"
-
-
-# ── The time reaches every projection ────────────────────────────────────
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_a_relation_row_carries_the_time_of_the_other_end(monkeypatch, native):
-    _authority(monkeypatch, native=native)
-    conn = _GraphConn(
-        edges=[(doc_uri(VAULT, A), doc_uri(VAULT, B), "references")],
-        legacy=[] if native else [_catalog(B, "Beta notes", "note", ["n"], updated_at=T1)],
-        native={B: _body("Beta notes", tags=["n"])} if native else None,
-        native_times={B: T1},
-    )
-    _use_connection(monkeypatch, conn)
+async def test_a_relation_row_names_the_other_end_and_carries_its_time(monkeypatch):
+    documents = _documents(monkeypatch, _row(B, "Beta notes", "note", ["n"], updated_at=T1))
+    _use_connection(monkeypatch, _GraphConn(edges=[(doc_uri(VAULT, A), doc_uri(VAULT, B), "references")]))
 
     (outgoing,) = await kg_service.get_resource_relations(VAULT, doc_uri(VAULT, A), vault_id=VAULT_ID)
-    # Seen from the other end, the row describes A — which has no time in this world.
+    # Seen from the other end, the row describes A, which this vault does not hold.
     (incoming,) = await kg_service.get_resource_relations(VAULT, doc_uri(VAULT, B), vault_id=VAULT_ID)
 
     assert outgoing == {
@@ -960,36 +633,37 @@ async def test_a_relation_row_carries_the_time_of_the_other_end(monkeypatch, nat
         "name": "Beta notes", "title": "Beta notes", "doc_type": "note", "tags": ["n"], "path": B,
         "updated_at": T1_STAMP,
     }
-    assert incoming["uri"] == doc_uri(VAULT, A) and "updated_at" not in incoming
-    assert len(conn.document_queries) == 2  # one batch per call, never one per row
+    assert (incoming["uri"], incoming["name"], incoming["path"]) == (doc_uri(VAULT, A), A, A)
+    assert "updated_at" not in incoming and "title" not in incoming
+    assert len(documents.calls) == 2  # one batch per call, never one per row
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("native", [False, True], ids=["legacy", "native"])
-async def test_neighbourhood_and_overview_nodes_carry_their_own_times(monkeypatch, native):
-    _authority(monkeypatch, native=native)
+async def test_neighbourhood_and_overview_nodes_carry_the_label_and_their_own_times(monkeypatch):
     ghost = doc_uri(VAULT, "gone/ghost.md")
-    conn = _GraphConn(
-        edges=[
-            (doc_uri(VAULT, A), doc_uri(VAULT, B), "references"),
-            (doc_uri(VAULT, A), ghost, "references"),
-        ],
-        legacy=[] if native else [
-            _catalog(A, "Alpha", "spec", ["a"], updated_at=T2), _catalog(B, "Beta", updated_at=T1),
-        ],
-        native={A: _body("Alpha", type="spec", tags=["a"]), B: _body("Beta")} if native else None,
-        native_times={A: T2, B: T1},
+    _documents(
+        monkeypatch, _row(A, "Alpha", "spec", ["a"], updated_at=T2), _row(B, "Beta", updated_at=T1),
     )
-    _use_connection(monkeypatch, conn)
+    _use_connection(monkeypatch, _GraphConn(edges=[
+        (doc_uri(VAULT, A), doc_uri(VAULT, B), "references"),
+        (doc_uri(VAULT, A), ghost, "references"),
+    ]))
 
     graph = await kg_service.get_graph(VAULT, doc_uri(VAULT, A), hops=1, vault_id=VAULT_ID)
     overview = await kg_service.get_overview(VAULT, vault_id=VAULT_ID, include_orphans=False)
 
     for nodes in (graph["nodes"], overview["nodes"]):
         by_uri = {n["uri"]: n for n in nodes}
-        assert by_uri[doc_uri(VAULT, A)]["updated_at"] == T2_STAMP
+        alpha = by_uri[doc_uri(VAULT, A)]
+        assert {k: alpha[k] for k in ("name", "title", "doc_type", "tags", "path", "updated_at")} == {
+            "name": "Alpha", "title": "Alpha", "doc_type": "spec", "tags": ["a"], "path": A,
+            "updated_at": T2_STAMP,
+        }
+        assert (by_uri[doc_uri(VAULT, B)]["name"], by_uri[doc_uri(VAULT, B)]["doc_type"]) == ("Beta", "note")
         assert by_uri[doc_uri(VAULT, B)]["updated_at"] == T1_STAMP
-        # An edge whose document is gone is still drawn, and claims no time.
+        # An edge whose document is gone is still drawn, named by its path, and
+        # claims no time.
+        assert (by_uri[ghost]["name"], by_uri[ghost]["path"]) == ("gone/ghost.md", "gone/ghost.md")
         assert "updated_at" not in by_uri[ghost]
     # Existing node fields are untouched.
     assert {n["uri"]: n["depth"] for n in graph["nodes"]} == {
@@ -999,101 +673,98 @@ async def test_neighbourhood_and_overview_nodes_carry_their_own_times(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_the_overview_dates_all_its_nodes_in_the_one_batch(monkeypatch):
-    _authority(monkeypatch, native=True)
+async def test_every_caller_keeps_its_fallback_name_for_an_untitled_document(monkeypatch):
+    """A document whose title is empty brings no name: a node keeps its URI and a
+    relation row states none, as they did before the label fields."""
+    _documents(monkeypatch, _row(A, "Alpha"), _row(B, "", "note", ["n"]))
+    _use_connection(monkeypatch, _GraphConn(edges=[(doc_uri(VAULT, A), doc_uri(VAULT, B), "references")]))
+
+    graph = await kg_service.get_graph(VAULT, doc_uri(VAULT, A), hops=1, vault_id=VAULT_ID)
+    overview = await kg_service.get_overview(VAULT, vault_id=VAULT_ID, include_orphans=False)
+    (row,) = await kg_service.get_resource_relations(VAULT, doc_uri(VAULT, A), vault_id=VAULT_ID)
+
+    for nodes in (graph["nodes"], overview["nodes"]):
+        untitled = next(n for n in nodes if n["uri"] == doc_uri(VAULT, B))
+        assert untitled["name"] == doc_uri(VAULT, B) and "title" not in untitled
+        assert (untitled["doc_type"], untitled["tags"], untitled["path"]) == ("note", ["n"], B)
+    assert "name" not in row and "title" not in row and row["path"] == B
+
+
+@pytest.mark.asyncio
+async def test_the_overview_resolves_all_its_nodes_in_one_batch(monkeypatch):
     hub = doc_uri(VAULT, "hub.md")
     spokes = [f"spokes/s-{i}.md" for i in range(60)]
-    conn = _GraphConn(
-        edges=[(hub, doc_uri(VAULT, s), "references") for s in spokes],
-        native={"hub.md": _body("Hub"), **{s: _body(f"Spoke {s}") for s in spokes}},
-        native_times={"hub.md": T2, **{s: T1 for s in spokes}},
+    documents = _documents(
+        monkeypatch, _row("hub.md", "Hub", updated_at=T2), *[_row(s, f"Spoke {s}", updated_at=T1) for s in spokes],
     )
-    _use_connection(monkeypatch, conn)
+    _use_connection(monkeypatch, _GraphConn(edges=[(hub, doc_uri(VAULT, s), "references") for s in spokes]))
 
     overview = await kg_service.get_overview(VAULT, vault_id=VAULT_ID, include_orphans=False)
 
     assert len(overview["nodes"]) == 61
+    assert {n["name"] for n in overview["nodes"] if n["uri"] != hub} == {f"Spoke {s}" for s in spokes}
     assert {n["updated_at"] for n in overview["nodes"] if n["uri"] != hub} == {T1_STAMP}
     assert next(n for n in overview["nodes"] if n["uri"] == hub)["updated_at"] == T2_STAMP
-    assert len(conn.document_queries) == 1
+    assert len(documents.calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_health_hubs_carry_their_time_too(monkeypatch):
-    _authority(monkeypatch, native=False)
+async def test_health_hubs_carry_the_label_and_their_time(monkeypatch):
     hub = doc_uri(VAULT, A)
     spokes = [doc_uri(VAULT, f"s/{i}.md") for i in range(5)]
-
-    class _HealthConn(_GraphConn):
-        async def fetch(self, query: str, *args):
-            if "FROM documents WHERE vault_id" in query:  # the orphan scan
-                return []
-            return await super().fetch(query, *args)
-
-    conn = _HealthConn(
-        edges=[(hub, s, "references") for s in spokes],
-        legacy=[_catalog(A, "Alpha spec", "spec", ["x"], updated_at=T1)],
-    )
-    _use_connection(monkeypatch, conn)
+    _documents(monkeypatch, _row(A, "Alpha spec", "spec", ["x"], updated_at=T1))
+    _use_connection(monkeypatch, _GraphConn(edges=[(hub, s, "references") for s in spokes]))
 
     health = await kg_service.get_health(VAULT, vault_id=VAULT_ID, hub_threshold=5)
 
     (top,) = health["hubs"]
     assert (top["uri"], top["name"], top["degree"], top["updated_at"]) == (hub, "Alpha spec", 5, T1_STAMP)
-
-
-class _OrphanRows:
-    """Answers the three orphan statements and records the SQL it was sent."""
-
-    def __init__(self) -> None:
-        self.queries: list[str] = []
-
-    async def fetch(self, query: str, *_args):
-        self.queries.append(query)
-        if "FROM documents" in query:
-            return [
-                {"path": A, "title": "Alpha spec", "doc_type": "spec", "tags": ["x"], "updated_at": T1},
-                {"path": B, "title": "", "doc_type": None, "tags": None, "updated_at": None},
-            ]
-        if "FROM vault_tables" in query:
-            return [{"name": "metrics", "description": "Key metrics", "updated_at": T2, "coll": None}]
-        return [{"id": "f1", "name": "diagram.png", "updated_at": T2, "coll": None}]
+    assert (top["title"], top["doc_type"], top["tags"], top["path"]) == ("Alpha spec", "spec", ["x"], A)
 
 
 @pytest.mark.asyncio
-async def test_orphan_nodes_carry_the_time_of_their_row(monkeypatch):
-    _authority(monkeypatch, native=False)
-    conn = _OrphanRows()
+async def test_orphan_nodes_are_labelled_and_dated_like_connected_ones(monkeypatch):
+    documents = _documents(
+        monkeypatch,
+        _row(A, "Alpha spec", "spec", ["x"], updated_at=T1),
+        _row(B, "", None, None, updated_at=None),
+        _row(C, "Linked elsewhere"),
+    )
 
-    nodes, _truncated = await kg_service._fetch_orphan_nodes(
-        conn, VAULT, VAULT_ID, doc_paths=set(), table_names=set(), file_ids=set(), limit=10,
+    class _OrphanConn:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        async def fetch(self, query: str, *_args):
+            self.queries.append(query)
+            if "FROM vault_tables" in query:
+                return [{"name": "metrics", "description": "Key metrics", "updated_at": T2, "coll": None}]
+            return [{"id": "f1", "name": "diagram.png", "updated_at": T2, "coll": None}]
+
+    conn = _OrphanConn()
+    nodes, truncated = await kg_service._fetch_orphan_nodes(
+        conn, VAULT, VAULT_ID, doc_paths={C}, table_names=set(), file_ids=set(), limit=10,
     )
 
     by_uri = {n["uri"]: n for n in nodes}
-    assert by_uri[doc_uri(VAULT, A)]["updated_at"] == T1_STAMP
-    assert "updated_at" not in by_uri[doc_uri(VAULT, B)]  # its row had none
-    assert by_uri[table_uri(VAULT, "metrics")]["updated_at"] == T2_STAMP
+    assert truncated is False
+    assert by_uri[doc_uri(VAULT, A)] == {
+        "uri": doc_uri(VAULT, A), "resource_type": "doc", "degree": 0, "name": "Alpha spec",
+        "title": "Alpha spec", "doc_type": "spec", "tags": ["x"], "path": A, "updated_at": T1_STAMP,
+    }
+    untitled = by_uri[doc_uri(VAULT, B)]
+    assert untitled["name"] == doc_uri(VAULT, B) and "title" not in untitled  # the URI, as before
+    assert (untitled["doc_type"], untitled["tags"], "updated_at" in untitled) == ("note", [], False)
+    assert doc_uri(VAULT, C) not in by_uri  # a connected document is not an orphan
+    assert by_uri[table_uri(VAULT, "metrics")] == {
+        "uri": table_uri(VAULT, "metrics"), "resource_type": "table", "degree": 0,
+        "name": "Key metrics", "title": "Key metrics", "updated_at": T2_STAMP,
+    }
     assert by_uri[file_uri(VAULT, "f1")]["updated_at"] == T2_STAMP
-    assert len(conn.queries) == 3  # documents, tables, files: no lookup per orphan
-
-
-@pytest.mark.asyncio
-async def test_orphan_documents_follow_the_installation_authority(monkeypatch):
-    """Legacy never names a native table; native lets the ledger's time win over
-    the catalog row that survived cutover, in the same statement."""
-    _authority(monkeypatch, native=False)
-    legacy = _OrphanRows()
-    await kg_service._fetch_orphan_nodes(
-        legacy, VAULT, VAULT_ID, doc_paths=set(), table_names=set(), file_ids=set(), limit=10,
-    )
-    assert not any("native_" in query for query in legacy.queries)
-
-    _authority(monkeypatch, native=True)
-    native = _OrphanRows()
-    await kg_service._fetch_orphan_nodes(
-        native, VAULT, VAULT_ID, doc_paths=set(), table_names=set(), file_ids=set(), limit=10,
-    )
-    doc_query = next(q for q in native.queries if "FROM documents" in q)
-    assert "COALESCE(r.updated_at, d.updated_at) AS updated_at" in doc_query
-    assert "r.resource_id = d.id" in doc_query and "r.lifecycle = 'live'" in doc_query
-    assert len(native.queries) == 3
+    # The documents come from the shared lookup with the label fields; tables
+    # and files from one statement each: no lookup per orphan.
+    assert documents.calls == [{
+        "vault_id": VAULT_ID, "paths": None, "excluded_paths": [C], "limit": 10,
+        "include_archived": False, "label_fields": True,
+    }]
+    assert len(conn.queries) == 2

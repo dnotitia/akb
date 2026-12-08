@@ -22,8 +22,9 @@ hub; a service that ``depends_on`` a reached node is, a level per hop. ``both``
 (the default) is the walk as it always was. The two compose, and what a walk
 returns is the edges it followed.
 
-Set ``AKB_TEST_DSN`` to a PostgreSQL 16 + pgvector instance; ``REQUIRE_REAL_PG=1``
-turns a missing instance from a skip into a failure.
+Set ``AKB_TEST_DSN`` to a PostgreSQL 16 + pgvector instance; each test runs in a
+disposable database cloned from the base schema, and ``REQUIRE_REAL_PG=1`` turns a
+missing instance from a skip into a failure.
 """
 
 from __future__ import annotations
@@ -32,7 +33,6 @@ import os
 import tempfile
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -58,39 +58,21 @@ from app.services.kg_service import (
 )
 from app.services.uri_service import doc_uri
 from mcp_server import server
+from tests.helpers.pg_database import temporary_database
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
-_BACKEND = Path(__file__).resolve().parents[1]
 _DSN = os.environ.get(
     "AKB_TEST_DSN",
     "postgresql://akb:akb@localhost:15432/akb",  # pragma: allowlist secret
 )
 
 
-async def _can_connect() -> bool:
-    try:
-        conn = await asyncpg.connect(_DSN, timeout=2.0)
-    except (OSError, asyncpg.PostgresError):
-        return False
-    await conn.close()
-    return True
-
-
 @pytest_asyncio.fixture
-async def pool():
-    if not await _can_connect():
-        if os.environ.get("REQUIRE_REAL_PG") == "1":
-            pytest.fail(f"REQUIRE_REAL_PG=1 but Postgres is not reachable at {_DSN}")
-        pytest.skip(f"Postgres not reachable at {_DSN}")
-
-    pool = await asyncpg.create_pool(dsn=_DSN, min_size=1, max_size=4)
-    async with pool.acquire() as conn:
-        await conn.execute((_BACKEND / "app" / "db" / "init.sql").read_text())
-    try:
-        yield pool
-    finally:
-        await pool.close()
+async def pool(base_schema_template):
+    async with temporary_database(_DSN, "akb_strong_walk_", template=base_schema_template) as database:
+        async with asyncpg.create_pool(database.dsn, min_size=1, max_size=4) as pool:
+            yield pool
 
 
 @dataclass

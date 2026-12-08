@@ -1,37 +1,33 @@
-"""Real-PostgreSQL regressions for graph node and relation labels (titles).
+"""Real-PostgreSQL regressions for graph node and relation labels.
 
 The DB-free half is ``test_graph_node_labels_unit.py``. What only a database can
 settle is here.
 
-The reported bug: ``/graph`` (neighbourhood and vault overview), ``/graph/overview``,
-``akb_graph``, ``/relations`` and ``akb_relations`` named every document by its
-collection path and file name even though it had a real title. The lookup behind
-them read the legacy ``documents`` catalog alone. A document written by the
-native ledger has no row there, so on a ``postgres_native`` installation every
-document missed and fell back to its path. The same assertions run against both
-document authorities below; the ``native`` run is the one that failed before the
-lookup learned to read the head revision's frontmatter.
+``/graph`` (neighbourhood and vault overview), ``/graph/overview``, ``akb_graph``,
+``/relations``, ``akb_relations`` and ``/graph/health`` name a document through
+``kg_service._batch_resolve_names``, whose document arm reads
+``_graph_document_rows``: the current Native Head on a ``postgres_native``
+installation, the ``documents`` catalog otherwise. The same assertions run against
+both document authorities below.
 
-* a document is named by its title, and also carries ``title`` / ``doc_type`` /
-  ``tags`` / ``path``; a document with no title keeps its path as ``name`` and
-  states no ``title``; tables and files keep their name;
-* the lookup is one batched statement per call — a graph of 25 neighbours costs
-  the same as one of 3;
+* a document is named by its title and also carries ``title`` / ``doc_type`` /
+  ``tags`` / ``path``; tables and files keep their name and repeat it as ``title``;
+* the lookup is a fixed number of statements per call — a graph of 25 neighbours
+  costs the same as one of 3;
 * every resolved resource also carries ``updated_at``, when its own store says it
-  last changed, out of those same statements: the head revision's time on a
-  native installation (equal to the resource row's and to what the native
-  document API serves), ``documents.updated_at`` on a legacy one, a table's and a
-  file's own row; a newer write moves it and an unresolved resource states none;
-* a native vault is read through the head revision, a document migrated at
-  cutover may lean on its retained catalog row for what its body does not say,
-  and a pre-cutover document only the catalog holds still resolves;
+  last changed: the resource row on a native installation (equal to the head
+  revision's time and to what the native document API serves),
+  ``documents.updated_at`` on a legacy one, a table's and a file's own row; a newer
+  write moves it and an unresolved resource states none;
+* a native vault is read through the head revision, and a document migrated at
+  cutover may lean on its retained catalog row for what its body does not say;
 * one vault's titles never name another vault's documents.
 
-The legacy arm runs on the schema ``init.sql`` builds; the native arm needs the
-native ledger, so it gets a fresh database with the migrations real writes meet
-(the helper the derived-pipeline tests use). Set ``AKB_TEST_DSN`` to a
-PostgreSQL 16 + pgvector instance whose user can create databases;
-``REQUIRE_REAL_PG=1`` turns a missing instance from a skip into a failure.
+Each test runs in a disposable database: the legacy arm is cloned from the base
+schema, the native arm from the derived-pipeline template that carries the native
+ledger. Set ``AKB_TEST_DSN`` to a PostgreSQL 16 + pgvector instance whose user can
+create databases; ``REQUIRE_REAL_PG=1`` turns a missing instance from a skip into a
+failure.
 """
 
 from __future__ import annotations
@@ -39,9 +35,10 @@ from __future__ import annotations
 import os
 import tempfile
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from datetime import UTC, datetime
 from typing import Any
 
 import asyncpg
@@ -65,11 +62,11 @@ from app.services.m1_pg_body_store import M1PgBodyStore
 from app.services.native_revision_service import NativeRevisionService
 from app.services.uri_service import doc_uri, file_uri, table_uri
 from mcp_server import server
-from tests.concurrency.test_native_derived_pipeline import _fresh_database
+from tests.helpers.native_revision_database import cloned_derived_database
+from tests.helpers.pg_database import TestDatabase, temporary_database
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
-_BACKEND = Path(__file__).resolve().parents[1]
 _DSN = os.environ.get(
     "AKB_TEST_DSN",
     "postgresql://akb:akb@localhost:15432/akb",  # pragma: allowlist secret
@@ -149,8 +146,12 @@ class _CountingPool:
         return getattr(self._pool, name)
 
     def label_statements(self) -> list[str]:
-        """The statements that look a document up by path (the label lookups)."""
-        return [s for s in self.statements if "FROM documents" in s or ("native_resources" in s and "unnest" in s)]
+        """The statements that read documents for a label: the catalog, or the
+        native Head listing and the retained-row fill behind it."""
+        return [
+            s for s in self.statements
+            if "FROM documents" in s or ("FROM native_resources rs" in s and "m1_reference_payloads" in s)
+        ]
 
 
 @dataclass
@@ -226,13 +227,11 @@ class World:
         return self.counting
 
 
-async def _can_connect() -> bool:
-    try:
-        conn = await asyncpg.connect(_DSN, timeout=2.0)
-    except (OSError, asyncpg.PostgresError):
-        return False
-    await conn.close()
-    return True
+@asynccontextmanager
+async def _legacy_database(template: TestDatabase) -> AsyncIterator[asyncpg.Pool]:
+    async with temporary_database(_DSN, "akb_graph_labels_", template=template) as database:
+        async with asyncpg.create_pool(database.dsn, min_size=1, max_size=4) as pool:
+            yield pool
 
 
 async def _make_vault(pool: asyncpg.Pool, name: str) -> uuid.UUID:
@@ -252,48 +251,21 @@ def _route_through(monkeypatch, pool: asyncpg.Pool) -> _CountingPool:
     return counting
 
 
-@pytest_asyncio.fixture
-async def legacy_pool():
-    if not await _can_connect():
-        if os.environ.get("REQUIRE_REAL_PG") == "1":
-            pytest.fail(f"REQUIRE_REAL_PG=1 but Postgres is not reachable at {_DSN}")
-        pytest.skip(f"Postgres not reachable at {_DSN}")
-    pool = await asyncpg.create_pool(dsn=_DSN, min_size=1, max_size=4)
-    async with pool.acquire() as conn:
-        await conn.execute((_BACKEND / "app" / "db" / "init.sql").read_text())
-    try:
-        yield pool
-    finally:
-        await pool.close()
-
-
 @pytest_asyncio.fixture(params=["legacy", "native"])
-async def world(request, monkeypatch):
+async def world(request, monkeypatch, base_schema_template, derived_pipeline_template):
     """One vault on each document authority; the assertions are shared."""
     authority = request.param
     monkeypatch.setattr(document_counters, "native_documents_are_authoritative", lambda: authority == "native")
 
     if authority == "legacy":
-        if not await _can_connect():
-            if os.environ.get("REQUIRE_REAL_PG") == "1":
-                pytest.fail(f"REQUIRE_REAL_PG=1 but Postgres is not reachable at {_DSN}")
-            pytest.skip(f"Postgres not reachable at {_DSN}")
-        pool = await asyncpg.create_pool(dsn=_DSN, min_size=1, max_size=4)
-        async with pool.acquire() as conn:
-            await conn.execute((_BACKEND / "app" / "db" / "init.sql").read_text())
-        name = f"_test_labels_{uuid.uuid4().hex[:8]}"
-        vault_id = await _make_vault(pool, name)
-        built = World("legacy", pool, name, vault_id)
-        built.counting = _route_through(monkeypatch, pool)
-        try:
+        async with _legacy_database(base_schema_template) as pool:
+            name = f"_test_labels_{uuid.uuid4().hex[:8]}"
+            built = World("legacy", pool, name, await _make_vault(pool, name))
+            built.counting = _route_through(monkeypatch, pool)
             yield built
-        finally:
-            async with pool.acquire() as conn:
-                await conn.execute("DELETE FROM vaults WHERE id = $1", vault_id)
-            await pool.close()
         return
 
-    async with _fresh_database() as pool:
+    async with cloned_derived_database(derived_pipeline_template) as pool:
         name = f"labels-{uuid.uuid4().hex[:8]}"
         vault_id = await _make_vault(pool, name)
         built = World("native", pool, name, vault_id, native=NativeRevisionService(pool, payload_store=M1PgBodyStore(pool)))
@@ -301,7 +273,7 @@ async def world(request, monkeypatch):
         yield built
 
 
-# ── The reported bug, on each authority ──────────────────────────────────
+# ── Names and labels, on each authority ──────────────────────────────────
 
 
 async def test_the_neighbourhood_names_documents_by_their_title(world):
@@ -373,7 +345,7 @@ async def test_health_hubs_are_named_by_their_title(world):
     )
 
 
-async def test_a_document_with_no_title_keeps_its_path_as_its_name(world):
+async def test_a_document_with_no_title_is_named_as_each_authority_names_it(world):
     await world.add_doc(A, "Alpha design")
     await world.add_doc(B, title="")  # no title anywhere
     await world.link(A, B)
@@ -382,10 +354,16 @@ async def test_a_document_with_no_title_keeps_its_path_as_its_name(world):
     (row,) = await world.relations(A)
 
     untitled = next(n for n in graph["nodes"] if n["uri"] == world.uri(B))
-    assert untitled["name"] == B  # today's value, unchanged
-    assert "title" not in untitled
+    if world.authority == "legacy":
+        # The catalog row names nothing: the node keeps its URI and the row
+        # states no name, as before the label fields.
+        assert untitled["name"] == world.uri(B) and "title" not in untitled
+        assert "name" not in row and "title" not in row
+    else:
+        # The native document API names a document without a title by its file name.
+        assert (untitled["name"], untitled["title"]) == ("b.md", "b.md")
+        assert (row["name"], row["title"]) == ("b.md", "b.md")
     assert (untitled["doc_type"], untitled["tags"], untitled["path"]) == ("note", [], B)
-    assert row["name"] == B and "title" not in row
 
 
 async def test_a_dangling_endpoint_is_named_by_its_path_and_does_not_break_the_graph(world):
@@ -471,7 +449,14 @@ async def _star(world: World, hub: str, leaves: int) -> None:
         await world.link(hub, leaf)
 
 
-async def test_a_graph_costs_one_label_statement_and_the_same_total_however_many_nodes(world):
+def _document_statements(world: World) -> int:
+    """What one label lookup costs: the catalog statement on a legacy world; on a
+    native one the Head listing plus the retained-row fill, because these test
+    bodies state no status or timestamps of their own."""
+    return 1 if world.authority == "legacy" else 2
+
+
+async def test_a_graph_costs_the_same_label_statements_however_many_nodes(world):
     """Not one lookup per node: 25 neighbours cost exactly what 3 do."""
     await _star(world, "small.md", 3)
     await _star(world, "big.md", 25)
@@ -487,10 +472,10 @@ async def test_a_graph_costs_one_label_statement_and_the_same_total_however_many
         walked[hub] = (len(counting.statements), len(counting.label_statements()))
 
     assert walked["small.md"] == walked["big.md"], walked
-    assert walked["big.md"][1] == 1  # one statement names every node
+    assert walked["big.md"][1] == _document_statements(world)
 
 
-async def test_relations_and_the_overview_cost_one_label_statement_too(world):
+async def test_relations_and_the_overview_cost_the_same_label_statements_too(world):
     await _star(world, "small.md", 3)
     await _star(world, "big.md", 25)
 
@@ -499,14 +484,14 @@ async def test_relations_and_the_overview_cost_one_label_statement_too(world):
         counting = world.counted()
         rows = await world.relations(hub)
         assert len(rows) == leaves
-        assert len(counting.label_statements()) == 1
+        assert len(counting.label_statements()) == _document_statements(world)
         relation_statements.append(len(counting.statements))
     assert relation_statements[0] == relation_statements[1]
 
     counting = world.counted()
     overview = await kg_service.get_overview(world.vault, vault_id=world.vault_id, include_orphans=False)
     assert len(overview["nodes"]) == 2 + 3 + 25
-    assert len(counting.label_statements()) == 1
+    assert len(counting.label_statements()) == _document_statements(world)
 
 
 # ── REST and MCP, end to end ─────────────────────────────────────────────
@@ -587,17 +572,13 @@ async def test_mcp_serves_titles_on_akb_graph_and_akb_relations(world, mcp):
 
 
 @pytest_asyncio.fixture
-async def legacy_world(monkeypatch, legacy_pool):
+async def legacy_world(monkeypatch, base_schema_template):
     monkeypatch.setattr(document_counters, "native_documents_are_authoritative", lambda: False)
-    name = f"_test_labels_legacy_{uuid.uuid4().hex[:8]}"
-    vault_id = await _make_vault(legacy_pool, name)
-    built = World("legacy", legacy_pool, name, vault_id)
-    built.counting = _route_through(monkeypatch, legacy_pool)
-    try:
+    async with _legacy_database(base_schema_template) as pool:
+        name = f"_test_labels_legacy_{uuid.uuid4().hex[:8]}"
+        built = World("legacy", pool, name, await _make_vault(pool, name))
+        built.counting = _route_through(monkeypatch, pool)
         yield built
-    finally:
-        async with legacy_pool.acquire() as conn:
-            await conn.execute("DELETE FROM vaults WHERE id = $1", vault_id)
 
 
 async def test_provenance_relations_are_titled(legacy_world):
@@ -640,9 +621,9 @@ async def test_orphan_documents_in_the_overview_are_labelled_like_connected_ones
 
 
 @pytest_asyncio.fixture
-async def native_world(monkeypatch):
+async def native_world(monkeypatch, derived_pipeline_template):
     monkeypatch.setattr(document_counters, "native_documents_are_authoritative", lambda: True)
-    async with _fresh_database() as pool:
+    async with cloned_derived_database(derived_pipeline_template) as pool:
         name = f"labels-{uuid.uuid4().hex[:8]}"
         vault_id = await _make_vault(pool, name)
         built = World("native", pool, name, vault_id, native=NativeRevisionService(pool, payload_store=M1PgBodyStore(pool)))
@@ -744,14 +725,17 @@ async def test_a_retained_catalog_row_fills_what_the_preserved_body_does_not_say
     assert (b["name"], b["doc_type"], b["tags"]) == ("Beta notes", "spec", ["fresh"])  # the body wins
 
 
-async def test_a_pre_cutover_document_only_the_catalog_holds_still_resolves(native_world):
+async def test_a_document_only_the_catalog_holds_is_not_named_on_a_native_installation(native_world, native_clock):
+    """The native ledger is the authority: a catalog row it never received names
+    and dates nothing, so the edge to it is drawn like any dangling endpoint."""
     world = native_world
-    await world.add_doc(A, "Alpha design")
+    await world.add_doc(A, "Alpha design", at=T2)
     # `notes/c.md` was never copied into the ledger: the catalog is all there is.
     async with world.pool.acquire() as conn:
         await conn.execute(
-            "INSERT INTO documents (id, vault_id, path, title, doc_type, tags) VALUES ($1, $2, $3, 'Old note', 'note', '{t}')",
-            uuid.uuid4(), world.vault_id, C,
+            "INSERT INTO documents (id, vault_id, path, title, doc_type, tags, updated_at) "
+            "VALUES ($1, $2, $3, 'Old note', 'note', '{t}', $4)",
+            uuid.uuid4(), world.vault_id, C, OLD,
         )
         await conn.execute(
             "INSERT INTO edges (vault_id, source_uri, target_uri, relation_type, source_type, target_type, kind) "
@@ -762,7 +746,9 @@ async def test_a_pre_cutover_document_only_the_catalog_holds_still_resolves(nati
     graph = await world.graph(A, hops=1)
 
     old = next(n for n in graph["nodes"] if n["uri"] == world.uri(C))
-    assert (old["name"], old["doc_type"], old["tags"]) == ("Old note", "note", ["t"])
+    assert set(old) == {"uri", "resource_type", "name", "depth", "path"}
+    assert (old["name"], old["path"]) == (C, C)
+    assert _times(graph["nodes"]) == {world.uri(A): stamp(T2), world.uri(C): None}
 
 
 async def test_a_catalog_row_at_a_path_a_native_resource_holds_does_not_name_it(native_world):
@@ -777,37 +763,26 @@ async def test_a_catalog_row_at_a_path_a_native_resource_holds_does_not_name_it(
     graph = await world.graph(A, hops=1)
 
     node = next(n for n in graph["nodes"] if n["uri"] == world.uri(A))
-    assert node["name"] == A and "title" not in node
+    # Named by its file name, as the native document API names it.
+    assert (node["name"], node["title"]) == ("a.md", "a.md")
 
 
-async def test_a_hub_with_a_frontmatter_longer_than_the_first_read_is_still_titled(native_world):
+async def test_a_hub_with_a_long_frontmatter_is_titled_and_dated(native_world, native_clock):
     """Frontmatter keys sort alphabetically, so `title` follows a long `related_to`."""
     world = native_world
     children = [f"akb://{world.vault}/coll/hub/doc/child-{i:04d}.md" for i in range(300)]
-    await world.add_doc("hub/index.md", "Hub index", "index", related_to=children)
-    await world.add_doc(B, "Beta notes")
+    await world.add_doc("hub/index.md", "Hub index", "index", at=T3, related_to=children)
+    await world.add_doc(B, "Beta notes", at=T1)
     await world.link("hub/index.md", B)
-    async with world.pool.acquire() as conn:
-        size = await conn.fetchval(
-            "SELECT p.byte_size FROM native_resources r "
-            "JOIN native_revisions nr ON nr.resource_id = r.resource_id AND nr.revision_id = r.head_revision_id "
-            "JOIN native_payload_manifests pm ON pm.payload_manifest_id = nr.payload_manifest_id "
-            "JOIN m1_reference_payloads p ON p.payload_id = pm.private_locator "
-            "WHERE r.resource_id = $1",
-            world.resource_ids["hub/index.md"],
-        )
-    assert size > 8 * 1024 + 1, "the fixture must outgrow the first read window"
 
-    counting = world.counted()
     graph = await world.graph("hub/index.md", hops=1)
 
     hub = next(n for n in graph["nodes"] if n["uri"] == world.uri("hub/index.md"))
     assert (hub["name"], hub["doc_type"]) == ("Hub index", "index")
-    # One wider read, for that document only.
-    assert len(counting.label_statements()) == 2
+    assert _times(graph["nodes"]) == {world.uri("hub/index.md"): stamp(T3), world.uri(B): stamp(T1)}
 
 
-async def test_a_document_without_frontmatter_is_named_by_its_path(native_world):
+async def test_a_document_without_frontmatter_is_named_by_its_file_name(native_world):
     world = native_world
     await world.add_doc(A, "Alpha design")
     created = await world.native.create_text(
@@ -820,7 +795,7 @@ async def test_a_document_without_frontmatter_is_named_by_its_path(native_world)
     graph = await world.graph(A, hops=1)
 
     plain = next(n for n in graph["nodes"] if n["uri"] == world.uri(B))
-    assert (plain["name"], plain["doc_type"], plain["tags"]) == (B, "note", [])
+    assert (plain["name"], plain["doc_type"], plain["tags"]) == ("b.md", "note", [])
 
 
 async def test_a_legacy_installation_does_not_read_the_native_ledger(monkeypatch, legacy_world):
@@ -1165,77 +1140,10 @@ async def test_a_retained_catalog_row_never_dates_a_native_document(native_world
     assert _times(graph["nodes"]) == {world.uri(A): stamp(T2), world.uri(B): stamp(T2)}
 
 
-async def test_a_pre_cutover_document_only_the_catalog_holds_is_dated_by_its_row(native_world, native_clock):
-    world = native_world
-    await world.add_doc(A, "Alpha design", at=T2)
-    async with world.pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO documents (id, vault_id, path, title, doc_type, tags, updated_at) "
-            "VALUES ($1, $2, $3, 'Old note', 'note', '{t}', $4)",
-            uuid.uuid4(), world.vault_id, C, OLD,
-        )
-        await conn.execute(
-            "INSERT INTO edges (vault_id, source_uri, target_uri, relation_type, source_type, target_type, kind) "
-            "VALUES ($1, $2, $3, 'related_to', 'doc', 'doc', 'explicit')",
-            world.vault_id, world.uri(A), world.uri(C),
-        )
-
-    graph = await world.graph(A, hops=1)
-
-    assert _times(graph["nodes"]) == {world.uri(A): stamp(T2), world.uri(C): stamp(OLD)}
-
-
-async def test_a_wide_frontmatter_hub_is_dated_by_the_second_read_too(native_world, native_clock):
-    world = native_world
-    children = [f"akb://{world.vault}/coll/hub/doc/child-{i:04d}.md" for i in range(300)]
-    await world.add_doc("hub/index.md", "Hub index", "index", at=T3, related_to=children)
-    await world.add_doc(B, "Beta notes", at=T1)
-    await world.link("hub/index.md", B)
-
-    counting = world.counted()
-    graph = await world.graph("hub/index.md", hops=1)
-
-    assert len(counting.label_statements()) == 2  # the wider read really happened
-    assert _times(graph["nodes"]) == {world.uri("hub/index.md"): stamp(T3), world.uri(B): stamp(T1)}
-
-
-async def test_a_hub_the_wider_read_cap_leaves_unread_still_states_its_time(
-    native_world, native_clock, monkeypatch,
-):
-    """The wider read is capped in documents. Past the cap a hub is named by its
-    path, but the first statement already fetched its time: the label keeps it."""
-    world = native_world
-    monkeypatch.setattr(kg_service, "_LABEL_RETRY_MAX_ROWS", 2)
-    children = [f"akb://{world.vault}/coll/hub/doc/child-{i:04d}.md" for i in range(300)]
-    hubs = [f"hub/wide-{i}.md" for i in range(5)]
-    moments = {hub: T1 + timedelta(minutes=i) for i, hub in enumerate(hubs)}
-    await world.add_doc(A, "Center", at=T3)
-    for hub in hubs:
-        await world.add_doc(hub, f"Title of {hub}", "index", at=moments[hub], related_to=children)
-        await world.link(A, hub)
-
-    counting = world.counted()
-    graph = await world.graph(A, hops=1)
-
-    assert len(counting.label_statements()) == 2  # the first read, and one capped wider read
-    by_uri = {n["uri"]: n for n in graph["nodes"]}
-    assert set(by_uri) == {world.uri(A), *(world.uri(hub) for hub in hubs)}
-    assert {uri: n["updated_at"] for uri, n in by_uri.items()} == {
-        world.uri(A): stamp(T3), **{world.uri(hub): stamp(moments[hub]) for hub in hubs},
-    }
-    titled = [hub for hub in hubs if by_uri[world.uri(hub)].get("title") == f"Title of {hub}"]
-    unread = [hub for hub in hubs if hub not in titled]
-    assert len(titled) == 2 and len(unread) == 3
-    for hub in unread:  # named by the path, with everything the first read knew
-        node = by_uri[world.uri(hub)]
-        assert (node["name"], node["path"], "title" in node) == (hub, hub, False)
-
-
 async def test_an_orphan_document_is_dated_by_the_ledger_not_by_its_frozen_row(native_world, native_clock):
-    """The overview enumerates orphan documents from the catalog; on a native
-    installation the row that survived cutover is frozen, so the resource that
-    shares its id dates it — in the same statement. A row the ledger never
-    received keeps its own time."""
+    """The overview enumerates orphan documents from the native ledger, so the row a
+    document kept at cutover (frozen) dates nothing, and a catalog row the ledger
+    never received is no orphan of a native vault."""
     world = native_world
     await world.add_doc(A, "Alpha design", at=T1)
     await world.add_doc(B, "Beta notes", at=T1)
@@ -1249,13 +1157,10 @@ async def test_an_orphan_document_is_dated_by_the_ledger_not_by_its_frozen_row(n
             uuid.uuid4(), world.vault_id, T2,
         )
 
-    counting = world.counted()
     overview = await kg_service.get_overview(world.vault, vault_id=world.vault_id)
 
     by_uri = {n["uri"]: n for n in overview["nodes"]}
-    assert by_uri[world.uri(C)]["updated_at"] == stamp(T3)  # not the frozen row's OLD
-    assert by_uri[world.uri("notes/never-migrated.md")]["updated_at"] == stamp(T2)
-    assert by_uri[world.uri(C)]["degree"] == 0 and overview["orphans_returned"] == 2
-    # Three statements enumerate the orphans (documents, tables, files): no lookup per orphan.
-    orphan_statements = [s for s in counting.statements if "ORDER BY" in s and "LIMIT" in s and "scoped_edges" not in s]
-    assert len(orphan_statements) == 3, orphan_statements
+    lonely = by_uri[world.uri(C)]
+    assert (lonely["name"], lonely["degree"], lonely["updated_at"]) == ("Lonely note", 0, stamp(T3))
+    assert world.uri("notes/never-migrated.md") not in by_uri
+    assert overview["orphans_returned"] == 1
