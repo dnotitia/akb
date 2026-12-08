@@ -39,6 +39,7 @@ from pydantic import ConfigDict
 
 from app.api.deps import get_current_user, get_optional_user
 from app.api.routes import assets
+from app.api.routes.publication_directory import router as publication_directory_router
 from app.api.routes.files import _download_capability_slots
 from app.exceptions import ForbiddenError, NotFoundError
 from app.config import settings
@@ -65,6 +66,7 @@ from app.services.publication_service import (
 )
 
 router = APIRouter()
+router.include_router(publication_directory_router)
 logger = logging.getLogger("akb.publications.public")
 
 
@@ -94,7 +96,7 @@ def _make_token(slug: str) -> str:
     # _verify_token re-check it) or those tokens won't revoke. (M3.)
     ts = str(int(time.time()))
     msg = f"{slug}:{ts}".encode("utf-8")
-    sig = hmac.new(settings.system_hmac_secret_effective.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    sig = hmac.new(settings.system_hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"{ts}.{sig}"
 
 
@@ -109,7 +111,7 @@ def _verify_token(slug: str, token: str) -> bool:
     if abs(time.time() - ts) > _TOKEN_TTL:
         return False
     msg = f"{slug}:{ts_str}".encode("utf-8")
-    expected = hmac.new(settings.system_hmac_secret_effective.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    expected = hmac.new(settings.system_hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return _matches_hmac_hexdigest(expected, sig)
 
 
@@ -129,7 +131,7 @@ def _make_bounded_view_grant(slug: str, *, issued_at: int | None = None) -> str:
         issued + settings.publication_view_grant_session_secs,
     )
     msg = f"grant:{slug}:{issued}:{expires}".encode("utf-8")
-    sig = hmac.new(settings.system_hmac_secret_effective.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    sig = hmac.new(settings.system_hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"{issued}.{expires}.{sig}"
 
 
@@ -138,7 +140,7 @@ def _make_view_grant(slug: str, *, issued_at: int | None = None) -> str:
         return _make_bounded_view_grant(slug, issued_at=issued_at)
     issued = int(time.time()) if issued_at is None else issued_at
     msg = f"grant:{slug}:{issued}".encode("utf-8")
-    sig = hmac.new(settings.system_hmac_secret_effective.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    sig = hmac.new(settings.system_hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"{issued}.{sig}"
 
 
@@ -175,7 +177,7 @@ def _parse_view_grant(slug: str, grant: str | None) -> tuple[int, int] | None:
         return None
     if expires > issued + settings.publication_view_grant_session_secs:
         return None
-    expected = hmac.new(settings.system_hmac_secret_effective.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+    expected = hmac.new(settings.system_hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     if not _matches_hmac_hexdigest(expected, sig):
         return None
     return issued, expires
@@ -406,11 +408,8 @@ async def list_publications_route(
     - `frontend/src/lib/api.ts` `listPublications` renders the vault's
       publication list from one unbounded response, so a bound would silently
       hide rows from the owner.
-    - `backend/tests/test_publications_e2e.sh` asserts the cascade on document
-      and file delete by counting matching rows here. A surviving row that fell
-      off the first page would count as zero and read as "cascade removed it" —
-      the assertion would pass for the wrong reason rather than fail, which is
-      the one failure mode a test cannot report on itself.
+    - The publication tests check that deleting a document or file removes its
+      row from the complete list. A partial response could hide a surviving row.
 
     Paginating is fine; doing it without changing both is not.
     """
@@ -567,7 +566,14 @@ async def _attempt_password_resolve(
     if throttled:
         # Count this attempt BEFORE the (slow, awaited) bcrypt verify so a
         # concurrent burst can't all slip past a stale counter.
-        lock = pub_rl.reserve(slug, ip)
+        try:
+            lock = await pub_rl.reserve(slug, ip)
+        except pub_rl.BudgetUnavailable:
+            raise HTTPException(
+                status_code=503,
+                detail="Password verification is temporarily unavailable. Please retry shortly.",
+                headers={"Retry-After": "1"},
+            ) from None
         if lock > 0:
             # Locked. An anonymous flood (rotating IPs) can trip the per-slug
             # backstop; let the authenticated owner through so they're never shut
@@ -601,7 +607,7 @@ async def _attempt_password_resolve(
         )
         raise
     if throttled and not owner_bypass:
-        pub_rl.release(slug, ip)  # verified correct — undo the speculative count
+        await pub_rl.release(slug, ip)  # verified correct — undo the speculative count
     return pub
 
 

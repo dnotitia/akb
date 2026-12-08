@@ -408,6 +408,23 @@ async def _apply_pending_migrations(conn, applied: set[str]) -> None:
         "112_edges_resource_identity.py",  # anchor graph edges to native resource identity (akb#654/#655/#656)
         "113_bm25_vocab_epoch.py",  # term-id numbering epoch; writers refuse ids from an earlier one (akb#687)
         "114_user_avatars.py",  # private account photo state/revisions and bounded writes
+        "115_legacy_adoption_history.py",  # retain adoption history without preventing Vault deletion
+        "116_publication_password_budgets.py",  # shared password-attempt accounting across API replicas
+        "117_native_recent_order.py",  # newest-first live document feed, without a catalog-wide sort
+        "118_table_page_order.py",  # default stable table pages use an ordered index, not a full-table sort
+        "121_sso_identity_operations.py",  # exact short-lived migration authority and provider ownership
+        "122_sso_management_targets.py",
+        "123_sso_callback_evidence.py",
+        "124_prepared_sso_targets.py",  # adopt an explicitly prepared target without replacing source history
+        "125_sso_operation_attempts.py",
+        "126_platform_service_bootstrap.py",  # permanent fixed-purpose service credential lineage
+        "127_sso_operation_requests.py",  # human-approved, hash-bound service-key operation requests
+        "128_approval_service_bootstrap.py",  # non-secret requester credential lineage
+        "129_sso_request_recovery.py",  # permanent requester nonce and stable history paging
+        "137_mcp_monitoring.py",
+        "138_monitoring_access.py",
+        "139_mcp_call_error_code.py",
+        "140_mcp_error_diagnostic.py",
     ):
         if filename in applied:
             continue

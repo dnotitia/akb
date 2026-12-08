@@ -22,7 +22,8 @@ from app.services.search_filters import ArchiveScope, collection_predicate
 
 import asyncpg
 
-from app.exceptions import AKBError, ForbiddenError, ValidationError
+from app.exceptions import AKBError, ForbiddenError, GrepScopeTooLargeError, ValidationError
+from app.services import skill_policy
 from app.services.document_service import _parse_markdown
 from app.services.grep_replace import (
     DEFAULT_MAX_REPLACEMENTS,
@@ -589,7 +590,7 @@ class M1NativeGrepService:
             """, *params,
         )
         if len(rows) > NATIVE_GREP_MAX_RESOURCES:
-            raise ValidationError("native grep File catalogue exceeds resource limit")
+            raise GrepScopeTooLargeError("resources", NATIVE_GREP_MAX_RESOURCES)
         for row in rows:
             if (row["cutover_binary"] and row["resource_id"] is None
                     and row["hash_verified_at"] is not None):
@@ -706,13 +707,9 @@ class M1NativeGrepService:
                 resource_count = int(aggregate["resource_count"])
                 total_bytes = int(aggregate["total_bytes"])
                 if resource_count > NATIVE_GREP_MAX_RESOURCES:
-                    raise ValidationError(
-                        f"native grep candidate resources exceed {NATIVE_GREP_MAX_RESOURCES}"
-                    )
+                    raise GrepScopeTooLargeError("resources", NATIVE_GREP_MAX_RESOURCES)
                 if total_bytes > NATIVE_GREP_MAX_SEARCH_BYTES:
-                    raise ValidationError(
-                        f"native grep candidate bytes exceed {NATIVE_GREP_MAX_SEARCH_BYTES}"
-                    )
+                    raise GrepScopeTooLargeError("bytes", NATIVE_GREP_MAX_SEARCH_BYTES)
                 rows = await conn.fetch(
                     f"""
                     SELECT rs.namespace_id, v.name AS vault, rs.resource_id,
@@ -866,9 +863,7 @@ class M1NativeGrepService:
             ) or (body.surface != "document" and scope != "archived" and not (doc_types or tags))]
         searched_bytes = sum(body.byte_size for body in bodies)
         if searched_bytes > NATIVE_GREP_MAX_SEARCH_BYTES:
-            raise ValidationError(
-                f"native grep candidate bytes exceed {NATIVE_GREP_MAX_SEARCH_BYTES}"
-            )
+            raise GrepScopeTooLargeError("bytes", NATIVE_GREP_MAX_SEARCH_BYTES)
         # Unicode-insensitive literals use escaped regex too; repeated-prefix
         # inputs need the same process deadline as explicit regular expressions.
         bounded_matcher = regex or not case_sensitive
@@ -1005,6 +1000,9 @@ class M1NativeGrepService:
                     await self._require_write_access(
                         user_id=user_id, namespace_ids={head_body.namespace_id},
                     )
+                    # Bulk replacement writes directly to the revision service.
+                    # Apply the same document policy as DocumentService.update.
+                    skill_policy.check_update(head_body.path, None)
                     result = await NativeRevisionService(
                         self.pool,
                         payload_store=payload_store,

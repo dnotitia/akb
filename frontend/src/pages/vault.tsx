@@ -1,30 +1,28 @@
-import { Activity, useEffect, useRef, useState, type ReactNode } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Activity, useEffect, useRef, useState } from "react";
+import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { SettingsLink } from "@/contexts/settings-dialog-context";
 import {
   AlertTriangle,
   BookText,
   Box,
   ChevronRight,
+  ChevronDown,
+  X,
   FileClock,
-  Files,
   FilePlus,
-  FileText,
   FolderInput,
-  FolderTree,
   GitCommit,
   Globe,
   HelpCircle,
   LockKeyhole,
   Plug,
-  Shield,
   Table as TableIcon,
   Upload,
-  UsersRound,
   type LucideIcon,
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { useAccessVerification, useCurrentUser } from "@/contexts/current-user-context";
+import { useResourceNavigation } from "@/contexts/resource-navigation-context";
 import {
   getDocument,
   getRecent,
@@ -34,27 +32,31 @@ import {
   importKnowledgeBundle,
   type KnowledgeImportResult,
 } from "@/lib/api";
+import { LoadingState, InlineLoadingState } from "@/components/ui/loading-state";
+import { Skeleton } from "@/components/ui/skeleton";
 import { RelativeTime } from "@/components/ui/relative-time";
 import { recentIcon, recentTone } from "@/lib/recent";
-import { stripFrontmatter } from "@/lib/markdown";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Panel } from "@/components/ui/panel";
+import { Popover, PopoverTrigger, PopoverContent, PopoverClose } from "@/components/ui/popover";
 import { EmptyState } from "@/components/empty-state";
-import { RoleBadge, VaultStateBadge } from "@/components/status-badge";
-import { VaultIndexingStatus } from "@/components/pending-indexing-badge";
+import { VaultStateBadge } from "@/components/status-badge";
 import { VaultProcessingDetails } from "@/components/vault-processing-details";
-import { VAULT_SKILL_PATH } from "@/lib/skill";
-import { TooltipText } from "@/components/ui/tooltip-text";
+import { VAULT_SKILL_PATH, isReservedCollection } from "@/lib/skill";
 import { cn } from "@/lib/utils";
 import { useVaultRefresh } from "@/contexts/vault-refresh-context";
 import { useOpenDocumentCreateDialog } from "@/contexts/document-create-dialog-context";
-import { WorkspacePageHeader } from "@/components/ui/workspace-page-header";
-import { VaultContextBadge } from "@/components/ui/vault-context-badge";
+import { useCollectionProof } from "@/hooks/use-vault-tree";
+import { VaultCreateMenu } from "@/components/vault-create-menu";
+import { VaultOverviewNavigation } from "@/components/vault-overview-navigation";
+import { VaultCollectionsWorkspace } from "@/components/vault-collections-workspace";
+import { documentPreviewState } from "@/lib/document-preview-navigation";
 import { TonalIcon, type TonalIconTone } from "@/components/ui/tonal-icon";
 import { FileUploadDialog } from "@/components/file-upload-dialog";
 import { TableCreateDialog } from "@/components/table-create-dialog";
+import { CreateCollectionDialog } from "@/components/create-collection-dialog";
 import { parseFileUri } from "@/lib/uri";
 
 interface VaultInfo {
@@ -109,69 +111,6 @@ function knownCount(value?: number): value is number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
-function OverviewCount({ value }: { value?: number }) {
-  return knownCount(value) ? (
-    <span className="tabular-nums">{fmt(value)}</span>
-  ) : (
-    <span><span aria-hidden>—</span><span className="sr-only">Not available</span></span>
-  );
-}
-
-/** Passive totals share the creation row, but are not unimplemented buttons. */
-function VaultContentSummary({ info }: { info: VaultInfo | null }) {
-  const contents = [
-    { label: "Documents", value: info?.document_count, Icon: FileText },
-    { label: "Collections", value: info?.collection_count, Icon: FolderTree },
-    { label: "Tables", value: info?.table_count, Icon: TableIcon },
-    { label: "Files", value: info?.file_count, Icon: Files },
-  ];
-  return (
-    <section aria-label="Contents" aria-busy={!info} className="min-w-0 max-w-full">
-      <dl className="flex flex-wrap gap-2">
-        {contents.map(({ label, value, Icon }) => (
-          <div
-            key={label}
-            title={info && !knownCount(value) ? `${label} count is unavailable on this server` : undefined}
-            className="inline-flex min-h-8 items-center gap-2 rounded-[var(--radius-md)] border border-border bg-surface px-2.5 py-1 text-xs"
-          >
-            <dt className="inline-flex items-center gap-1.5 whitespace-nowrap text-foreground-muted">
-              <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              {label}
-            </dt>
-            <dd className="font-semibold text-foreground">
-              {info ? <OverviewCount value={value} /> : (
-                <span className="block h-3 w-5 animate-pulse rounded bg-surface-muted" aria-hidden />
-              )}
-            </dd>
-          </div>
-        ))}
-      </dl>
-      {!info ? (
-        <span className="sr-only">Loading content counts</span>
-      ) : contents.some(({ value }) => !knownCount(value)) && (
-        <p className="mt-1.5 text-xs text-foreground-muted">Some counts aren't available on this server.</p>
-      )}
-    </section>
-  );
-}
-
-/** First prose paragraph of the vault-skill doc, frontmatter + headings
- *  stripped, for the "About this vault" excerpt. */
-function aboutExcerpt(md?: string): string {
-  if (!md) return "";
-  const body = stripFrontmatter(md);
-  const out: string[] = [];
-  for (const raw of body.split("\n")) {
-    const t = raw.trim();
-    if (!t || t.startsWith("#") || t.startsWith(">")) {
-      if (out.length) break;
-      continue;
-    }
-    out.push(t);
-  }
-  return out.join(" ");
-}
-
 /** A git per-file change → a single-letter mark with a paired color (color is
  *  never the only signal: the letter carries the meaning, the title the word). */
 function changeMark(change?: string) {
@@ -205,14 +144,18 @@ export default function VaultPage() {
 }
 
 function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string }) {
+  const location = useLocation();
+  const requestedCollection = new URLSearchParams(location.search).get("collection") || "";
+  const creationCollection = isReservedCollection(requestedCollection) ? "" : requestedCollection;
   const { name } = useParams<{ name: string }>();
   const navigate = useNavigate();
+  const collectionProof = useCollectionProof(name || "", requestedCollection, !checking);
   const { refetchTree } = useVaultRefresh();
   const openCreateDocument = useOpenDocumentCreateDialog();
-  const uploadButtonRef = useRef<HTMLButtonElement>(null);
-  const tableButtonRef = useRef<HTMLButtonElement>(null);
+  const createButtonRef = useRef<HTMLButtonElement>(null);
   const [uploadOpen, setUploadOpen] = useState(false);
   const [tableCreateOpen, setTableCreateOpen] = useState(false);
+  const [collectionCreateOpen, setCollectionCreateOpen] = useState(false);
   const [info, setInfo] = useState<VaultInfo | null>(null);
   const [infoError, setInfoError] = useState(false);
   const [loadedScope, setLoadedScope] = useState<string | null>(null);
@@ -222,9 +165,13 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
   latestChecking.current = checking;
   const [recent, setRecent] = useState<RecentRow[]>([]);
   const [recentLoading, setRecentLoading] = useState(true);
+  const [recentLoaded, setRecentLoaded] = useState(false);
+  const recentRequest = useRef(0);
   const [recentError, setRecentError] = useState(false);
   const [activity, setActivity] = useState<ActivityRow[]>([]);
   const [activityLoading, setActivityLoading] = useState(true);
+  const [activityLoaded, setActivityLoaded] = useState(false);
+  const activityRequest = useRef(0);
   const [activityError, setActivityError] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -242,7 +189,6 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
     ? skillQuery.error.message || "Couldn't load the vault guide."
     : undefined;
   const skillExists = !skillMissing && !!skillQuery.data;
-  const about = skillExists ? aboutExcerpt(skillQuery.data!.content) : "";
 
   // Every normal vault carries the guide, so "defined?" says nothing — the chip
   // reports whether anyone has written it yet. The seed body IS the template
@@ -279,16 +225,19 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
   }
 
   async function loadRecent(vault: string, alive: () => boolean = () => mounted.current) {
+    const id = ++recentRequest.current;
     const requestScope = scope;
-    const current = () => alive() && requestScope === latestScope.current && !latestChecking.current;
+    const current = () => id === recentRequest.current && alive() && requestScope === latestScope.current && !latestChecking.current;
     setRecentLoading(true);
     setRecentError(false);
     try {
       const d = await getRecent(vault, 12);
       if (!current()) return;
       setRecent(d.changes || []);
-    } catch {
+      setRecentLoaded(true);
+    } catch (caught) {
       if (!current()) return;
+      if (typeof caught === "object" && caught !== null && "status" in caught && (caught.status === 401 || caught.status === 403)) { setRecent([]); setRecentLoaded(false); }
       setRecentError(true);
     } finally {
       if (current()) setRecentLoading(false);
@@ -299,17 +248,19 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
     vault: string,
     alive: () => boolean = () => mounted.current,
   ) {
+    const id = ++activityRequest.current;
     const requestScope = scope;
-    const current = () => alive() && requestScope === latestScope.current && !latestChecking.current;
+    const current = () => id === activityRequest.current && alive() && requestScope === latestScope.current && !latestChecking.current;
     setActivityLoading(true);
     setActivityError(false);
     try {
       const result = await getVaultActivity(vault, { limit: 10 });
       if (!current()) return;
       setActivity(result.activity || []);
-    } catch {
+      setActivityLoaded(true);
+    } catch (caught) {
       if (!current()) return;
-      setActivity([]);
+      if (typeof caught === "object" && caught !== null && "status" in caught && (caught.status === 401 || caught.status === 403)) { setActivity([]); setActivityLoaded(false); }
       setActivityError(true);
     } finally {
       if (current()) setActivityLoading(false);
@@ -325,9 +276,11 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
     setInfo(null);
     setInfoError(false);
     setRecent([]);
+    setRecentLoaded(false);
     setRecentError(false);
     setRecentLoading(true);
     setActivity([]);
+    setActivityLoaded(false);
     setActivityError(false);
     setActivityLoading(true);
     loadInfo(name, isAlive);
@@ -354,7 +307,8 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
   const canWrite =
     info?.role === "writer" || info?.role === "admin" || info?.role === "owner";
   const canCreateContent =
-    canWrite && !info?.is_archived && !info?.is_external_git;
+    canWrite && !info?.is_archived && !info?.is_external_git
+    && (!requestedCollection || collectionProof.verified);
 
   // "Just getting started" = no real content yet. A freshly created vault is
   // auto-seeded with an overview/vault-skill.md scaffold, so that one doc
@@ -373,12 +327,12 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
 
   return (
     <>
-    {(checking || loadedScope !== scope) && <p role="status">{checking ? "Verifying vault access…" : "Loading vault overview…"}</p>}
+    {(checking || loadedScope !== scope) && <OverviewLoadingState checking={checking} />}
     <Activity mode={!checking && loadedScope === scope ? "visible" : "hidden"}>
     <div
       role="region"
       aria-label={`${name} Vault overview`}
-      className="@container/vault-overview flex min-h-full w-full flex-col gap-6 bg-background p-3 sm:p-4 lg:p-6"
+      className="vault-page vault-overview @container/vault-overview"
     >
       {infoError && (
         <Alert variant="destructive">
@@ -387,6 +341,7 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
             <Button
               variant="outline"
               size="sm"
+              className="h-11 sm:[@media(pointer:fine)]:h-8"
               onClick={() => {
                 setInfoError(false);
                 setInfo(null);
@@ -399,63 +354,32 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
         </Alert>
       )}
 
-      <section aria-label="Vault summary" className="flex min-w-0 flex-col gap-3 border-b border-border pb-4">
-        <WorkspacePageHeader
-          icon={Box}
-          iconTone="knowledge"
-          title={name}
-          context={
-            info?.description ? (
-              <span className="block max-w-prose break-words [overflow-wrap:anywhere]">{info.description}</span>
-            ) : undefined
-          }
-          meta={
-            <>
-              <VaultContextBadge name={name!} address copyable />
-              {info?.role && <RoleBadge role={info.role} />}
-              <VaultStateBadge
-                archived={info?.is_archived}
-                externalGit={info?.is_external_git}
-                publicAccess={info?.public_access}
-              />
-              <VaultIndexingStatus vaultName={name!} />
+      <section aria-label="Vault summary" className="vault-overview-summary">
+        <header className="vault-overview-heading">
+          <div className="vault-overview-title">
+            <span className="vault-library-mark"><Box className="h-6 w-6" aria-hidden /></span>
+            <h1 className="min-w-0 break-words [overflow-wrap:anywhere]">{name}</h1>
+          </div>
+          <div className="vault-overview-actions">
+            {canCreateContent && <div role="group" aria-label="Create content">
+              <VaultCreateMenu label="New" triggerRef={createButtonRef} onDocument={() => openCreateDocument({ collection: creationCollection })}
+                onTable={() => setTableCreateOpen(true)} onUpload={() => setUploadOpen(true)} onCollection={() => setCollectionCreateOpen(true)} />
+            </div>}
+          </div>
+        </header>
+        {info?.description && <p className="vault-overview-description break-words [overflow-wrap:anywhere]">{info.description}</p>}
+        <div className="vault-overview-meta-row">
+          <div className="vault-overview-facts">
+            {info && <VaultOverviewMetadata name={name!} info={info} guideDefined={skillExists}
+              guideCustomized={skillCustomized} guideLoading={skillQuery.isLoading}
+              guideError={skillError} guideRetrying={skillQuery.isFetching}
+              onGuideRetry={() => { void skillQuery.refetch(); }} />}
+            <div className="vault-overview-state-row">
+              <VaultStateBadge archived={info?.is_archived} externalGit={info?.is_external_git} />
               <VaultProcessingDetails vaultName={name!} />
-            </>
-          }
-          className="min-h-0 rounded-none border-0 bg-transparent p-0 shadow-none [&>div:first-child]:max-w-full [&_h1]:whitespace-normal [&_h1]:break-words [&_h1]:[overflow-wrap:anywhere]"
-        />
-        <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-6 gap-y-3">
-          {!infoError && <VaultContentSummary info={info} />}
-          {canCreateContent && (
-            <div role="group" aria-label="Create content" className="flex max-w-full flex-wrap items-center gap-2">
-              <Button
-                ref={uploadButtonRef}
-                variant="outline"
-                size="sm"
-                onClick={() => setUploadOpen(true)}
-              >
-                <Upload className="h-4 w-4" aria-hidden />
-                Upload file
-              </Button>
-              <Button
-                ref={tableButtonRef}
-                variant="outline"
-                size="sm"
-                onClick={() => setTableCreateOpen(true)}
-              >
-                <TableIcon className="h-4 w-4" aria-hidden />
-                New table
-              </Button>
-              <Button
-                variant="accent"
-                size="sm"
-                onClick={() => openCreateDocument()}
-              >
-                <FilePlus className="h-4 w-4" aria-hidden />
-                New document
-              </Button>
             </div>
-          )}
+          </div>
+
         </div>
       </section>
 
@@ -466,9 +390,10 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
         </Alert>
       )}
 
-      <div className="grid min-w-0 items-start gap-6 @[60rem]/vault-overview:grid-cols-[minmax(0,1fr)_20rem]">
-        <div className="flex min-w-0 flex-col gap-4">
-          {info && isEmpty ? (
+      <VaultCollectionsWorkspace key={scope} vault={name!} enabled={!checking && loadedScope === scope}
+        inventory={info ?? undefined}
+        navigation={<VaultOverviewNavigation vault={name!} memberCount={info?.member_count} />}
+        onboarding={info && isEmpty ? (
             <VaultEmptyOnboarding
               name={name!}
               canWrite={canCreateContent}
@@ -484,61 +409,49 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
                 void loadActivity(name!);
               }}
             />
-          ) : (
-            <RecentActivityPanel
-              name={name!}
-              rows={recent}
-              loading={recentLoading}
-              error={recentError}
-              onRetry={() => name && loadRecent(name)}
-            />
-          )}
-
-          {info && !isEmpty && (
-            <CommitHistoryPanel
-              name={name!}
-              rows={activity}
-              loading={activityLoading}
-              error={activityError}
-              onRetry={() => name && loadActivity(name)}
-            />
-          )}
-        </div>
-
-        {info ? (
-          <VaultOverviewAside
-            name={name!}
-            info={info}
-            about={about}
-            guideDefined={skillExists}
-            guideCustomized={skillCustomized}
-            guideLoading={skillQuery.isLoading}
-            guideError={skillError}
-            guideRetrying={skillQuery.isFetching}
-            onGuideRetry={() => { void skillQuery.refetch(); }}
-          />
+          ) : null}
+        context={info ? (
+          !isEmpty && <aside className="vault-overview-context" aria-label="Vault overview details">
+            <RecentActivityPanel name={name!} rows={recent} loading={recentLoading} loaded={recentLoaded} error={recentError} onRetry={() => name && loadRecent(name)} />
+            <CommitHistoryPanel name={name!} rows={activity} loading={activityLoading} loaded={activityLoaded} error={activityError} onRetry={() => name && loadActivity(name)} />
+          </aside>
         ) : infoError ? (
-          <aside aria-label="Vault overview details">
-            <Panel variant="workspace" className="p-4 text-sm text-foreground-muted">
+          <aside aria-label="Vault overview details" className="vault-overview-context">
+            <RecentActivityPanel name={name!} rows={recent} loading={recentLoading} loaded={recentLoaded} error={recentError} onRetry={() => name && loadRecent(name)} />
+            <CommitHistoryPanel name={name!} rows={activity} loading={activityLoading} loaded={activityLoaded} error={activityError} onRetry={() => name && loadActivity(name)} />
+            <Panel variant="workspace" className="p-4 text-ui text-foreground-muted">
               Vault details are unavailable.
             </Panel>
           </aside>
         ) : (
           <VaultContextSkeleton />
-        )}
-      </div>
+        )} />
 
     </div>
     </Activity>
 
       {name && (
         <>
+          <CreateCollectionDialog
+            vault={name}
+            open={collectionCreateOpen}
+            visible={!checking && loadedScope === scope && canCreateContent}
+            onOpenChange={setCollectionCreateOpen}
+            initialPath={creationCollection || undefined}
+            returnFocusRef={createButtonRef}
+            onCreated={() => {
+              if (!mounted.current || scope !== latestScope.current || latestChecking.current) return;
+              refetchTree();
+              loadInfo(name);
+            }}
+          />
           <FileUploadDialog
             open={uploadOpen}
             visible={!checking && loadedScope === scope && canCreateContent}
             onOpenChange={setUploadOpen}
             vault={name}
-            returnFocusRef={uploadButtonRef}
+            initialCollection={creationCollection}
+            returnFocusRef={createButtonRef}
             onUploaded={(file) => {
               if (!mounted.current || scope !== latestScope.current || latestChecking.current) return;
               refetchTree();
@@ -556,7 +469,8 @@ function VaultWorkspace({ checking, scope }: { checking: boolean; scope: string 
             visible={!checking && loadedScope === scope && canCreateContent}
             onOpenChange={setTableCreateOpen}
             vault={name}
-            returnFocusRef={tableButtonRef}
+            initialCollection={creationCollection}
+            returnFocusRef={createButtonRef}
             onCreated={(tableName) => {
               if (!mounted.current || scope !== latestScope.current || latestChecking.current) return;
               refetchTree();
@@ -575,15 +489,18 @@ function RecentActivityPanel({
   name,
   rows,
   loading,
+  loaded,
   error,
   onRetry,
 }: {
   name: string;
   rows: RecentRow[];
   loading: boolean;
+  loaded: boolean;
   error: boolean;
   onRetry: () => void;
 }) {
+  const [all, setAll] = useState(false);
   return (
     <Panel
       variant="workspace"
@@ -591,20 +508,19 @@ function RecentActivityPanel({
       role="region"
       aria-labelledby="recent-heading"
       aria-busy={loading}
-      className="@container/recent min-w-0 rounded-[var(--radius-sm)]"
+      className="vault-recent-panel @container/recent min-w-0"
     >
-      <div className="flex min-h-11 flex-wrap items-center gap-2 border-b border-border bg-background px-4 py-2">
-        <FileClock className="h-4 w-4 shrink-0 text-foreground-muted" aria-hidden />
+      <div className="vault-section-heading flex flex-wrap items-center gap-2">
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
           <h2
             id="recent-heading"
             className="text-sm font-semibold text-foreground"
           >
-            Recent activity
+            Recently updated
           </h2>
           {!loading && !error && (
             <span className="text-xs tabular-nums text-foreground-muted">
-              {rows.length} change{rows.length === 1 ? "" : "s"}
+              Documents
             </span>
           )}
         </div>
@@ -618,12 +534,14 @@ function RecentActivityPanel({
             : `${rows.length} recent change${rows.length === 1 ? "" : "s"}`}
       </span>
 
-      {loading ? (
+      {loaded && loading && <InlineLoadingState label="Updating recent activity; previous changes shown" className="px-4 py-2" />}
+      {loaded && error && <Alert variant="destructive" className="m-3">Recent activity could not be updated; previous changes shown.<Button variant="outline" size="sm" className="ml-2 max-sm:min-h-11 pointer-coarse:min-h-11" loading={loading} onClick={onRetry}>Retry</Button></Alert>}
+      {loading && !loaded ? (
         <ul className="divide-y divide-border" aria-hidden>
           {Array.from({ length: 4 }).map((_, index) => (
             <li
               key={index}
-              className="flex items-center gap-3 px-4 py-3 sm:px-5"
+              className="flex items-center gap-2.5 px-4 py-2.5"
             >
               <span className="h-7 w-7 rounded-[var(--radius-sm)] bg-surface-muted" />
               <span className="h-3 flex-1 rounded bg-surface-muted" />
@@ -631,22 +549,24 @@ function RecentActivityPanel({
             </li>
           ))}
         </ul>
-      ) : error ? (
-        <div className="p-4 sm:p-5">
+      ) : error && !loaded ? (
+        <div className="p-4">
           <EmptyState
+            className="px-5 py-10 [&>p]:text-ui [&>p:first-of-type]:text-sm"
             icon={<AlertTriangle className="h-6 w-6" aria-hidden />}
             title="Couldn't load recent activity"
             description="Something went wrong fetching this vault's latest changes."
             action={
-              <Button variant="outline" size="sm" onClick={onRetry}>
+              <Button variant="outline" size="sm" className="h-11 sm:[@media(pointer:fine)]:h-8" onClick={onRetry}>
                 Retry
               </Button>
             }
           />
         </div>
       ) : rows.length === 0 ? (
-        <div className="p-4 sm:p-5">
+        <div className="p-4">
           <EmptyState
+            className="px-5 py-10 [&>p]:text-ui [&>p:first-of-type]:text-sm"
             icon={<FileClock className="h-6 w-6" aria-hidden />}
             title="Nothing written yet"
             description="Document writes in this vault will appear here."
@@ -654,15 +574,15 @@ function RecentActivityPanel({
         </div>
       ) : (
         <ol className="divide-y divide-border bg-surface">
-          {rows.map((row, index) => {
+          {(all ? rows : rows.slice(0, 4)).map((row, index) => {
             const Icon = recentIcon(row.type);
             const tone = recentTone(row.type);
             const collection = row.path?.split("/").slice(0, -1).join(" / ") || "Vault root";
             return (
               <li key={`${row.doc_id}:${row.commit ?? ""}:${index}`}>
                 <Link
-                  to={`/vault/${name}/doc/${encodeURIComponent(row.path || row.doc_id)}`}
-                  className="group grid min-h-14 grid-cols-[1rem_minmax(0,1fr)_auto] items-center gap-x-3 px-4 py-2.5 transition-token hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  to={`/vault/${encodeURIComponent(name)}/doc/${encodeURIComponent(row.path || row.doc_id)}`}
+                  className="group grid min-h-12 grid-cols-[1rem_minmax(0,1fr)] items-start gap-x-2 px-3 py-2 transition-token hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
                   <span
                     className="inline-flex items-center justify-center"
@@ -673,17 +593,15 @@ function RecentActivityPanel({
                   </span>
                   <span className="min-w-0">
                     <span
-                      className="block break-words text-sm font-medium text-foreground transition-colors group-hover:text-link [overflow-wrap:anywhere]"
+                      className="break-words text-ui font-medium text-foreground transition-colors group-hover:text-link [overflow-wrap:anywhere]"
+                      title={row.title}
                     >
                       {row.title}
                     </span>
-                    <span className="block break-words text-xs leading-relaxed text-foreground-muted [overflow-wrap:anywhere]">
-                      {collection}
+                    <span className="vault-recent-metadata">
+                      <span className="min-w-0 truncate text-xs text-foreground-muted" title={collection}>{collection}</span>
+                      <span><span className="sr-only">Updated </span><RelativeTime iso={row.changed_at} fallback="—" className="whitespace-nowrap text-xs" /></span>
                     </span>
-                  </span>
-                  <span className="text-right">
-                    <span className="sr-only">Updated </span>
-                    <RelativeTime iso={row.changed_at} fallback="—" className="whitespace-nowrap text-xs" />
                   </span>
                 </Link>
               </li>
@@ -691,6 +609,7 @@ function RecentActivityPanel({
           })}
         </ol>
       )}
+      {rows.length > 4 && <Button variant="ghost" size="sm" className="h-9 w-full rounded-t-none text-xs text-link max-sm:h-11 pointer-coarse:h-11" onClick={() => setAll(value => !value)}>{all ? "Show fewer updates" : `Show ${rows.length - 4} more updates`}</Button>}
     </Panel>
   );
 }
@@ -699,17 +618,20 @@ function CommitHistoryPanel({
   name,
   rows,
   loading,
+  loaded,
   error,
   onRetry,
 }: {
   name: string;
   rows: ActivityRow[];
   loading: boolean;
+  loaded: boolean;
   error: boolean;
   onRetry: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const expandable = loading || error || rows.length > 0;
+  const { requestNavigation } = useResourceNavigation();
+  const activityHref = `/vault/${encodeURIComponent(name)}/activity`;
 
   return (
     <Panel
@@ -718,64 +640,26 @@ function CommitHistoryPanel({
       role="region"
       aria-labelledby="commit-history-heading"
       aria-busy={loading}
-      className="w-full min-w-0 rounded-none border-0 border-t bg-transparent"
+      className="vault-commit-panel w-full min-w-0 rounded-none border-0 border-t bg-transparent"
     >
-      <div className="flex min-h-11 flex-wrap items-center gap-2 py-2">
-        <div className="flex flex-1 items-center gap-2">
-          <GitCommit className="h-4 w-4 shrink-0 text-foreground-muted" aria-hidden />
-          <h2
-            id="commit-history-heading"
-            className="whitespace-nowrap text-sm font-semibold text-foreground"
-          >
-            Commit history
-          </h2>
-          <span className="whitespace-nowrap text-xs tabular-nums text-foreground-muted">
-            {loading
-              ? "Loading commits…"
-              : error
-                ? "Unavailable"
-                : rows.length > 0
-                  ? `${fmt(rows.length)} recent`
-                  : "No commits yet"}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {expandable && (
-            <button
-              type="button"
-              aria-expanded={expanded}
-              aria-controls="commit-history-list"
-              onClick={() => setExpanded((current) => !current)}
-              className="inline-flex min-h-9 cursor-pointer items-center rounded-[var(--radius-sm)] px-2 text-xs font-medium text-foreground-muted transition-token hover:bg-surface-hover hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              {expanded ? "Hide commits" : "Show commits"}
-              <ChevronRight
-                className={cn(
-                  "ml-1 h-3.5 w-3.5 transition-transform",
-                  expanded && "rotate-90",
-                )}
-                aria-hidden
-              />
-            </button>
-          )}
-          <Link
-            to={`/vault/${name}/activity`}
-            className="inline-flex min-h-9 items-center rounded-[var(--radius-sm)] px-2 text-xs font-medium text-link transition-token hover:bg-surface-hover hover:text-link-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            Full commit log
-            <ChevronRight className="ml-1 h-3.5 w-3.5" aria-hidden />
-          </Link>
-        </div>
-      </div>
+      <h2 id="commit-history-heading" className="sr-only">Version history</h2>
+      <Button type="button" variant="ghost" className="vault-history-disclosure"
+        aria-label={expanded ? "Hide version history" : "Show version history"}
+        aria-expanded={expanded} aria-controls="commit-history-list" onClick={() => setExpanded(current => !current)}>
+        <GitCommit className="h-4 w-4 shrink-0" aria-hidden /><span>Version history</span>
+        <ChevronRight className={cn("ml-auto h-3.5 w-3.5 shrink-0 transition-transform", expanded && "rotate-90")} aria-hidden />
+      </Button>
 
+      {expanded && loaded && loading && <InlineLoadingState label="Updating commit history; previous commits shown" className="py-2" />}
+      {expanded && loaded && error && <Alert variant="destructive" className="my-2">Commit history could not be updated; previous commits shown.<Button variant="outline" size="sm" className="ml-2 max-sm:min-h-11 pointer-coarse:min-h-11" loading={loading} onClick={onRetry}>Retry</Button></Alert>}
       {expanded && (
         <div id="commit-history-list">
-          {loading ? (
+          {loading && !loaded ? (
             <ul className="divide-y divide-border" aria-hidden>
               {Array.from({ length: 5 }).map((_, index) => (
                 <li
                   key={index}
-                  className="flex items-center gap-3 px-4 py-3 sm:px-5"
+                  className="flex items-center gap-2.5 px-4 py-2.5"
                 >
                   <span className="h-3 w-14 rounded bg-surface-muted" />
                   <span className="h-3 w-24 rounded bg-surface-muted" />
@@ -783,21 +667,22 @@ function CommitHistoryPanel({
                 </li>
               ))}
             </ul>
-          ) : error ? (
-            <div className="p-4 sm:p-5">
+          ) : error && !loaded ? (
+            <div className="p-4">
               <EmptyState
+                className="px-5 py-10 [&>p]:text-ui [&>p:first-of-type]:text-sm"
                 icon={<AlertTriangle className="h-6 w-6" aria-hidden />}
                 title="Couldn't load commit history"
                 description="The latest commits are temporarily unavailable."
                 action={
-                  <Button variant="outline" size="sm" onClick={onRetry}>
+                  <Button variant="outline" size="sm" className="h-11 sm:[@media(pointer:fine)]:h-8" onClick={onRetry}>
                     Retry
                   </Button>
                 }
               />
             </div>
           ) : rows.length === 0 ? (
-            <p className="px-4 py-6 text-sm text-foreground-muted sm:px-5">
+            <p className="px-4 py-5 text-ui text-foreground-muted">
               No commits have landed in this vault yet.
             </p>
           ) : (
@@ -813,74 +698,43 @@ function CommitHistoryPanel({
                   : `/vault/${name}`;
                 return (
                   <li key={`${row.hash ?? "commit"}:${index}`}>
-                    <Link
-                      to={link}
-                      className="group grid grid-cols-[62px_minmax(0,1fr)_auto] items-center gap-3 px-4 py-2.5 transition-token hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:grid-cols-[62px_120px_minmax(0,1fr)_auto] sm:px-5"
-                    >
-                      <span className="font-mono text-xs tabular-nums text-foreground-muted">
-                        {(row.hash || "").slice(0, 7)}
-                      </span>
-                      <TooltipText
-                        tip={author}
-                        className="hidden truncate text-xs text-foreground sm:block"
-                      >
-                        {author}
-                      </TooltipText>
+                    <Link to={link} className="vault-history-entry group">
                       <span className="min-w-0">
-                        <span className="flex min-w-0 items-center gap-2">
-                          {changeMark(row.files?.[0]?.change)}
-                          <TooltipText
-                            tip={
-                              row.subject ||
-                              primaryPath ||
-                              row.summary ||
-                              "Commit"
-                            }
-                            className="truncate text-sm text-foreground transition-colors group-hover:text-link"
-                          >
-                            {row.subject ||
-                              primaryPath ||
-                              row.summary ||
-                              "Commit"}
-                          </TooltipText>
+                        <span className="block break-words text-ui font-medium leading-5 group-hover:text-link [overflow-wrap:anywhere]">{row.subject || primaryPath || row.summary || "Commit"}</span>
+                        <span className="vault-history-entry-meta">
+                          <code>{(row.hash || "").slice(0, 7)}</code><span>{author}</span>{changeMark(row.files?.[0]?.change)}
                         </span>
-                        {primaryPath && (
-                          <span className="coord block truncate pl-6">
-                            {primaryPath}
-                            {filesCount > 1 && ` · +${filesCount - 1} files`}
-                          </span>
-                        )}
+                        {primaryPath && <span className="mt-1 block break-words text-xs text-foreground-muted [overflow-wrap:anywhere]">{primaryPath}{filesCount > 1 && ` · +${filesCount - 1} files`}</span>}
                       </span>
-                      <RelativeTime
-                        iso={row.timestamp || row.date}
-                        className="w-[60px] justify-end text-right"
-                      />
+                      <RelativeTime iso={row.timestamp || row.date} className="whitespace-nowrap text-xs" />
                     </Link>
                   </li>
                 );
               })}
             </ol>
           )}
+          <Link
+            to={activityHref}
+            state={{ vaultPageNavigation: activityHref }}
+            onClick={event => {
+              if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+              if (!requestNavigation(activityHref, { state: { vaultPageNavigation: activityHref } })) event.preventDefault();
+            }}
+            className="mt-2 inline-flex min-h-11 items-center sm:[@media(pointer:fine)]:min-h-8 rounded-[var(--radius-sm)] px-2 text-xs font-medium text-link transition-token hover:bg-surface-hover hover:text-link-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            Full commit log
+            <ChevronRight className="ml-1 h-3.5 w-3.5" aria-hidden />
+          </Link>
         </div>
       )}
     </Panel>
   );
 }
 
-function VaultOverviewAside({
-  name,
-  info,
-  about,
-  guideDefined,
-  guideCustomized,
-  guideLoading,
-  guideError,
-  guideRetrying,
-  onGuideRetry,
-}: {
+/** Stable Vault facts belong beside identity; recent changes stay complementary. */
+function VaultOverviewMetadata({ name, info, guideDefined, guideCustomized, guideLoading, guideError, guideRetrying, onGuideRetry }: {
   name: string;
   info: VaultInfo;
-  about: string;
   guideDefined: boolean;
   guideCustomized?: boolean;
   guideLoading: boolean;
@@ -888,190 +742,64 @@ function VaultOverviewAside({
   guideRetrying: boolean;
   onGuideRetry: () => void;
 }) {
-  const guideStatus = guideLoading
-    ? "Checking…"
-    : guideError
-      ? "Guide unavailable"
-      : !guideDefined
-      ? "Guide not configured"
-      : guideCustomized === undefined
-        ? "Guide ready"
-        : guideCustomized
-          ? "Guide customized"
-          : "Starter template";
-  const summary = info.is_external_git
-    ? "This vault mirrors an external Git source, which remains the authoritative guide."
-    : guideLoading
-      ? "Checking the vault guide."
-      : guideCustomized && about
-      ? about
-      : guideDefined
-        ? "Add purpose, scope, and agent instructions when you are ready to customize this guide."
-        : "Set up a vault guide so connected agents understand this knowledge space.";
-  const publicAccess =
-    info.public_access === "writer"
-      ? "Public write"
-      : info.public_access === "reader"
-        ? "Public read"
-        : info.public_access === "none"
-          ? "Private"
-          : "Not available";
-  const visibilityDescription =
-    info.public_access === "writer"
-      ? info.is_archived || info.is_external_git
-        ? "Any signed-in person can read this vault. Content is read-only."
-        : "Signed-in users can read, and write when vault policies allow."
-      : info.public_access === "reader"
-        ? "Any signed-in person can read this vault."
-        : info.public_access === "none"
-          ? "Only people with access can open this vault."
-          : "Visibility information is unavailable.";
-  const VisibilityIcon = info.public_access === "none"
-    ? LockKeyhole
-    : info.public_access === "reader" || info.public_access === "writer"
-      ? Globe
-      : HelpCircle;
+  const location = useLocation();
+  const guideStatus = guideCustomized === undefined ? "Guide ready" : guideCustomized ? "Guide customized" : "Starter template";
+  const canSetUp = !info.is_archived && !info.is_external_git && ["owner", "admin", "writer"].includes(info.role || "");
+  const publicAccess = info.public_access === "writer" ? "Public write" : info.public_access === "reader" ? "Public read" : info.public_access === "none" ? "Private" : "Access unavailable";
+  const policy = info.public_access === "writer"
+    ? info.is_archived || info.is_external_git ? "Any signed-in person can read this vault. Content is read-only." : "Signed-in users can read, and write when vault policies allow."
+    : info.public_access === "reader" ? "Any signed-in person can read this vault."
+    : info.public_access === "none" ? "Only people with access can open this vault." : "Visibility information is unavailable.";
+  const VisibilityIcon = info.public_access === "none" ? LockKeyhole : info.public_access === "reader" || info.public_access === "writer" ? Globe : HelpCircle;
+  const metaLink = "inline-flex min-h-9 min-w-0 items-center gap-1.5 rounded-[var(--radius-sm)] text-ui text-link hover:text-link-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-sm:min-h-11 pointer-coarse:min-h-11";
+  const guide = !info.is_external_git && <section aria-label="Vault guide" className="min-w-0">
+      {guideLoading ? <InlineLoadingState label="Checking vault guide" className="py-1 text-xs" />
+        : guideError ? <button type="button" className={metaLink} onClick={onGuideRetry} disabled={guideRetrying} aria-busy={guideRetrying} aria-label="Retry vault guide">{guideRetrying ? "Checking guide…" : "Guide unavailable · Retry"}</button>
+        : guideDefined ? <><span id="vault-guide-status" className="sr-only">{guideStatus}</span><Link id="vault-overview-guide" to={`/vault/${encodeURIComponent(name)}/doc/${encodeURIComponent(VAULT_SKILL_PATH)}`} state={documentPreviewState(location, "vault-overview-guide")} aria-label="Open vault guide" aria-describedby="vault-guide-status" className={metaLink}>Vault guide</Link></>
+        : canSetUp ? <Link id="vault-overview-guide" to={`/vault/${encodeURIComponent(name)}/settings#skill`} aria-label="Set up vault guide" className={metaLink}>Set up guide</Link>
+        : <span className="inline-flex min-h-9 items-center text-xs max-sm:min-h-11 pointer-coarse:min-h-11">Guide not configured</span>}
+    </section>;
+  return <div data-slot="vault-overview-metadata" className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-0 text-ui text-foreground-muted">
+    <section aria-label="Access and ownership" className="flex min-w-0 flex-wrap items-center gap-x-4">
+      <Popover>
+        <PopoverTrigger asChild>
+          <button type="button" aria-label={`Vault access: ${publicAccess}`} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-[var(--radius-sm)] text-ui text-foreground-muted hover:text-link focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-sm:min-h-11 pointer-coarse:min-h-11">
+            <VisibilityIcon className="h-3.5 w-3.5" aria-hidden />{publicAccess}<ChevronDown className="h-3 w-3" aria-hidden />
+          </button>
+        </PopoverTrigger>
+        <PopoverContent align="start" aria-label="Vault access" className="p-3 text-ui">
+          <div className="flex items-center justify-between gap-3"><h2 className="text-sm font-semibold">Vault access</h2><PopoverClose asChild><Button variant="ghost" size="icon" className="h-9 w-9 max-sm:h-11 max-sm:w-11 pointer-coarse:h-11 pointer-coarse:w-11" aria-label="Close vault access"><X className="h-4 w-4" aria-hidden /></Button></PopoverClose></div>
+          <p className="mt-1 leading-5">{policy}</p>
+          <p className="mt-2 text-xs leading-5 text-foreground-muted">Publications are managed separately and may allow access without signing in.</p>
+        </PopoverContent>
+      </Popover>
+      <div className="vault-owner-guide"><p className="min-w-0 break-words py-1.5 [overflow-wrap:anywhere]"><span>Owner</span><span className="ml-1.5 text-foreground">{info.owner_display_name || info.owner || "Not available"}</span></p>{guide}</div>
+    </section>
 
-  return (
-          <aside className="grid min-w-0 items-start gap-3 @[40rem]/vault-overview:grid-cols-2 @[60rem]/vault-overview:grid-cols-1" aria-label="Vault overview details">
-      <Panel variant="workspace" flush className="min-w-0 rounded-[var(--radius-sm)]" role="region" aria-labelledby="vault-guide-heading">
-        <OverviewContextHeading id="vault-guide-heading" icon={BookText} tone="guide">
-          Vault guide
-        </OverviewContextHeading>
-        <div className="p-4">
-          {guideError ? (
-            <Alert variant="destructive" title="Couldn't load the vault guide">{guideError}</Alert>
-          ) : (
-            <p className="line-clamp-3 max-w-prose break-words text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]">
-              {summary}
-            </p>
-          )}
-          <div className="mt-3 flex max-w-md flex-wrap items-center justify-between gap-2">
-            <Badge id="vault-guide-status" variant="outline" className="rounded-[var(--radius-sm)] text-xs">
-              {info.is_external_git ? "Git managed" : guideStatus}
-            </Badge>
-            {!info.is_external_git && guideError ? (
-              <Button variant="outline" size="sm" onClick={onGuideRetry} loading={guideRetrying}>Retry</Button>
-            ) : !info.is_external_git && !guideLoading && (
-              <Button asChild variant="outline" size="sm" className="h-9 rounded-[var(--radius-sm)] text-link">
-                <Link
-                  to={`/vault/${name}/settings#skill`}
-                  aria-label={guideDefined ? "Open vault guide" : "Set up vault guide"}
-                  aria-describedby="vault-guide-status"
-                >
-                  {guideDefined ? "Open guide" : "Set up guide"}
-                  <ChevronRight className="h-3.5 w-3.5" aria-hidden />
-                </Link>
-              </Button>
-            )}
-          </div>
-        </div>
-      </Panel>
-
-      <Panel variant="workspace" flush className="min-w-0 rounded-[var(--radius-sm)]" role="region" aria-labelledby="access-overview-heading">
-        <OverviewContextHeading id="access-overview-heading" icon={Shield} tone="people">
-          Access and ownership
-        </OverviewContextHeading>
-        <div className="p-4">
-          <dl className="max-w-md divide-y divide-border">
-            <OverviewContextRow label="Owner" value={info.owner_display_name || info.owner || "Not available"} />
-            <OverviewContextRow label="Visibility" value={
-              <Badge variant="outline" className="rounded-[var(--radius-sm)] text-xs text-foreground">
-                <VisibilityIcon className="h-3.5 w-3.5" aria-hidden />
-                {publicAccess}
-              </Badge>
-            } />
-          </dl>
-          <p className="mt-1 max-w-md text-xs leading-relaxed text-foreground-muted">{visibilityDescription}</p>
-          <Link
-            to={`/vault/${name}/members`}
-            className="mt-3 flex min-h-10 max-w-md items-center gap-2 rounded-[var(--radius-sm)] border border-border bg-background px-3 py-2 text-sm font-medium text-link transition-token hover:border-border-strong hover:bg-surface-hover hover:text-link-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-          >
-            <UsersRound className="h-4 w-4 shrink-0" aria-hidden />
-            <span className="flex-1">Members</span>
-            <span className="text-xs tabular-nums text-foreground-muted"><OverviewCount value={info.member_count} /></span>
-            <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />
-          </Link>
-        </div>
-      </Panel>
-
-    </aside>
-  );
-}
-
-function OverviewContextHeading({
-  id,
-  icon: Icon,
-  tone,
-  children,
-}: {
-  id: string;
-  icon: LucideIcon;
-  tone: TonalIconTone;
-  children: ReactNode;
-}) {
-  return (
-    <div className="flex min-h-12 items-center gap-2.5 border-b border-border bg-background px-4 py-2.5">
-      <TonalIcon tone={tone} size="sm"><Icon aria-hidden /></TonalIcon>
-      <h2 id={id} className="min-w-0 text-sm font-semibold text-foreground">{children}</h2>
-    </div>
-  );
-}
-
-function OverviewContextRow({
-  label,
-  value,
-}: {
-  label: string;
-  value: ReactNode;
-}) {
-  return (
-    <div className="flex min-h-9 items-start justify-between gap-3 py-1.5 text-sm">
-      <dt className="text-foreground-muted">{label}</dt>
-      <dd className="min-w-0 break-words text-right font-medium text-foreground [overflow-wrap:anywhere]">{value}</dd>
-    </div>
-  );
+    {info.role && info.role !== "owner" && <span className="vault-my-access">Your access: {info.role}</span>}
+  </div>;
 }
 
 function VaultContextSkeleton() {
   return (
-    <aside
-      className="flex min-w-0 flex-col gap-3"
-      aria-label="Loading vault details"
-      aria-busy="true"
-    >
-      <Panel variant="workspace" flush className="rounded-[var(--radius-sm)]" aria-hidden>
-        <div className="flex min-h-12 items-center gap-2.5 border-b border-border bg-background px-4 py-2.5">
-          <div className="h-7 w-7 animate-pulse rounded bg-surface-muted" />
-          <div className="h-4 w-24 animate-pulse rounded bg-surface-muted" />
+    <aside className="vault-overview-context" aria-label="Loading vault details" aria-busy="true">
+      <Panel variant="workspace" flush className="vault-recent-panel" aria-hidden>
+        <div className="vault-section-heading flex items-center gap-2">
+          <Skeleton className="h-4 w-4" /><Skeleton className="h-4 w-28" />
         </div>
-        <div className="space-y-3 p-4">
-          <div className="h-16 animate-pulse rounded bg-surface-muted" />
-          <div className="h-9 animate-pulse rounded bg-surface-muted" />
+        <div className="divide-y divide-border">
+          {Array.from({ length: 4 }, (_, index) => <div key={index} className="space-y-2 p-3">
+            <Skeleton className="h-3 w-full" /><Skeleton className="h-3 w-3/4" /><Skeleton className="h-3 w-12" />
+          </div>)}
         </div>
       </Panel>
-      <Panel variant="workspace" flush className="rounded-[var(--radius-sm)]" aria-hidden>
-        <div className="flex min-h-12 items-center gap-2.5 border-b border-border bg-background px-4 py-2.5">
-          <div className="h-7 w-7 animate-pulse rounded bg-surface-muted" />
-          <div className="h-4 w-36 animate-pulse rounded bg-surface-muted" />
-        </div>
-        <div className="space-y-3 p-4">
-          {Array.from({ length: 2 }, (_, i) => (
-            <div key={i} className="flex h-6 justify-between">
-              <div className="h-3 w-24 animate-pulse rounded bg-surface-muted" />
-              <div className="h-3 w-6 animate-pulse rounded bg-surface-muted" />
-            </div>
-          ))}
-          <div className="h-4 animate-pulse rounded bg-surface-muted" />
-          <div className="h-10 animate-pulse rounded bg-surface-muted" />
-        </div>
-      </Panel>
+      <Skeleton className="h-16 w-full" />
     </aside>
   );
 }
 
-/** First-run guidance that occupies the same primary-content slot as Recent
- *  activity. Adding the first resource changes state, not the page grammar. */
+/** First-run guidance precedes the primary collection directory. Adding the
+ *  first resource changes state, not the page grammar. */
 function VaultEmptyOnboarding({
   name,
   canWrite,
@@ -1121,8 +849,8 @@ function VaultEmptyOnboarding({
       aria-labelledby="vault-getting-started-heading"
       className="overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface shadow-xs"
     >
-      <div className="flex min-h-14 flex-wrap items-center gap-3 border-b border-border-strong bg-surface-2/55 px-4 py-2.5 sm:px-5">
-        <TonalIcon tone="guide" size="sm">
+      <div className="flex min-h-12 flex-wrap items-center gap-2.5 border-b border-border-strong bg-surface-2/55 px-4 py-2">
+        <TonalIcon tone="guide" size="sm" className="h-6 w-6">
           <BookText aria-hidden />
         </TonalIcon>
         <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
@@ -1136,15 +864,15 @@ function VaultEmptyOnboarding({
         </div>
       </div>
 
-      <div className="flex items-start gap-3 border-b border-border px-4 py-4 sm:px-5">
-        <TonalIcon tone="knowledge">
+      <div className="flex items-start gap-2.5 border-b border-border px-4 py-3">
+        <TonalIcon tone="knowledge" size="sm">
           <BookText aria-hidden />
         </TonalIcon>
         <div className="min-w-0">
-          <h3 className="font-display text-lg font-semibold tracking-tight text-foreground">
+          <h3 className="font-display text-base font-semibold tracking-tight text-foreground">
             This vault is just getting started
           </h3>
-          <p className="mt-2 max-w-2xl text-sm leading-relaxed text-foreground-muted">
+          <p className="mt-1.5 max-w-2xl text-ui leading-5 text-foreground-muted">
             {isMirror
               ? "This vault mirrors an external Git source. Content is managed by that source."
               : canWrite
@@ -1182,7 +910,7 @@ function VaultEmptyOnboarding({
 
       {canWrite && !isMirror && (
         <section aria-labelledby="vault-setup-heading">
-          <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 border-y border-border-strong bg-surface-2 px-4 py-2 sm:px-5">
+          <div className="flex min-h-10 flex-wrap items-center justify-between gap-2 border-y border-border-strong bg-surface-2 px-4 py-1.5">
             <h3
               id="vault-setup-heading"
               className="text-xs font-semibold text-foreground"
@@ -1217,7 +945,7 @@ function VaultEmptyOnboarding({
               icon={Plug}
               tone="people"
               to="/settings?tab=tokens"
-              title="Connect an agent"
+              title="Connect an AI tool"
               body="Create a token and let an MCP client contribute knowledge here."
             />
           </div>
@@ -1286,17 +1014,17 @@ function OnboardStep({
   body: string;
 }) {
   const className =
-    "group flex min-h-24 w-full flex-col items-start bg-surface px-4 py-3 text-left transition-token hover:bg-surface-hover focus:outline-none focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50";
+    "group flex min-h-20 w-full flex-col items-start bg-surface px-4 py-2.5 text-left transition-token hover:bg-surface-hover focus:outline-none focus-visible:z-10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50";
   const content = (
     <>
-      <TonalIcon tone={tone} size="sm">
+      <TonalIcon tone={tone} size="sm" className="h-6 w-6">
         <Icon className={cn(busy && "animate-pulse")} aria-hidden />
       </TonalIcon>
-      <span className="mt-2 min-w-0">
-        <span className="block text-sm font-semibold text-foreground transition-colors group-hover:text-link">
+      <span className="mt-1.5 min-w-0">
+        <span className="block text-ui font-semibold text-foreground transition-colors group-hover:text-link">
           {title}
         </span>
-        <span className="mt-1 block text-xs leading-relaxed text-foreground-muted">
+        <span className="mt-1 block text-xs leading-4 text-foreground-muted">
           {body}
         </span>
       </span>
@@ -1322,4 +1050,23 @@ function OnboardStep({
       {content}
     </button>
   );
+}
+
+function OverviewLoadingState({ checking }: { checking: boolean }) {
+  return <LoadingState label={checking ? "Verifying vault access…" : "Loading vault overview…"} className="vault-page vault-overview @container/vault-overview">
+    <section aria-hidden className="vault-overview-summary">
+      <div className="vault-overview-heading"><div className="vault-overview-title"><Skeleton className="h-8 w-8 shrink-0" /><Skeleton className="h-6 w-48 max-w-full" /></div><Skeleton className="h-9 w-9 shrink-0" /></div>
+      <Skeleton className="h-5 w-3/5" />
+      <div className="flex min-h-9 flex-wrap items-center gap-4"><Skeleton className="h-3 w-16" /><Skeleton className="h-3 w-28" /><Skeleton className="h-3 w-20" /></div>
+
+    </section>
+    <div className="vault-content-navigation" aria-hidden><div className="vault-content-tabs">{["Collections", "Documents", "Tables", "Files"].map(label => <Skeleton key={label} className="h-9 w-24" />)}</div></div>
+    <div className="vault-overview-body">
+      <div className="vault-overview-main" aria-hidden>
+        <div className="vault-collection-toolbar"><Skeleton className="h-6 w-28" /><Skeleton className="h-10 w-2/5" /></div>
+        <div className="vault-collection-grid">{[0, 1, 2, 3].map(index => <Skeleton key={index} className="h-15 w-full" />)}</div>
+      </div>
+      <VaultContextSkeleton />
+    </div>
+  </LoadingState>;
 }

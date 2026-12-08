@@ -15,13 +15,14 @@ import logging
 import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import NoReturn
+from typing import Any, NoReturn
 from app.services.role_authority import role_authority_transaction
 from app.services.search_filters import ArchiveScope
 
 import asyncpg
 
 from app.db.postgres import get_pool
+from app.models.document_preconditions import validate_token, validate_update_preconditions
 from app.exceptions import (
     AKBError,
     ConflictError,
@@ -52,9 +53,10 @@ from app.repositories.native_revision_repo import (
     NativeRevisionRepository,
     NativeRevisionSelectorAmbiguousError,
 )
-from app.repositories.vault_files_repo import DocumentAssetOwner
 from app.repositories.vault_repo import VaultRepository
-from app.services import asset_service, document_counters, skill_policy
+from app.services import document_counters, skill_policy
+from app.services.access_service import checked_vault_id
+from app.services.document_idempotency import DocumentIdempotency
 from app.services.document_service import (
     EditError,
     DocumentService,
@@ -77,6 +79,7 @@ from app.services.native_revision_service import (
     Failpoint,
     NativeRevisionService,
     NativeRevisionSnapshot,
+    NativeMutationResult,
 )
 from app.services.resource_hash import HASH_ALGORITHM
 from app.services.role_sync import get_role_sync
@@ -94,6 +97,10 @@ from app.util.text import (
 from app.utils import ensure_list
 
 logger = logging.getLogger("akb.native_documents")
+
+
+def _display_title(frontmatter: dict, path: str) -> str:
+    return frontmatter.get("title") or path.rsplit("/", 1)[-1]
 
 
 class NativeRevisionUnsupportedSurfaceError(AKBError):
@@ -142,9 +149,7 @@ class NativeDocumentService(DocumentService):
         pool = await self._pool()
         async with pool.acquire() as conn:
             vault_id = await conn.fetchval("SELECT id FROM vaults WHERE name = $1", vault)
-        if vault_id is None:
-            raise NotFoundError("Vault", vault)
-        return vault_id
+        return checked_vault_id(vault, vault_id)
 
     async def _register_collection(self, vault_id: uuid.UUID, path: str) -> None:
         """Keep the `collections` catalog in step with a native write.
@@ -325,10 +330,17 @@ class NativeDocumentService(DocumentService):
 
     async def _legacy_projection_rows(
         self, vault_id: uuid.UUID, resource_ids: list[uuid.UUID],
+        *, conn: asyncpg.Connection | None = None,
     ) -> dict[uuid.UUID, dict]:
         """Batch form of the ``_document_frontmatter`` legacy read."""
         if not resource_ids:
             return {}
+        if conn is not None:
+            rows = await conn.fetch(
+                "SELECT id, title, doc_type, status, summary, domain, created_by, created_at, updated_at, tags "
+                "FROM documents WHERE vault_id = $1 AND id = ANY($2::uuid[])", vault_id, resource_ids,
+            )
+            return {row["id"]: dict(row) for row in rows}
         pool = await self._pool()
         async with pool.acquire() as conn:
             rows = await conn.fetch(
@@ -516,7 +528,7 @@ class NativeDocumentService(DocumentService):
                 revision_id=row["head_revision_id"],
             )
             frontmatter, _ = await self._document_frontmatter(vault_id, snapshot)
-            candidate_title = to_nfc(str(frontmatter.get("title") or "")).strip()
+            candidate_title = to_nfc(str(_display_title(frontmatter, row["current_path"]))).strip()
             if candidate_title == expected_title:
                 return snapshot.path, candidate_title
         return None
@@ -630,7 +642,7 @@ class NativeDocumentService(DocumentService):
             uri=doc_uri(vault, current.path),
             vault=vault,
             path=current.path,
-            title=current_fm.get("title") or current.path.rsplit("/", 1)[-1],
+            title=_display_title(current_fm, current.path),
             type=current_fm.get("type") or "note",
             status=current_fm.get("status") or "draft",
             summary=current_fm.get("summary"),
@@ -651,129 +663,80 @@ class NativeDocumentService(DocumentService):
             metadata_is_current=selected.revision_id != current.revision_id,
         )
 
-    @staticmethod
-    def _mentions_assets(*bodies: str | None) -> bool:
-        """Whether any of these bodies can possibly reference an image.
 
-        A document that names no asset URL now and named none before cannot
-        have a live reference, so the claim and the sync are both skippable —
-        and most documents are that document. Without this every Native write
-        would pay a pool acquisition and a DELETE for nothing.
-        """
-        prefix = asset_service.ASSET_URL_PREFIX
-        return any(body and prefix in body.lower() for body in bodies)
-
-    async def _claim_body_assets(
-        self,
-        vault_id: uuid.UUID,
-        markdown: str,
-        *,
-        strict: bool,
-        previous_markdown: str | None = None,
-    ) -> set[uuid.UUID]:
-        """Validate and claim a body's inline images BEFORE the revision write.
-
-        The Git arm claims inside the document's own transaction, so a rejected
-        claim rolls the write back. The Native revision service owns its
-        transaction and exposes a connection only for `create_text_in_conn`,
-        never for replace/move/delete, so the claim runs first here instead.
-
-        Ordering carries the two guarantees the shared transaction gave:
-        a strict failure raises before any revision exists, and claiming is
-        itself the lock against a concurrent discard, because
-        `delete_unclaimed_attachment` only ever removes a row whose
-        `attachment_claimed_at` is still NULL.
-
-        What the split gives up is atomicity in the other direction: a write
-        that fails after a successful claim leaves the asset claimed and
-        unreferenced. `asset_gc_worker` already collects exactly that shape —
-        confirmed, claimed, and named by no live or retained reference.
-        """
-        pool = await self._pool()
-        async with pool.acquire() as conn, conn.transaction():
-            return await asset_service.claim_document_assets(
-                conn,
-                vault_id=vault_id,
-                markdown=markdown,
-                strict=strict,
-                previous_markdown=previous_markdown,
+    async def _request_receipt(
+        self, vault: str, vault_id: uuid.UUID, result: NativeMutationResult,
+    ) -> DocumentPutResponse:
+        """Return immutable write facts, never the current document body."""
+        native = await self._native()
+        snapshot = await native.get_resource_revision(
+            namespace_id=vault_id, surface="document", resource_id=result.resource_id,
+            revision_id=result.revision_id,
+        )
+        previous_hash = None
+        if result.parent_revision_id is not None:
+            parent = await native.get_resource_revision(
+                namespace_id=vault_id, surface="document", resource_id=result.resource_id,
+                revision_id=result.parent_revision_id,
             )
+            previous_hash = _body_content_hash(_parse_markdown(parent.text)[1])
+        return DocumentPutResponse(
+            uri=doc_uri(vault, result.path), vault=vault, path=result.path,
+            commit_hash=result.revision_id, current_commit=result.revision_id,
+            previous_commit=result.parent_revision_id, previous_content_hash=previous_hash,
+            content_hash=_certified_content_hash(snapshot.text), hash_algorithm=HASH_ALGORITHM,
+            action="created" if result.action == "create" else "updated",
+            chunks_indexed=0, entities_found=0,
+        )
 
-    async def _sync_body_assets(
-        self,
-        *,
-        vault_id: uuid.UUID,
-        resource_id: uuid.UUID,
-        path: str,
-        revision_id: str,
-        asset_ids: set[uuid.UUID],
-        previous_revision: str | None = None,
-        previous_path: str | None = None,
-    ) -> None:
-        """Publish the live image set for a Native document.
-
-        A reference is what makes an image readable, so this is the step whose
-        absence left every Native-era inline upload broken.  It is deliberately
-        not fatal: the revision is already durable, and failing the caller here
-        would report a write that actually succeeded.  The next write to the
-        document re-syncs from the body.
-        """
-        try:
-            pool = await self._pool()
-            async with pool.acquire() as conn, conn.transaction():
-                await asset_service.sync_document_assets(
-                    conn,
-                    owner=DocumentAssetOwner(
-                        vault_id=vault_id, native_document_id=resource_id,
-                    ),
-                    document_path=path,
-                    commit_hash=revision_id,
-                    asset_ids=asset_ids,
-                    previous_commit=previous_revision,
-                    previous_path=previous_path,
-                )
-        except Exception:  # noqa: BLE001 — the revision is already committed
-            logger.exception(
-                "Native document asset refs not synced for %s@%s", path, revision_id[:8],
-            )
-
-    async def _retain_body_assets_for_delete(
-        self,
-        *,
-        vault_id: uuid.UUID,
-        resource_id: uuid.UUID,
-        path: str,
-        revision_id: str,
-    ) -> None:
-        """Keep a deleted document's last image-bearing revision readable.
-
-        `delete_resource` only sets `lifecycle = 'deleted'`, so the live
-        reference is dropped by the trigger migration 107 installs rather than
-        by a row cascade. Extending the historical manifest first is what keeps
-        a `?commit=` read of the last revision working through its retention
-        window, exactly as the Git arm does before its row is removed.
-        """
-        try:
-            pool = await self._pool()
-            async with pool.acquire() as conn, conn.transaction():
-                await asset_service.retain_document_assets_for_delete(
-                    conn,
-                    owner=DocumentAssetOwner(
-                        vault_id=vault_id, native_document_id=resource_id,
-                    ),
-                    document_path=path,
-                    commit_hash=revision_id,
-                )
-        except Exception:  # noqa: BLE001 — never block a delete on retention
-            logger.exception("Native document asset retention failed for %s", path)
+    async def _replay_request(
+        self, vault: str, vault_id: uuid.UUID, identity: DocumentIdempotency,
+    ) -> DocumentPutResponse | None:
+        result = await (await self._native()).find_request_result(
+            namespace_id=vault_id, mutation_id=identity.mutation_id,
+            fingerprint=identity.fingerprint,
+        )
+        return await self._request_receipt(vault, vault_id, result) if result else None
 
     async def put(
+        self, req: DocumentPutRequest, agent_id: str | None = None, *,
+        allow_unavailable_asset_refs: bool = False, skill_internal: bool = False,
+        idempotency_actor: uuid.UUID | None = None,
+    ) -> DocumentPutResponse:
+        identity = None
+        if req.idempotency_key is not None:
+            vault_id = await self._vault_id(req.vault)
+            request = req.model_dump(mode="json", exclude={"idempotency_key"})
+            request["collection"] = normalize_collection_path(req.collection)
+            request["allow_unavailable_asset_refs"] = allow_unavailable_asset_refs
+            request["skill_internal"] = skill_internal
+            identity = DocumentIdempotency.bind(
+                namespace_id=vault_id, actor_id=idempotency_actor, key=req.idempotency_key,
+                operation="document.put", request=request,
+            )
+            if receipt := await self._replay_request(req.vault, vault_id, identity):
+                return receipt
+        try:
+            return await self._put(
+                req, agent_id, allow_unavailable_asset_refs=allow_unavailable_asset_refs,
+                skill_internal=skill_internal, identity=identity,
+            )
+        except ConflictError:
+            # A concurrent identical request may commit between the lookup
+            # and title/slug checks. Recheck its receipt before rejecting it.
+            if identity is not None:
+                if receipt := await self._replay_request(req.vault, vault_id, identity):
+                    return receipt
+            raise
+
+    async def _put(
         self,
         req: DocumentPutRequest,
         agent_id: str | None = None,
         *,
         allow_unavailable_asset_refs: bool = False,
         skill_internal: bool = False,
+        identity: DocumentIdempotency | None = None,
     ) -> DocumentPutResponse:
         if req.status not in DOC_STATUSES:
             raise ValidationError(f"status must be one of {list(DOC_STATUSES)}, got {req.status!r}")
@@ -784,6 +747,8 @@ class NativeDocumentService(DocumentService):
             internal=skill_internal,
         )
         vault_id = await self._vault_id(req.vault)
+        if identity is not None and identity.namespace_id != vault_id:
+            raise ConflictError("Vault identity changed while the document request was in progress")
         now = datetime.now(UTC)
         base_slug = slugify(req.slug) if req.slug else slugify(req.title)
         collection = normalize_collection_path(req.collection)
@@ -819,16 +784,8 @@ class NativeDocumentService(DocumentService):
         if agent_id:
             frontmatter["created_by"] = agent_id
         raw = _compose_markdown(frontmatter, req.content)
-        # Claim before the revision exists: a body naming an image this vault
-        # cannot serve must not become a document (see `_claim_body_assets`).
-        carries_assets = self._mentions_assets(req.content)
-        asset_ids: set[uuid.UUID] = set()
-        if carries_assets:
-            asset_ids = await self._claim_body_assets(
-                vault_id, req.content, strict=not allow_unavailable_asset_refs,
-            )
         actor = agent_id or "unknown"
-        mutation_id = uuid.uuid4()
+        mutation_id = identity.mutation_id if identity else uuid.uuid4()
         race_count = 0
         while True:
             message = f"[put] {final_path}\n\nagent: {actor}\naction: create\nsummary: {req.title}"
@@ -844,6 +801,8 @@ class NativeDocumentService(DocumentService):
                     message=message,
                     subject=f"[put] {final_path}",
                     summary=req.title,
+                    allow_unavailable_asset_refs=allow_unavailable_asset_refs,
+                    request_fingerprint=identity.fingerprint if identity else None,
                 )
                 break
             except ConflictError as exc:
@@ -857,14 +816,8 @@ class NativeDocumentService(DocumentService):
                     path_identity,
                     aliases_own_path=False,
                 )
-        if carries_assets:
-            await self._sync_body_assets(
-                vault_id=vault_id,
-                resource_id=result.resource_id,
-                path=result.path,
-                revision_id=result.revision_id,
-                asset_ids=asset_ids,
-            )
+        if identity is not None and result.idempotent_replay:
+            return await self._request_receipt(req.vault, vault_id, result)
         content_hash = _certified_content_hash(raw)
         await self._register_collection(vault_id, final_path)
         return DocumentPutResponse(
@@ -879,6 +832,11 @@ class NativeDocumentService(DocumentService):
             chunks_indexed=0,
             entities_found=0,
         )
+
+    async def read_current_body(self, vault: str, doc_ref: str) -> str:
+        _, current = await self._current(vault, doc_ref)
+        _, body = _parse_markdown(current.text)
+        return body
 
     async def get(self, vault: str, doc_ref: str) -> DocumentResponse:
         vault_id, current = await self._current(vault, doc_ref)
@@ -970,6 +928,32 @@ class NativeDocumentService(DocumentService):
         )
 
     async def update(
+        self, vault: str, doc_ref: str, req: DocumentUpdateRequest,
+        agent_id: str | None = None, *, skill_internal: bool = False,
+        idempotency_actor: uuid.UUID | None = None,
+    ) -> DocumentPutResponse:
+        identity = None
+        if req.idempotency_key is not None:
+            vault_id = await self._vault_id(vault)
+            request = req.model_dump(mode="json", exclude={"idempotency_key"})
+            request.update(doc_ref=to_nfc(doc_ref), skill_internal=skill_internal)
+            identity = DocumentIdempotency.bind(
+                namespace_id=vault_id, actor_id=idempotency_actor, key=req.idempotency_key,
+                operation="document.update", request=request,
+            )
+            if receipt := await self._replay_request(vault, vault_id, identity):
+                return receipt
+        try:
+            return await self._update(
+                vault, doc_ref, req, agent_id, skill_internal=skill_internal, identity=identity,
+            )
+        except ConflictError:
+            if identity is not None:
+                if receipt := await self._replay_request(vault, vault_id, identity):
+                    return receipt
+            raise
+
+    async def _update(
         self,
         vault: str,
         doc_ref: str,
@@ -977,10 +961,17 @@ class NativeDocumentService(DocumentService):
         agent_id: str | None = None,
         *,
         skill_internal: bool = False,
+        identity: DocumentIdempotency | None = None,
     ) -> DocumentPutResponse:
+        validate_update_preconditions(
+            content=req.content, expected_commit=req.expected_commit,
+            expected_content_hash=req.expected_content_hash,
+        )
         if req.status is not None and req.status not in DOC_STATUSES:
             raise ValidationError(f"status must be one of {list(DOC_STATUSES)}, got {req.status!r}")
         vault_id, current = await self._current(vault, doc_ref)
+        if identity is not None and identity.namespace_id != vault_id:
+            raise ConflictError("Vault identity changed while the document request was in progress")
         skill_policy.check_update(current.path, req.type, internal=skill_internal)
         if req.title is not None and req.title_conflict_policy == "reject":
             collection, _ = split_doc_path(current.path)
@@ -1003,6 +994,7 @@ class NativeDocumentService(DocumentService):
             current=current,
             req=req,
             agent_id=agent_id,
+            identity=identity,
         )
 
     async def _update_from_snapshot(
@@ -1013,13 +1005,14 @@ class NativeDocumentService(DocumentService):
         current: NativeRevisionSnapshot,
         req: DocumentUpdateRequest,
         agent_id: str | None,
+        identity: DocumentIdempotency | None = None,
     ) -> DocumentPutResponse:
         exact_head_pinned = req.expected_commit is not None
         resource_id = current.resource_id
         native = await self._native()
         race_count = 0
         while True:
-            if req.expected_commit and not await self._expected_commit_matches_current(
+            if req.expected_commit is not None and not await self._expected_commit_matches_current(
                 namespace_id=vault_id,
                 resource_id=resource_id,
                 expected_commit=req.expected_commit,
@@ -1031,7 +1024,7 @@ class NativeDocumentService(DocumentService):
             frontmatter, current_body = await self._document_frontmatter(vault_id, current)
             previous_status = frontmatter.get("status") or "draft"
             previous_hash = _body_content_hash(current_body)
-            if req.expected_content_hash and req.expected_content_hash != previous_hash:
+            if req.expected_content_hash is not None and req.expected_content_hash != previous_hash:
                 raise ConflictError(f"content_hash moved: expected {req.expected_content_hash}, actual {previous_hash}")
             if req.depends_on is not None:
                 validate_new_structured_relation_refs(
@@ -1068,14 +1061,6 @@ class NativeDocumentService(DocumentService):
             actor = agent_id or "unknown"
             summary = req.message or f"Update {current.path}"
             message = f"[update] {current.path}\n\nagent: {actor}\naction: update\nsummary: {summary}"
-            # The previous body counts too: dropping the last image from a
-            # document is what removes its reference.
-            touches_assets = self._mentions_assets(new_body, current_body)
-            asset_ids: set[uuid.UUID] = set()
-            if touches_assets:
-                asset_ids = await self._claim_body_assets(
-                    vault_id, new_body, strict=False, previous_markdown=current_body,
-                )
             try:
                 result = await native.replace_text(
                     namespace_id=vault_id,
@@ -1083,7 +1068,8 @@ class NativeDocumentService(DocumentService):
                     path=current.path,
                     payload=raw,
                     actor=actor,
-                    mutation_id=uuid.uuid4(),
+                    mutation_id=identity.mutation_id if identity else uuid.uuid4(),
+                    request_fingerprint=identity.fingerprint if identity else None,
                     # This internal compare protects the read/merge/write
                     # attempt. Unpinned callers are transparently recomputed
                     # against the new Head; explicit predicates fail closed.
@@ -1108,15 +1094,8 @@ class NativeDocumentService(DocumentService):
                     resource_id=resource_id,
                 )
                 continue
-            if touches_assets:
-                await self._sync_body_assets(
-                    vault_id=vault_id,
-                    resource_id=result.resource_id,
-                    path=result.path,
-                    revision_id=result.revision_id,
-                    asset_ids=asset_ids,
-                    previous_revision=result.parent_revision_id,
-                )
+            if identity is not None and result.idempotent_replay:
+                return await self._request_receipt(vault, vault_id, result)
             if current.path == skill_policy.VAULT_SKILL_PATH:
                 from app.services import vault_skill_service
                 vault_skill_service.invalidate(vault)
@@ -1173,23 +1152,24 @@ class NativeDocumentService(DocumentService):
             skill_policy.check_move(current.path, base_path, internal=skill_internal)
             if base_path == current.path:
                 raise ValidationError("move is a no-op: the target path equals the current path")
+            next_path = await self._resolve_native_free_path(vault_id, base_path, current.resource_id)
             if title_conflict_policy == "reject":
                 frontmatter, _ = await self._document_frontmatter(vault_id, current)
-                current_title = str(frontmatter.get("title") or current.path.rsplit("/", 1)[-1])
+                title_path = base_path if requested_slug is not None else next_path
+                target_title = str(_display_title(frontmatter, title_path))
                 existing = await self._find_native_title_conflict(
                     vault_id,
                     next_collection,
-                    current_title,
+                    target_title,
                     exclude_resource_id=current.resource_id,
                 )
                 if existing:
                     raise DocumentTitleConflictError(
-                        title=current_title,
+                        title=target_title,
                         collection=next_collection,
                         existing_path=existing[0],
                         existing_title=existing[1],
                     )
-            next_path = await self._resolve_native_free_path(vault_id, base_path, current.resource_id)
             if requested_slug is not None and next_path != base_path:
                 raise ConflictError(f"Document already exists at path: {base_path}")
             summary = message or f"{current.path} -> {next_path}"
@@ -1236,28 +1216,6 @@ class NativeDocumentService(DocumentService):
             )
             _, body = _parse_markdown(committed.text)
             break
-        # A move changes the path, not the body, so the live set is carried
-        # over unchanged; the previous path/revision is what gives the old
-        # HEAD its retention window. A body naming no image has no live set to
-        # carry, so the same short-circuit as the other write paths applies.
-        if self._mentions_assets(body):
-            move_owner = DocumentAssetOwner(
-                vault_id=vault_id, native_document_id=result.resource_id,
-            )
-            pool = await self._pool()
-            async with pool.acquire() as conn:
-                live_asset_ids = await asset_service.list_live_document_asset_ids(
-                    conn, owner=move_owner,
-                )
-            await self._sync_body_assets(
-                vault_id=vault_id,
-                resource_id=result.resource_id,
-                path=result.path,
-                revision_id=result.revision_id,
-                asset_ids=live_asset_ids,
-                previous_revision=result.parent_revision_id,
-                previous_path=current.path,
-            )
         await self._relink_moved_edges(
             vault_id, vault, old_path=current.path, new_path=result.path,
             resource_id=result.resource_id,
@@ -1290,6 +1248,7 @@ class NativeDocumentService(DocumentService):
         *,
         skill_internal: bool = False,
     ) -> DocumentPutResponse:
+        validate_token(base_commit, name="base_commit")
         if not old_string:
             raise EditError("old_string cannot be empty")
         vault_id, current = await self._current(vault, doc_ref)
@@ -1298,7 +1257,7 @@ class NativeDocumentService(DocumentService):
         native = await self._native()
         race_count = 0
         while True:
-            if base_commit and not await self._expected_commit_matches_current(
+            if base_commit is not None and not await self._expected_commit_matches_current(
                 namespace_id=vault_id,
                 resource_id=resource_id,
                 expected_commit=base_commit,
@@ -1373,12 +1332,6 @@ class NativeDocumentService(DocumentService):
         resource_id = current.resource_id
         native = await self._native()
         actor = agent_id or "unknown"
-        await self._retain_body_assets_for_delete(
-            vault_id=vault_id,
-            resource_id=resource_id,
-            path=current.path,
-            revision_id=current.revision_id,
-        )
         race_count = 0
         while True:
             try:
@@ -1474,6 +1427,8 @@ class NativeDocumentService(DocumentService):
         max_depth: int,
         include_hashes: bool,
         include_archived: bool,
+        resource_ids: list[uuid.UUID] | None = None,
+        conn: asyncpg.Connection | None = None,
     ) -> list[BrowseItem]:
         """Read current Native document Heads for the public browse view.
 
@@ -1484,11 +1439,17 @@ class NativeDocumentService(DocumentService):
         """
         depth_offset = prefix.count("/") + 1 if prefix else 0
         native = await self._native()
+        bounded: dict[str, Any] = {}
+        if resource_ids is not None:
+            bounded["resource_ids"] = resource_ids
+        if conn is not None:
+            bounded["conn"] = conn
         snapshots = await native.list_live_head_snapshots(
             namespace_id=vault_id,
             surface="document",
             path_like=like_escape(prefix) + "/%" if prefix else None,
             max_slashes=max_depth + depth_offset if max_depth >= 0 else None,
+            **bounded,
         )
         # Parsing every body is CPU-bound; keep it off the event loop.
         parsed = await asyncio.to_thread(lambda: [_parse_markdown(s.text) for s in snapshots])
@@ -1496,7 +1457,7 @@ class NativeDocumentService(DocumentService):
             snapshot.resource_id
             for snapshot, (frontmatter, _) in zip(snapshots, parsed, strict=True)
             if not self._has_complete_native_frontmatter(frontmatter)
-        ])
+        ], **({"conn": conn} if conn is not None else {}))
         items: list[BrowseItem] = []
         for snapshot, (frontmatter, body) in zip(snapshots, parsed, strict=True):
             if snapshot.resource_id in legacy:
@@ -1510,7 +1471,7 @@ class NativeDocumentService(DocumentService):
             path = snapshot.path
             items.append(
                 BrowseItem(
-                    name=frontmatter.get("title") or path.rsplit("/", 1)[-1],
+                    name=_display_title(frontmatter, path),
                     path=path,
                     type="document",
                     uri=doc_uri(vault, path),
@@ -1616,9 +1577,22 @@ class NativeDocumentService(DocumentService):
         include_hashes: bool = False,
         include_archived: bool = False,
         archive_scope: ArchiveScope | None = None,
+        page_size: int | None = None,
+        cursor: str | None = None,
+        name_query: str | None = None,
     ) -> BrowseResponse:
         """Return the legacy browse envelope with Native document Heads."""
         from app.services.search_filters import resolve_archive_scope, status_matches
+
+        if page_size is not None or cursor is not None or name_query is not None or content_type in ("collections", "resources"):
+            from app.services.browse_pages import browse_page
+
+            return await browse_page(
+                self, await self._pool(), vault, native=True, collection=collection, depth=depth,
+                content_type=content_type, include_hashes=include_hashes,
+                include_archived=include_archived, archive_scope=archive_scope,
+                page_size=page_size if page_size is not None else 100, cursor=cursor, name_query=name_query,
+            )
 
         scope = resolve_archive_scope(archive_scope, include_archived)
         include_archived = scope != "unarchived"

@@ -77,14 +77,15 @@ def test_control_plane_fixture_matches_live_operation_contract():
     assert fixture["components"].get("securitySchemes") == live["components"].get("securitySchemes")
 
 
-def test_member_installation_active_openapi_is_a_minimal_user_session_contract():
+def test_installation_active_openapi_is_a_minimal_user_contract():
     schema = app.openapi()
-    operation = schema["paths"][
-        "/api/v1/apps/{app_id}/installations/{vault_id}/active"
-    ]["get"]
+    path = "/api/v1/apps/{app_id}/installations/{vault_id}/active"
+    operation = schema["paths"][path]["get"]
+    fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
     response_schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
 
     assert operation["operationId"] == "appsGetInstallationActive"
+    assert operation["summary"] == fixture["paths"][path]["get"]["summary"]
     assert response_schema == {
         "$ref": "#/components/schemas/InstallationActiveStatus"
     }
@@ -144,3 +145,21 @@ def test_initial_grant_openapi_advertises_explicit_legacy_approval_contract():
         "baseline_release_id",
         "capabilities",
     ]
+
+
+def test_member_active_vault_collection_openapi():
+    schema = app.openapi()
+    operation = schema["paths"]["/api/v1/apps/{app_id}/installations/active/vaults"]["get"]
+    assert operation["operationId"] == "appsListMemberActiveInstallationVaults"
+    assert operation["responses"]["200"]["content"]["application/json"]["schema"] == {
+        "$ref": "#/components/schemas/MemberInstallationVaults"
+    }
+    summary = schema["components"]["schemas"]["MemberInstallationVault"]
+    assert set(summary["properties"]) == {
+        "id", "name", "description", "status", "role", "managed_by", "created_at"
+    }
+    assert summary["additionalProperties"] is False
+    for status in ("401", "403", "422", "503"):
+        assert operation["responses"][status]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/AkbError"
+        }

@@ -1,4 +1,4 @@
-import { useEffect, useId, useImperativeHandle, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Ref, type RefObject } from "react";
 import { Link } from "react-router-dom";
 import { Copy, ExternalLink, Globe2, X } from "lucide-react";
 import { Alert } from "@/components/ui/alert";
@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { PublishOptionsForm } from "@/components/publish-options-dialog";
 import type { Publication } from "@/lib/api";
-import { Popover, PopoverClose, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Popover, PopoverAnchor, PopoverClose, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -19,6 +19,8 @@ interface DocumentPublicationControlProps {
   onPublished: (slug: string, publication?: Publication) => void;
   onUnpublish: () => Promise<void>;
   triggerRef?: Ref<HTMLButtonElement>;
+  /** Keep this controller mounted while an overflow item opens it. */
+  menuAnchorRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export function DocumentPublicationControl({
@@ -29,6 +31,7 @@ export function DocumentPublicationControl({
   onPublished,
   onUnpublish,
   triggerRef,
+  menuAnchorRef,
 }: DocumentPublicationControlProps) {
   const [open, setOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -41,16 +44,25 @@ export function DocumentPublicationControl({
   const confirmReturnFocusRef = useRef<HTMLElement | null>(null);
   const urlRef = useRef<HTMLTextAreaElement>(null);
   const publishedRef = useRef(false);
+  const restoreMenuFocus = useRef(true);
   const urlId = useId();
   const reasonId = useId();
   const titleId = useId();
   const descriptionId = useId();
+  const menuAnchor = useMemo(() => ({
+    current: { getBoundingClientRect: () => menuAnchorRef?.current?.getBoundingClientRect() ?? new DOMRect() },
+  }), [menuAnchorRef]);
   const publishDisabled = !publicSlug && Boolean(disabledReason);
   const publicUrl = publicSlug
     ? `${window.location.origin}/p/${encodeURIComponent(publicSlug)}`
     : "";
 
-  useImperativeHandle(triggerRef, () => buttonRef.current!, []);
+  // Keep the imperative overflow opener attached to the current button.
+  const setTriggerRef = useCallback((element: HTMLButtonElement | null) => {
+    buttonRef.current = element;
+    if (typeof triggerRef === "function") triggerRef(element);
+    else if (triggerRef) triggerRef.current = element;
+  }, [triggerRef]);
 
   useEffect(() => {
     if (publishDisabled) setOpen(false);
@@ -62,6 +74,17 @@ export function DocumentPublicationControl({
       urlRef.current?.focus({ preventScroll: true });
     }
   }, [publicSlug]);
+
+  function changeOpen(nextOpen: boolean) {
+    if (confirmOpen || publishing || (nextOpen && publishDisabled)) return;
+    if (nextOpen) {
+      restoreMenuFocus.current = true;
+      setCopyResult(null);
+      // Keep the popover inside a preview dialog's focus boundary.
+      setPortalContainer((menuAnchorRef?.current ?? buttonRef.current)?.closest<HTMLElement>('[role="dialog"]') ?? null);
+    }
+    setOpen(nextOpen);
+  }
 
   async function copyLink() {
     setCopyResult(null);
@@ -83,16 +106,16 @@ export function DocumentPublicationControl({
     // Recheck the current permission if access changes while confirming.
     if (disabledReason) throw new Error(disabledReason);
     await onUnpublish();
-    confirmReturnFocusRef.current = buttonRef.current;
+    confirmReturnFocusRef.current = menuAnchorRef?.current ?? buttonRef.current;
     setOpen(false);
   }
 
   const header = (
     <div className={`space-y-1${publicSlug ? "" : " pt-4"}`}>
       <div className="flex items-center justify-between gap-3">
-        <h2 id={titleId} className="text-sm font-semibold">{publicSlug ? "Public link" : "Publish document"}</h2>
+        <h2 id={titleId} className="text-sm font-semibold">{publicSlug ? "Publication" : "Publish document"}</h2>
         <PopoverClose asChild>
-          <Button type="button" variant="ghost" size="icon" className="h-8 w-8 -mr-1" aria-label={publicSlug ? "Close public link" : "Close publish options"} disabled={publishing}>
+          <Button type="button" variant="ghost" size="icon" className="h-8 w-8 -mr-1" aria-label={publicSlug ? "Close publication options" : "Close publish options"} disabled={publishing}>
             <X className="h-4 w-4" aria-hidden />
           </Button>
         </PopoverClose>
@@ -110,22 +133,26 @@ export function DocumentPublicationControl({
       <Popover
         modal={false}
         open={open && !publishDisabled}
-        onOpenChange={(nextOpen) => {
-          if (confirmOpen || publishing || (nextOpen && publishDisabled)) return;
-          if (nextOpen) {
-            setCopyResult(null);
-            // Keep the popover inside a preview dialog's focus boundary.
-            setPortalContainer(buttonRef.current?.closest<HTMLElement>('[role="dialog"]') ?? null);
-          }
-          setOpen(nextOpen);
-        }}
+        onOpenChange={changeOpen}
       >
-        <TooltipProvider delayDuration={300}>
+        {menuAnchorRef && <PopoverAnchor virtualRef={menuAnchor} />}
+        {menuAnchorRef ? (
+          // A Radix trigger registers its own anchor before the custom anchor
+          // effect runs. This hidden imperative opener must not compete with
+          // the visible overflow button for popover positioning.
+          <button
+            ref={setTriggerRef}
+            hidden
+            type="button"
+            data-publication-trigger
+            onClick={() => changeOpen(!open)}
+          />
+        ) : <TooltipProvider delayDuration={300}>
           <Tooltip>
             <TooltipTrigger asChild>
               <PopoverTrigger asChild>
                 <Button
-                  ref={buttonRef}
+                  ref={setTriggerRef}
                   type="button"
                   variant="outline"
                   size="sm"
@@ -142,15 +169,15 @@ export function DocumentPublicationControl({
                 >
                   <Globe2 className="h-4 w-4" aria-hidden />
                   <span className="document-publication-label">
-                    <span className="document-publication-reserve" aria-hidden>Public link</span>
-                    <span>{publicSlug ? "Public link" : "Publish"}</span>
+                    <span className="document-publication-reserve" aria-hidden>Publication</span>
+                    <span>{publicSlug ? "Publication" : "Publish"}</span>
                   </span>
                 </Button>
               </PopoverTrigger>
             </TooltipTrigger>
             {publishDisabled && <TooltipContent>{disabledReason}</TooltipContent>}
           </Tooltip>
-        </TooltipProvider>
+        </TooltipProvider>}
         {disabledReason && <span id={reasonId} className="sr-only">{disabledReason}</span>}
 
         <PopoverContent
@@ -166,7 +193,12 @@ export function DocumentPublicationControl({
             // The confirmation is a separate portal; retain this panel so
             // cancelling can return to the action that opened it.
             if (confirmOpen || publishing) event.preventDefault();
+            else restoreMenuFocus.current = false;
           }}
+          onCloseAutoFocus={menuAnchorRef ? event => {
+            event.preventDefault();
+            if (restoreMenuFocus.current) menuAnchorRef.current?.focus({ preventScroll: true });
+          } : undefined}
         >
           {publicSlug && header}
           {!publicSlug ? <PublishOptionsForm
@@ -215,7 +247,7 @@ export function DocumentPublicationControl({
             to={`/vault/${encodeURIComponent(vault)}/publications`}
             className="text-sm text-link hover:text-link-hover hover:underline rounded-[var(--radius-sm)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-surface"
           >
-            Manage links and access limits
+            Manage publications and access limits
           </Link>
           <div className="border-t border-border pt-4">
             <TooltipProvider delayDuration={300}>

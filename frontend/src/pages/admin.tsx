@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useLocation } from "react-router-dom";
 
 import { Alert } from "@/components/ui/alert";
@@ -10,6 +10,10 @@ import { Label } from "@/components/ui/label";
 import { Panel, PanelHeader } from "@/components/ui/panel";
 import { SelectMenu } from "@/components/ui/select-menu";
 import { Logo } from "@/components/logo";
+import { RealmAccountResidue } from "@/components/admin-realm-account-residue";
+import { SsoOperationRequests } from "@/components/admin-sso-operation-requests";
+import { ProviderOwnershipDetails } from "@/components/admin-sso-ownership";
+import { ownershipQueryKey, useProviderOwnership } from "@/lib/admin-sso-queries";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { LoadingState } from "@/components/ui/loading-state";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -23,6 +27,7 @@ import {
   setAdminSsoProviderEnabled,
   setToken,
   type AdminSsoProvider,
+  type AdminSsoCatalog,
 } from "@/lib/api";
 
 
@@ -141,7 +146,11 @@ export default function AdminPage() {
                 <p className="mt-1 text-sm text-foreground-muted">{session.user.email}</p>
                 <p className="coord mt-3">{session.auth_mode.toUpperCase()} ADMIN SESSION</p>
               </div>
+              <Button asChild variant="outline" className="w-full">
+                <Link to="/admin/mcp-monitoring">MCP monitoring</Link>
+              </Button>
               {session.auth_mode === "sso" && <SsoProviderControl />}
+              {session.auth_mode === "sso" && <RealmAccountResidue />}
               {error && <Alert variant="destructive">{error}</Alert>}
               <Button type="button" variant="outline" className="w-full" loading={submitting} onClick={signOut}>
                 Sign out
@@ -216,6 +225,7 @@ function providerBadge(state: AdminSsoProvider["state"]) {
 }
 
 function SsoProviderControl() {
+  const queryClient = useQueryClient();
   const mounted = useRef(true);
   const editRevision = useRef(0);
   const saveGeneration = useRef(0);
@@ -229,12 +239,23 @@ function SsoProviderControl() {
   const [togglingAlias, setTogglingAlias] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const catalogQuery = useQuery({
+  const catalogQuery = useQuery<AdminSsoCatalog | null>({
     queryKey: ["admin-sso-catalog", 1],
-    queryFn: getAdminSsoCatalog,
+    queryFn: async ({ signal }) => {
+      try { return await getAdminSsoCatalog(); }
+      catch (error) {
+        if (!signal.aborted && [401, 403].includes((error as { status?: number })?.status ?? 0)) {
+          // Undefined would leave the old value untouched. An explicit empty
+          // cache also keeps protected configuration hidden after remounts.
+          queryClient.setQueryData<AdminSsoCatalog | null>(["admin-sso-catalog", 1], null);
+        }
+        throw error;
+      }
+    },
     staleTime: 10_000,
   });
-  const catalog = catalogQuery.data;
+  const catalogAccessDenied = [401, 403].includes((catalogQuery.error as { status?: number } | null)?.status ?? 0);
+  const catalog = catalogAccessDenied ? undefined : catalogQuery.data;
 
   function setField(field: keyof typeof form, value: string) {
     editRevision.current += 1;
@@ -293,6 +314,7 @@ function SsoProviderControl() {
         ...(form.clientSecret ? { client_secret: form.clientSecret } : {}),
       });
       if (!mounted.current) return;
+      void queryClient.invalidateQueries({ queryKey: ownershipQueryKey(alias) });
       const refreshed = await catalogQuery.refetch();
       if (!mounted.current) return;
       if (revision === editRevision.current && generation === saveGeneration.current) {
@@ -320,11 +342,21 @@ function SsoProviderControl() {
     setNotice("");
     setTogglingAlias(provider.alias);
     try {
-      await setAdminSsoProviderEnabled(provider.alias, enabled);
+      const updated = await setAdminSsoProviderEnabled(provider.alias, enabled);
       if (!mounted.current) return;
+      // The mutation response is authoritative even if the following read fails.
+      // Cancel older catalog reads before publishing it so they cannot restore
+      // the pre-change toggle state.
+      await queryClient.cancelQueries({ queryKey: ["admin-sso-catalog", 1] });
+      if (!mounted.current) return;
+      queryClient.setQueryData<AdminSsoCatalog>(["admin-sso-catalog", 1], current => current ? {
+        ...current,
+        providers: current.providers.map(item => item.alias === updated.alias ? updated : item),
+      } : current);
       if (revision === editRevision.current && generation === toggleGeneration.current) {
-        setNotice(`${provider.display_name} was ${enabled ? "enabled" : "disabled"}.`);
+        setNotice(`${updated.display_name} was ${updated.enabled ? "enabled" : "disabled"}.`);
       }
+      void queryClient.invalidateQueries({ queryKey: ownershipQueryKey(updated.alias) });
       await catalogQuery.refetch();
     } catch (caught) {
       if (mounted.current && revision === editRevision.current && generation === toggleGeneration.current) {
@@ -338,8 +370,8 @@ function SsoProviderControl() {
   if (catalogQuery.isPending) {
     return <SsoProvidersLoading />;
   }
-  if (catalogQuery.isError || !catalog) {
-    return <Alert variant="destructive">SSO provider configuration could not be loaded.</Alert>;
+  if (!catalog) {
+    return <Alert variant="destructive">SSO provider configuration could not be loaded. <Button variant="outline" size="sm" loading={catalogQuery.isFetching} onClick={() => void catalogQuery.refetch()}>Retry providers</Button></Alert>;
   }
   if (catalog.control_mode === "delegated") {
     return (
@@ -355,7 +387,9 @@ function SsoProviderControl() {
   const selectedCapabilities = selectedProvider?.capabilities;
 
   return (
-    <div className="space-y-4" aria-labelledby="sso-providers-heading">
+    <div className="space-y-4" aria-labelledby="sso-providers-heading" aria-busy={catalogQuery.isFetching}>
+      {catalogQuery.isFetching && <p role="status" className="text-sm text-foreground-muted">Updating provider configuration…</p>}
+      {catalogQuery.isError && <Alert variant="warning">Could not update provider configuration. Previous settings are shown. Any completed change remains applied.<Button variant="outline" size="sm" loading={catalogQuery.isFetching} onClick={() => void catalogQuery.refetch()}>Retry providers</Button></Alert>}
       <div>
         <h2 id="sso-providers-heading" className="font-display text-xl font-semibold tracking-tight">
           SSO providers
@@ -375,39 +409,20 @@ function SsoProviderControl() {
           <PanelHeader label="Configured providers" count={catalog.providers.length} />
           <div className="divide-y divide-border">
             {catalog.providers.map((provider) => (
-              <div key={provider.alias} className="p-4">
-                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="font-medium">{provider.display_name}</p>
-                      {providerBadge(provider.state)}
-                    </div>
-                    <p className="coord mt-1">{provider.alias} · {provider.provider_type}</p>
-                    <p className="mt-2 break-all text-xs leading-5 text-foreground-muted">
-                      Redirect URI: {provider.redirect_uri}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 gap-2">
-                    <Button type="button" size="sm" variant="outline" onClick={() => editProvider(provider)}>
-                      Edit
-                    </Button>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant={provider.enabled ? "outline" : "default"}
-                      disabled={provider.state === "configuration_error" && !provider.enabled}
-                      loading={togglingAlias === provider.alias}
-                      onClick={() => toggleProvider(provider)}
-                    >
-                      {provider.enabled ? "Disable" : "Enable"}
-                    </Button>
-                  </div>
-                </div>
-              </div>
+              <ProviderRow
+                key={provider.alias}
+                provider={provider}
+                togglingAlias={togglingAlias}
+                onEdit={editProvider}
+                onToggle={toggleProvider}
+                onOwnershipChanged={(message) => { setError(""); setNotice(message); }}
+              />
             ))}
           </div>
         </Panel>
       )}
+
+      <SsoOperationRequests />
 
       <Panel inset={false} flush>
         <PanelHeader label="OIDC provider" />
@@ -483,6 +498,68 @@ function SsoProviderControl() {
           </div>
         </form>
       </Panel>
+    </div>
+  );
+}
+
+function ProviderRow({
+  provider,
+  togglingAlias,
+  onEdit,
+  onToggle,
+  onOwnershipChanged,
+}: {
+  provider: AdminSsoProvider;
+  togglingAlias: string | null;
+  onEdit: (provider: AdminSsoProvider) => void;
+  onToggle: (provider: AdminSsoProvider) => void;
+  onOwnershipChanged: (message: string) => void;
+}) {
+  const ownershipQuery = useProviderOwnership(provider.alias);
+  // Until ownership is known the ordinary controls stay; the server refuses
+  // ordinary writes to an owned provider either way.
+  const owned = ownershipQuery.data?.owner_id != null && !ownershipQuery.isError;
+  const toggle = (
+    <Button
+      type="button"
+      size="sm"
+      variant={provider.enabled ? "outline" : "default"}
+      disabled={togglingAlias !== null || (provider.state === "configuration_error" && !provider.enabled)}
+      loading={togglingAlias === provider.alias}
+      onClick={() => onToggle(provider)}
+    >
+      {provider.enabled ? "Disable" : "Enable"}
+    </Button>
+  );
+  return (
+    <div className="p-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="font-medium">{provider.display_name}</p>
+            {providerBadge(provider.state)}
+          </div>
+          <p className="coord mt-1">{provider.alias} · {provider.provider_type}</p>
+          <p className="mt-2 break-all text-xs leading-5 text-foreground-muted">
+            Redirect URI: {provider.redirect_uri}
+          </p>
+          <ProviderOwnershipDetails alias={provider.alias} query={ownershipQuery} onChanged={onOwnershipChanged} />
+        </div>
+        {owned ? (
+          <div className="flex shrink-0 flex-col gap-2 sm:items-end">
+            <Badge variant="info">Managed by an external owner</Badge>
+            {/* A human emergency disable of an owned provider stays available. */}
+            {provider.enabled && toggle}
+          </div>
+        ) : (
+          <div className="flex shrink-0 gap-2">
+            <Button type="button" size="sm" variant="outline" onClick={() => onEdit(provider)}>
+              Edit
+            </Button>
+            {toggle}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

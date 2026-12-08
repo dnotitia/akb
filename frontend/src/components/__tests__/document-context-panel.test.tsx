@@ -1,202 +1,106 @@
-import { useState } from "react";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { useRef, useState } from "react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { DocumentContextPanel } from "../document-context-panel";
+import { DocumentContextPanel, type DocumentContextView } from "../document-context-panel";
 import { Dialog, DialogContent, DialogTitle } from "../ui/dialog";
 
-const contextLabels = ["Document info", "Table of contents", "Relations", "Version history"];
+afterEach(cleanup);
 
-function ContextHarness() {
+function Harness({ initialView = "info" }: { initialView?: DocumentContextView }) {
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<"info" | "outline" | "relations" | "history">("info");
-  const [actions, setActions] = useState(0);
+  const [view, setView] = useState<DocumentContextView>(initialView);
   const [editing, setEditing] = useState(false);
-  return <div data-testid="reader-layout">
-    <main id="document-reading-canvas"><h2 id="article-heading">Article heading</h2><button type="button" onClick={() => setActions(n => n + 1)}>Article action</button><output aria-label="Actions performed">{actions}</output></main>
-    <DocumentContextPanel open={open} onOpenChange={setOpen} view={view} onViewChange={setView}>
-      <p>{view} content</p>
-      <button type="button" onClick={() => setEditing(true)}>Edit properties</button>
-      {view === "outline" && <a href="#article-heading">Jump to article heading</a>}
-    </DocumentContextPanel>
-    <Dialog open={editing} onOpenChange={setEditing}>
-      <DialogContent aria-describedby={undefined}>
-        <DialogTitle>Edit details</DialogTitle>
-        <input aria-label="Summary" />
-      </DialogContent>
-    </Dialog>
-  </div>;
+  const trigger = useRef<HTMLButtonElement>(null);
+  return <>
+    <button ref={trigger} onClick={() => setOpen(true)}>Open details</button>
+    <button>Article action</button>
+    <DocumentContextPanel id="document-info" open={open} onOpenChange={setOpen} view={view} onViewChange={setView} triggerRef={trigger}
+      info={<><p>Document properties content</p><button onClick={() => setEditing(true)}>Edit properties</button></>}
+      history={<p>Version history content</p>} relations={<p>Connection management content</p>} />
+    <Dialog open={editing} onOpenChange={setEditing}><DialogContent aria-describedby={undefined}><DialogTitle>Edit properties</DialogTitle><input aria-label="Summary" /></DialogContent></Dialog>
+  </>;
 }
 
-function measureReader(initialWidth: number) {
-  let width = initialWidth;
-  let resize = () => {};
-  const originalBounds = HTMLElement.prototype.getBoundingClientRect;
-  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-    if (this.dataset.testid !== "reader-layout") return originalBounds.call(this);
-    return { width, height: 800, x: 0, y: 0, top: 0, bottom: 800, left: 0, right: width, toJSON: () => ({}) };
-  });
-  vi.stubGlobal("ResizeObserver", class {
-    callback: () => void;
-    constructor(callback: () => void) { this.callback = callback; }
-    observe(element: HTMLElement) { if (element.dataset.testid === "reader-layout") resize = this.callback; }
-    unobserve() {}
-    disconnect() {}
-  });
-  return (nextWidth: number) => act(() => { width = nextWidth; resize(); });
-}
-
-afterEach(() => {
-  cleanup();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-});
-
-describe("DocumentContextPanel", () => {
-  it("switches floating views from one permanent edge group and toggles the active view closed", async () => {
-    const user = userEvent.setup();
-    measureReader(1088);
-    render(<ContextHarness />);
-    const edge = screen.getByRole("group", { name: "Document context" });
-    expect(within(edge).getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual(contextLabels);
-    for (const button of within(edge).getAllByRole("button")) {
-      expect(button).toHaveAttribute("aria-expanded", "false");
-      expect(button.querySelector("svg")).toHaveAttribute("aria-hidden", "true");
-    }
-    const info = within(edge).getByRole("button", { name: "Document info" });
-    await user.click(info);
-    const panel = screen.getByRole("complementary", { name: "Document info" });
-    expect(panel).toHaveAttribute("data-mode", "floating");
-    expect(panel.parentElement).toBe(screen.getByTestId("reader-layout"));
-    expect(info).toHaveAttribute("aria-controls", panel.id);
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("group", { name: "Document context" })).toHaveLength(1);
-    expect(within(panel).getByRole("button", { name: "Close document panel" })).toHaveFocus();
-
-    const relations = within(edge).getByRole("button", { name: "Relations" });
-    await user.click(relations);
-    expect(screen.getByRole("complementary", { name: "Relations" })).toHaveTextContent("relations content");
-    expect(relations).toHaveAttribute("aria-expanded", "true");
-    expect(info).toHaveAttribute("aria-expanded", "false");
-    await user.click(relations);
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
-    await waitFor(() => expect(relations).toHaveFocus());
-    expect(relations).toHaveAttribute("aria-expanded", "false");
+describe("document information", () => {
+  it("separates Properties and History without mixing reading navigation or connections into Details", async () => {
+    const user = userEvent.setup(); render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Open details" });
+    await user.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "Details" });
+    expect(within(dialog).getByRole("tab", { name: "Properties" })).toHaveFocus();
+    expect(within(dialog).getByText("Document properties content")).toBeVisible();
+    expect(screen.queryByText("Version history content")).not.toBeInTheDocument();
+    expect(screen.queryByText("Connection management content")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("On this page")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("tab", { name: "Version history" }));
+    expect(within(dialog).getByText("Version history content")).toBeVisible();
+    expect(screen.queryByText("Document properties content")).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Close details" }));
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
-  it.each([600, 1200])("keeps the outline and its focus available for repeated navigation at %ipx", async width => {
-    const user = userEvent.setup();
-    measureReader(width);
-    render(<ContextHarness />);
-    const originalUrl = window.location.href;
-    const originalHistory = window.history.state;
-    await user.click(screen.getByRole("button", { name: "Table of contents" }));
-    const panel = screen.getByRole(width >= 768 ? "complementary" : "dialog", { name: "On this page" });
-    const link = within(panel).getByRole("link", { name: "Jump to article heading" });
-    await user.click(link);
-    expect(panel).toBeInTheDocument();
-    expect(link).toHaveFocus();
+  it("supports manual keyboard activation of information tabs", async () => {
+    const user = userEvent.setup(); render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Open details" }));
+    await user.keyboard("{ArrowRight}");
+    const history = screen.getByRole("tab", { name: "Version history" });
+    expect(history).toHaveFocus(); expect(history).toHaveAttribute("aria-selected", "false");
     await user.keyboard("{Enter}");
-    expect(panel).toBeInTheDocument();
-    expect(link).toHaveFocus();
-    expect(window.location.href).toBe(originalUrl);
-    expect(window.history.state).toEqual(originalHistory);
+    expect(history).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByText("Version history content")).toBeVisible();
+  });
+
+  it("closes Details before its enclosing document preview on Escape", async () => {
+    const user = userEvent.setup(); const closePreview = vi.fn();
+    render(<Dialog open><DialogContent aria-describedby={undefined} onEscapeKeyDown={event => { event.preventDefault(); closePreview(); }}><DialogTitle>Document preview</DialogTitle><Harness /></DialogContent></Dialog>);
+    await user.click(screen.getByRole("button", { name: "Open details" }));
     await user.keyboard("{Escape}");
-    expect(panel).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Table of contents" })).toHaveFocus());
+    expect(screen.queryByRole("dialog", { name: "Details" })).not.toBeInTheDocument();
+    expect(closePreview).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Document preview" })).toBeVisible();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Open details" })).toHaveFocus());
+    await user.keyboard("{Escape}"); expect(closePreview).toHaveBeenCalledOnce();
   });
 
-  it("dismisses on outside click without swallowing the article action or stealing its focus", async () => {
-    const user = userEvent.setup();
-    measureReader(1200);
-    render(<ContextHarness />);
-    const history = screen.getByRole("button", { name: "Version history" });
-    await user.click(history);
-    await user.click(screen.getByRole("button", { name: "Article action" }));
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
-    expect(screen.getByLabelText("Actions performed")).toHaveTextContent("1");
-    expect(screen.getByRole("button", { name: "Article action" })).toHaveFocus();
-    await user.click(history);
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
-    await waitFor(() => expect(history).toHaveFocus());
-  });
-
-  it("dismisses when keyboard focus leaves for the article without trapping or resetting focus", async () => {
-    const user = userEvent.setup();
-    measureReader(1200);
-    render(<ContextHarness />);
-    const info = screen.getByRole("button", { name: "Document info" });
-    await user.click(info);
-    const panel = screen.getByRole("complementary", { name: "Document info" });
-    const close = within(panel).getByRole("button", { name: "Close document panel" });
-    expect(close).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(screen.getByRole("button", { name: "Article action" })).toHaveFocus();
-    expect(panel).not.toBeInTheDocument();
-  });
-
-  it("keeps the inspector and a sibling properties dialog open while its draft is edited", async () => {
-    const user = userEvent.setup();
-    measureReader(1200);
-    render(<ContextHarness />);
-    await user.click(screen.getByRole("button", { name: "Document info" }));
-    const panel = screen.getByRole("complementary", { name: "Document info" });
-    const edit = within(panel).getByRole("button", { name: "Edit properties" });
+  it("keeps a supporting editor mounted and restores its opener across viewport changes", async () => {
+    const user = userEvent.setup(); render(<Harness />);
+    await user.click(screen.getByRole("button", { name: "Open details" }));
+    const edit = screen.getByRole("button", { name: "Edit properties" });
     await user.click(edit);
-    await user.type(screen.getByRole("textbox", { name: "Summary" }), "Unsaved summary");
-    expect(panel).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Summary" })).toHaveValue("Unsaved summary");
+    const input = screen.getByRole("textbox", { name: "Summary" });
+    await user.type(input, "Preserved draft");
+    fireEvent(window, new Event("resize"));
+    expect(screen.getByRole("textbox", { name: "Summary" })).toBe(input);
+    expect(input).toHaveValue("Preserved draft");
     await user.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog", { name: "Edit details" })).not.toBeInTheDocument();
-    expect(panel).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Details" })).toBeVisible();
+    await waitFor(() => expect(edit).toHaveFocus());
   });
 
-  it("uses its own context controls in an overlay and returns focus to the selected edge trigger", async () => {
-    const user = userEvent.setup();
-    measureReader(600);
-    render(<ContextHarness />);
-    const edge = screen.getByRole("group", { name: "Document context" });
-    const info = within(edge).getByRole("button", { name: "Document info" });
-    const history = within(edge).getByRole("button", { name: "Version history" });
-    await user.click(info);
-    const panel = screen.getByRole("dialog", { name: "Document info" });
-    expect(panel).toHaveAttribute("data-mode", "overlay");
-    expect(panel).toHaveAttribute("aria-modal", "true");
-    expect(screen.getByTestId("reader-layout")).not.toContainElement(panel);
-    expect(screen.queryByRole("button", { name: "Article action" })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("group", { name: "Document context" })).toHaveLength(1);
-    expect(within(panel).getAllByRole("button").map(button => button.getAttribute("aria-label")))
-      .toEqual(["Close document panel", ...contextLabels, null]);
-    expect(within(panel).getByRole("button", { name: "Close document panel" })).toHaveFocus();
-    await user.tab({ shift: true });
-    expect(within(panel).getByRole("button", { name: "Edit properties" })).toHaveFocus();
-    await user.tab();
-    expect(within(panel).getByRole("button", { name: "Close document panel" })).toHaveFocus();
-
-    await user.click(within(panel).getByRole("button", { name: "Version history" }));
-    expect(screen.getByRole("dialog", { name: "Version history" })).toHaveTextContent("history content");
-    await user.keyboard("{Escape}");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await waitFor(() => expect(history).toHaveFocus());
-    await user.click(info);
-    await user.click(screen.getByRole("button", { name: "Close document panel" }));
-    await waitFor(() => expect(info).toHaveFocus());
+  it("opens connection management as its own surface without document-information tabs", async () => {
+    const user = userEvent.setup(); render(<Harness initialView="relations" />);
+    await user.click(screen.getByRole("button", { name: "Open details" }));
+    const dialog = screen.getByRole("dialog", { name: "Connections" });
+    expect(within(dialog).getByText("Connection management content")).toBeVisible();
+    expect(within(dialog).queryByRole("tablist")).not.toBeInTheDocument();
+    expect(screen.queryByText("Document properties content")).not.toBeInTheDocument();
   });
 
-  it("chooses the mode from the measured reader width as the container changes", async () => {
-    const user = userEvent.setup();
-    vi.stubGlobal("innerWidth", 2560);
-    const resizeReader = measureReader(600);
-    render(<ContextHarness />);
-    await user.click(screen.getByRole("button", { name: "Table of contents" }));
-    expect(screen.getByRole("dialog", { name: "On this page" })).toHaveAttribute("data-mode", "overlay");
-    resizeReader(1200);
-    expect(await screen.findByRole("complementary", { name: "On this page" })).toHaveAttribute("data-mode", "floating");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Article action" })).toBeVisible();
-    resizeReader(600);
-    expect(await screen.findByRole("dialog", { name: "On this page" })).toHaveAttribute("data-mode", "overlay");
-    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+  it("waits for the requested history control before restoring comparison focus", async () => {
+    const user = userEvent.setup(); const finished = vi.fn();
+    function HistoryHarness() {
+      const opener = useRef<HTMLButtonElement>(null); const target = useRef<HTMLButtonElement>(null);
+      const [ready, setReady] = useState(false);
+      return <><button ref={opener}>Details opener</button><DocumentContextPanel open onOpenChange={() => {}} view="history" onViewChange={() => {}} triggerRef={opener} info={null} relations={null}
+        focusTargetRef={target} onFocusTarget={finished} history={ready ? <button ref={target}>Compare selected revision</button> : <button onClick={() => setReady(true)}>Finish loading history</button>} /></>;
+    }
+    render(<HistoryHarness />);
+    expect(finished).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Finish loading history" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Compare selected revision" })).toHaveFocus();
+      expect(finished).toHaveBeenCalledOnce();
+    });
   });
 });

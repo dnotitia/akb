@@ -37,28 +37,13 @@ from e2e_runtime import (  # noqa: E402
     terminate_process,
 )
 import e2e_runtime  # noqa: E402
-from e2e_gate_observability import (  # noqa: E402
-    EVENT_PREFIX,
-    emit_gate_event,
-    shell_exit_code,
-    signal_from_returncode,
-)
-import e2e_suite_runner  # noqa: E402
-from e2e_suite_runner import (  # noqa: E402
-    CURATED_SUITES,
-    DEFERRED_SUITE_GROUPS,
-    DeferredSuiteGroup,
-    SuiteResult,
-    parse_assertion_summary,
-    validate_suite_manifest,
-)
+from e2e_gate_observability import EVENT_PREFIX, emit_gate_event  # noqa: E402
 from fixture_control import create_app  # noqa: E402
 
 
 COMPOSE_FILE = CI_DIR / "dependency-compose.yaml"
 BOOTSTRAP = CI_DIR / "ubuntu_e2e_bootstrap.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "e2e.yml"
-LOCAL_CANONICAL_RUNNER = REPO_ROOT / "scripts" / "run_canonical_e2e.sh"
 
 
 def test_stdio_sample_image_fixture_is_a_small_decodable_png() -> None:
@@ -69,6 +54,23 @@ def test_stdio_sample_image_fixture_is_a_small_decodable_png() -> None:
         assert image.format == "PNG"
         image.load()
         assert image.size == (400, 400)
+
+
+@pytest.mark.asyncio
+async def test_stdio_probe_reads_a_catalog_larger_than_64_kib(tmp_path: Path) -> None:
+    runtime = E2ERuntime(make_config(tmp_path))
+    runtime.config.logs_dir.mkdir(parents=True)
+    # Use the actual subprocess pipe and JSON line reader used by tools/list.
+    child = (
+        "import json; tools = [{'name': 'akb_put', 'description': 'x' * 70000}]; "
+        "print(json.dumps({'jsonrpc': '2.0', 'id': 2, 'result': {'tools': tools}}))"
+    )
+    await runtime._spawn_interactive_process("stdio", [sys.executable, "-c", child], "stdio.log", environment={})
+    try:
+        response = await runtime._stdio_response(2)
+        assert len(response["result"]["tools"][0]["description"]) == 70000
+    finally:
+        await runtime._stop_named_process("stdio")
 
 
 def test_authorization_fixture_vault_repository_is_initialized_idempotently(tmp_path: Path) -> None:
@@ -253,7 +255,8 @@ def test_frontend_owns_package_script_and_toolchain_contract():
     package = json.loads((REPO_ROOT / "frontend" / "package.json").read_text())
 
     assert package["packageManager"] == "pnpm@11.21.0"
-    assert package["engines"]["node"] == "22.19.0"
+    assert package["engines"]["node"] == "22.23.4"
+    assert (REPO_ROOT / ".nvmrc").read_text().strip() == package["engines"]["node"]
     assert package["scripts"]["dev"] == "vite"
 
 
@@ -264,7 +267,6 @@ def test_runtime_assets_live_in_repository_common_layer():
     for name in (
         "e2e_runtime.py",
         "e2e_backend.py",
-        "e2e_suite_runner.py",
         "fixture_control.py",
         "oidc_fixture.py",
         "embed_stub.py",
@@ -456,6 +458,12 @@ def test_member_installation_discovery_declares_http_contract_and_fixture_contro
         "path": f"/api/v1/apps/{app_id}/installations/{vault_id}/active",
         "app_id": app_id,
         "vault_id": vault_id,
+    }
+    assert discovery["member_installation_vaults"] == {
+        "service": "app",
+        "method": "GET",
+        "path": f"/api/v1/apps/{app_id}/installations/active/vaults",
+        "app_id": app_id,
     }
     assert discovery["controls"]["member_installation_state"] == {
         "service": "fixture",
@@ -761,7 +769,7 @@ async def test_member_installation_unavailable_fault_is_bounded_and_reversible(
         app_installation_service, "check_vault_access", allow_owner_access
     )
 
-    before = await app_installation_service.get_member_installation_active_status(
+    before = await app_installation_service.get_installation_active_status(
         app_id, vault_id, user=user, correlation_id="before-fault"
     )
 
@@ -775,13 +783,13 @@ async def test_member_installation_unavailable_fault_is_bounded_and_reversible(
         "fault_injection", "status_active", True, "member_installation_unavailable"
     )
     with pytest.raises(AKBError) as unavailable:
-        await app_installation_service.get_member_installation_active_status(
+        await app_installation_service.get_installation_active_status(
             app_id, vault_id, user=user, correlation_id="during-fault"
         )
     disabled = await runtime.fixture_control(
         "fault_injection", "status_active", False, "member_installation_unavailable"
     )
-    after = await app_installation_service.get_member_installation_active_status(
+    after = await app_installation_service.get_installation_active_status(
         app_id, vault_id, user=user, correlation_id="after-fault"
     )
     other_scenario = E2ERuntime(make_config(tmp_path / "other"))
@@ -1089,14 +1097,10 @@ def test_legacy_noop_release_fixture_has_fresh_and_exact_source_plans():
 def test_suite_sql_uses_compose_psql_by_default_and_preserves_override(tmp_path, monkeypatch):
     runtime = E2ERuntime(make_config(tmp_path))
     assert runtime._child_environment()["PYTHONFAULTHANDLER"] == "1"
-    monkeypatch.delenv("AKB_PG_EXEC", raising=False)
     child_env = runtime._child_environment()
-    assert child_env["AKB_PG_EXEC"].endswith("exec -T postgres")
     assert child_env["AKB_E2E_POSTGRES_PORT"] == "15432"
     assert child_env["AKB_E2E_MINIO_PORT"] == "9000"
 
-    monkeypatch.setenv("AKB_PG_EXEC", "custom-pg-command")
-    assert runtime._child_environment()["AKB_PG_EXEC"] == "custom-pg-command"
 
 
 def test_runtime_uses_selected_dependency_ports_consistently(tmp_path):
@@ -1154,162 +1158,65 @@ def test_runtime_configures_local_auth_mode_keys_and_distinct_app_token_secret(t
     assert secret_config["app_token_secret"] != secret_config["system_hmac_secret"]
 
 
-def test_suite_summary_uses_last_complete_line_and_fails_closed():
-    output = "Results: 1 passed, 0 failed\nnoise\nResults: 3 passed, 1 failed\n"
-    assert parse_assertion_summary(output) == (3, 1, "Results: 3 passed, 1 failed")
-    assert parse_assertion_summary("Results: 5 passed") is None
-    assert SuiteResult("suite.sh", 0, 0, 0, None, "").gate_failed
-    assert SuiteResult("suite.sh", 0, 2, 0, "Results: 2 passed, 0 failed", "").gate_failed is False
-    assert SuiteResult("suite.sh", -4, 0, 0, None, "").signal == 4
-    assert len(CURATED_SUITES) == 23
-
-
-def test_shell_e2e_manifest_classifies_every_suite_exactly_once():
-    assert validate_suite_manifest(REPO_ROOT) == ()
-    discovered = {
-        path.name for path in (REPO_ROOT / "backend" / "tests").glob("*_e2e.sh")
-    }
-    deferred = {
-        suite for group in DEFERRED_SUITE_GROUPS for suite in group.suites
-    }
-    assert discovered == set(CURATED_SUITES) | deferred
-    assert set(CURATED_SUITES).isdisjoint(deferred)
-
-
-def test_shell_e2e_manifest_reports_unclassified_overlap_and_missing(
-    tmp_path, monkeypatch
-):
-    tests_dir = tmp_path / "backend" / "tests"
-    tests_dir.mkdir(parents=True)
-    for name in ("test_run_e2e.sh", "test_defer_e2e.sh", "test_new_e2e.sh"):
-        (tests_dir / name).touch()
-
-    monkeypatch.setattr(
-        e2e_suite_runner,
-        "CURATED_SUITES",
-        ("test_run_e2e.sh", "test_overlap_e2e.sh"),
-    )
-    monkeypatch.setattr(
-        e2e_suite_runner,
-        "DEFERRED_SUITE_GROUPS",
-        (
-            DeferredSuiteGroup(
-                reason="fixture",
-                suites=("test_defer_e2e.sh", "test_overlap_e2e.sh"),
-            ),
-        ),
-    )
-
-    errors = validate_suite_manifest(tmp_path)
-    assert any(
-        "unclassified E2E suites" in error and "test_new_e2e.sh" in error
-        for error in errors
-    )
-    assert any(
-        "both curated and deferred" in error and "test_overlap_e2e.sh" in error
-        for error in errors
-    )
-    assert any(
-        "without a matching suite file" in error and "test_overlap_e2e.sh" in error
-        for error in errors
-    )
-
-
-def test_gate_events_are_safe_and_shell_signal_aware(capsys):
-    emit_gate_event(
-        {
-            "event": "suite_complete",
-            "process": "suite_runner",
-            "suite": "test_publications_e2e.sh",
-            "returncode": -4,
-            "passed": 0,
-            "failed": 0,
-            "summary": None,
-            "signal": 4,
-        }
-    )
+def test_gate_events_leave_stdout_available_for_the_descriptor(capsys):
+    emit_gate_event({"event": "gate_start", "process": "supervisor", "suite": "mcp"})
 
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err.startswith(EVENT_PREFIX)
-    stderr_event = json.loads(captured.err[len(EVENT_PREFIX) :])
-    assert stderr_event["suite"] == "test_publications_e2e.sh"
-    assert stderr_event["signal"] == 4
-    assert signal_from_returncode(-4) == 4
-    assert shell_exit_code(-4) == 132
-    assert "external-password-value" not in captured.err
-
-
-def test_suite_runner_emits_suite_and_gate_events(monkeypatch, capsys):
-    monkeypatch.setattr(e2e_suite_runner, "CURATED_SUITES", ("test_fake.sh",))
-    monkeypatch.setattr(e2e_suite_runner, "check_suite_manifest", lambda _repo_root: 0)
-    monkeypatch.setattr(
-        e2e_suite_runner,
-        "run_suite",
-        lambda *_args, **_kwargs: SuiteResult(
-            "test_fake.sh", 0, 2, 0, "Results: 2 passed, 0 failed", ""
-        ),
-    )
-    assert e2e_suite_runner.run_curated(REPO_ROOT) == 0
-
-    events = [
-        json.loads(line[len(EVENT_PREFIX) :])
-        for line in capsys.readouterr().err.splitlines()
-        if line.startswith(EVENT_PREFIX)
-    ]
-    assert [event["event"] for event in events] == [
-        "suite_start",
-        "suite_complete",
-        "gate_complete",
-    ]
-    assert events[1]["suite"] == "test_fake.sh"
-    assert events[1]["summary"] == "Results: 2 passed, 0 failed"
-    assert events[2]["passed"] == 2
+    event = json.loads(captured.err[len(EVENT_PREFIX):])
+    assert event["suite"] == "mcp"
 
 
 @pytest.mark.asyncio
-async def test_gate_child_stdout_is_private_and_stderr_is_inherited(tmp_path, capfd, monkeypatch):
+@pytest.mark.parametrize(("suite", "methods"), [
+    ("backend", ("_run_backend_gate",)),
+    ("mcp", ("_run_mcp_gate",)),
+    ("frontend", ("_run_frontend_smoke",)),
+    ("runtime", ("_run_backend_gate", "_run_mcp_gate")),
+])
+async def test_gate_runs_the_selected_suite(tmp_path, monkeypatch, suite, methods):
+    runtime = E2ERuntime(dataclasses.replace(make_config(tmp_path, mode="gate"), suite=suite))
+    called = []
+
+    def record(method):
+        async def run():
+            called.append(method)
+        return run
+
     monkeypatch.setenv(SOURCE_REVISION_ENV, "d" * 40)
-    checkout = tmp_path / "checkout"
-    suite_path = checkout / "scripts" / "ci" / "e2e_suite_runner.py"
-    suite_path.parent.mkdir(parents=True)
-    suite_path.write_text(
-        "import sys\n"
-        "print('credential-looking suite output')\n"
-        "print('AKB_E2E_GATE {\"event\":\"suite_complete\","
-        "\"suite\":\"test_fake.sh\",\"returncode\":132}', file=sys.stderr)\n",
-        encoding="utf-8",
-    )
-    mcp_pytest_path = checkout / "backend" / "tests" / "mcp_e2e"
-    mcp_pytest_path.mkdir(parents=True)
-    (mcp_pytest_path / "conftest.py").write_text(
-        "def pytest_addoption(parser):\n"
-        "    parser.addoption('--runtime-descriptor')\n",
-        encoding="utf-8",
-    )
-    (mcp_pytest_path / "test_fake.py").write_text(
-        "def test_fake():\n"
-        "    pass\n",
-        encoding="utf-8",
-    )
-    config = RuntimeConfig(
-        checkout=checkout,
-        runtime_root=tmp_path / "runtime",
-        mode="gate",
-        compose_file=COMPOSE_FILE,
-        compose_project="akb-e2e-io-unit",
-    )
-    prepare_private_runtime_root(config.runtime_root)
-    runtime = E2ERuntime(config)
-
+    for method in ("_run_backend_gate", "_run_mcp_gate", "_run_frontend_smoke"):
+        monkeypatch.setattr(runtime, method, record(method))
     assert await runtime._run_gate() == 0
+    assert called == list(methods)
 
-    captured = capfd.readouterr()
-    gate_log = (config.logs_dir / "gate.log").read_text(encoding="utf-8")
-    assert "credential-looking suite output" in gate_log
-    assert "credential-looking suite output" not in captured.err
-    assert '"event":"suite_complete"' in captured.err
-    assert '"returncode":132' in captured.err
+
+@pytest.mark.asyncio
+async def test_gate_stop_terminates_child_and_keeps_its_output_private(tmp_path, capfd, monkeypatch):
+    runtime = E2ERuntime(make_config(tmp_path, mode="gate"))
+    log_path = runtime.config.logs_dir / "stopped-gate.log"
+
+    async def run():
+        return await runtime._run_logged_command(
+            [sys.executable, "-c", "import time; print('private test output', flush=True); time.sleep(60)"],
+            log_path=log_path,
+        )
+
+    monkeypatch.setattr(runtime, "_run_gate", run)
+    gate = asyncio.create_task(runtime._run_gate_until_stopped())
+    try:
+        async with asyncio.timeout(5):
+            while not log_path.exists() or not log_path.read_text():
+                await asyncio.sleep(0.01)
+        runtime.request_stop()
+        assert await asyncio.wait_for(gate, 5) == 130
+    finally:
+        gate.cancel()
+        await asyncio.gather(gate, return_exceptions=True)
+
+    assert not runtime._active_commands
+    assert "private test output" in log_path.read_text()
+    assert "private test output" not in capfd.readouterr().out
 
 
 @pytest.mark.asyncio
@@ -1845,9 +1752,9 @@ def test_compose_and_hosted_workflow_preserve_the_live_topology():
     postgres = compose["services"]["postgres"]
     assert "image" not in postgres, postgres
     assert (CI_DIR / postgres["build"]["context"]).resolve() == (CI_DIR.parents[1] / "deploy/postgres").resolve()
-    # The IBM mirror keeps the upstream artifact pinned by digest.
+    # The public mirror keeps the upstream artifact pinned by digest.
     minio_image = compose["services"]["minio"]["image"]
-    assert minio_image.startswith("icr.io/fusion-open/minio/minio@sha256:"), minio_image
+    assert minio_image.startswith("docker.io/dappros/minio@sha256:"), minio_image
     assert "@sha256:" in minio_image, minio_image
     assert compose["services"]["postgres"]["ports"] == [
         "${AKB_E2E_POSTGRES_PORT:-15432}:5432"
@@ -1856,19 +1763,21 @@ def test_compose_and_hosted_workflow_preserve_the_live_topology():
         "${AKB_E2E_MINIO_PORT:-9000}:9000"
     ]
 
-    workflow = WORKFLOW.read_text()
-    assert "scripts/ci/e2e_runtime.py gate" in workflow
-    assert "--scenario empty" in workflow
-    assert "app-installation-lifecycle" in (CI_DIR / "e2e_runtime.py").read_text()
-    assert "uv sync --locked --extra dev --project backend" in workflow
-    assert "services:" not in workflow
-    for suite in CURATED_SUITES:
-        assert suite not in workflow
-    assert "akb-e2e-runtime-logs" in workflow
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"runtime-e2e", "frontend-e2e", "keycloak-theme"}
+    job = jobs["runtime-e2e"]
+    assert "services" not in job and "strategy" not in job
+    run = next(step["run"] for step in job["steps"] if step.get("name") == "Run HTTP and MCP on the same AKB runtime")
+    assert "scripts/ci/e2e_runtime.py gate" in run
+    assert "--suite runtime --profile transport-oidc" in run
 
-    local_runner = LOCAL_CANONICAL_RUNNER.read_text()
-    assert "scripts/ci/e2e_suite_runner.py" in local_runner
-    assert "SUITES=(" not in local_runner
+    frontend = jobs["frontend-e2e"]
+    assert frontend["strategy"]["matrix"]["shard"] == [1, 2, 3]
+    steps = {step["id"]: step for step in frontend["steps"] if "id" in step}
+    assert "matrix.shard == 2" in steps["live-python"]["if"]
+    assert "--suite frontend --profile tool-only" in steps["live-browser"]["run"]
+
 
 def test_ubuntu_bootstrap_is_bash_safe_and_keeps_descriptor_stdout_clean():
     result = subprocess.run(["bash", "-n", str(BOOTSTRAP)], check=False)
@@ -1890,7 +1799,12 @@ def test_ubuntu_bootstrap_is_bash_safe_and_keeps_descriptor_stdout_clean():
     assert "pnpm install --frozen-lockfile" in text
     assert "FRONTEND_PACKAGE_MANAGER" in text
     assert "FRONTEND_NODE_VERSION" in text
-    assert '"node@$FRONTEND_NODE_VERSION" "pnpm@$FRONTEND_PNPM_VERSION"' in text
+    assert '"node@$FRONTEND_NODE_VERSION"' in text
+    assert '"pnpm@$FRONTEND_PNPM_VERSION"' in text
+    # The stdio-only path must install and verify the same patched runtime.
+    frontend_branch = text.index('if [ "$WITH_FRONTEND" -eq 1 ]; then')
+    assert text.index('"node@$FRONTEND_NODE_VERSION"') < frontend_branch
+    assert text.index('[ "$NODE_VERSION" = "v$FRONTEND_NODE_VERSION" ]') < frontend_branch
     assert "command -v pnpm" in text
     assert 'apt-get install -y nodejs npm' in text
     assert 'command -v node' in text
@@ -2471,6 +2385,68 @@ def _fixture_hash_spy(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_control_plane_seeds_login_capable_non_admin_fixture_owner(tmp_path, monkeypatch):
+    runtime = E2ERuntime(dataclasses.replace(make_config(tmp_path), scenario="app-control-plane"))
+    owner_id = uuid.uuid4()
+    runtime._fixture_catalog = {
+        "status": "ready",
+        "scenario": "app-control-plane",
+        "namespace": "fixture-control",
+        "actors": {"target_owner": {"id": str(owner_id), "role": "owner"}},
+        "apps": {"target": {"id": str(uuid.uuid4())}},
+    }
+    inserts = []
+    user_ids = {}
+
+    class Connection:
+        async def fetchval(self, query, *args):
+            inserts.append((" ".join(query.split()), args))
+            return user_ids.setdefault(args[1], args[0])
+
+    async def insert_vault(_connection, *, namespace, label, **_kwargs):
+        return uuid.uuid4(), f"{namespace}-vault-{label}"
+
+    async def insert_release(_connection, *, app_id, version):
+        return uuid.uuid4()
+
+    async def insert_installation(_connection, **_kwargs):
+        return uuid.uuid4()
+
+    monkeypatch.setattr(runtime, "_insert_fixture_vault", insert_vault)
+    monkeypatch.setattr(runtime, "_insert_fixture_release", insert_release)
+    monkeypatch.setattr(runtime, "_insert_fixture_installation", insert_installation)
+    monkeypatch.setattr(runtime, "_publish_installation_lifecycle_commands", lambda **_kwargs: None)
+
+    connection = Connection()
+    await runtime._seed_control_plane_installation_lifecycle(
+        connection,
+        password_hash="fixture-password-hash",  # pragma: allowlist secret
+        system_admin_id=uuid.uuid4(),
+    )
+
+    owner_insert = next(item for item in inserts if item[1][1] == "fixture-owner")
+    assert "is_admin" in owner_insert[0]
+    assert "FALSE" in owner_insert[0]
+    assert "ON CONFLICT (username) DO UPDATE" in owner_insert[0]
+    assert "RETURNING id" in owner_insert[0]
+    assert owner_insert[1][3] == "fixture-password-hash"
+    assert runtime._fixture_catalog["actors"]["fixture_owner"] == {
+        "id": str(owner_insert[1][0]),
+        "username": "fixture-owner",
+        "role": "fixture_owner",
+        "is_admin": False,
+    }
+    first_owner_id = runtime._fixture_catalog["actors"]["fixture_owner"]["id"]
+    await runtime._seed_control_plane_installation_lifecycle(
+        connection,
+        password_hash="fixture-password-hash",  # pragma: allowlist secret
+        system_admin_id=uuid.uuid4(),
+    )
+    assert runtime._fixture_catalog["actors"]["fixture_owner"]["id"] == first_owner_id
+    assert len([item for item in inserts if item[1][1] == "fixture-owner"]) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scenario,expected_helpers", [
     ("empty", []),
     ("app-installation-lifecycle", ["_seed_app_installation_lifecycle"]),
@@ -2940,3 +2916,104 @@ async def test_supervisor_distinguishes_intentional_stop_from_unexpected_child_e
         await asyncio.gather(stop_backend, supervisor, return_exceptions=True)
         for process in processes.values():
             await original_terminate(process, grace_seconds=0.2)
+
+
+@pytest.mark.asyncio
+async def test_publication_phase_failure_prevents_later_gate_suites(tmp_path, monkeypatch):
+    runtime = E2ERuntime(dataclasses.replace(make_config(tmp_path, mode="gate"), suite="backend"))
+    monkeypatch.setenv(SOURCE_REVISION_ENV, "d" * 40)
+
+    async def fail():
+        raise AssertionError("replica assertion")
+
+    async def must_not_run(*args, **kwargs):
+        pytest.fail("later suites ran after the required replica phase failed")
+
+    monkeypatch.setattr(runtime, "_run_publication_budget_check", fail)
+    monkeypatch.setattr(runtime, "_run_logged_command", must_not_run)
+    with pytest.raises(e2e_runtime.ProductAssertionFailure, match="replica budget"):
+        await runtime._run_gate()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "assertion", "startup", "drain", "reset_during_replacement"])
+async def test_publication_replica_phase_owns_processes_and_fences_reset(tmp_path, monkeypatch, outcome):
+    import publication_budget_probe
+
+    runtime = _ready_runtime(tmp_path)
+    runtime._pat_value = "synthetic-fixture-pat"
+    primary = runtime._children["backend"]
+    calls, launches, completed = [], [], []
+
+    class Replica:
+        returncode = None
+
+        def __init__(self, pid):
+            self.pid = pid
+
+    async def spawn(name, argv, log_name, **kwargs):
+        assert runtime._reset_lock.locked()
+        assert name == "publication-replica"
+        assert kwargs["environment"] == {"AKB_PROCESS_ROLE": "api"}
+        assert kwargs["cwd"] == runtime.config.config_dir.parent
+        launch = {"id": argv[argv.index("--launch-id") + 1],
+                  "report": Path(argv[argv.index("--drain-report") + 1]),
+                  "port": argv[argv.index("--port") + 1]}
+        launches.append(launch)
+        runtime._children[name] = ManagedProcess(Replica(primary.process.pid + len(launches)))
+        calls.append("start")
+
+    async def ready(*args):
+        calls.append("ready")
+        if outcome == "startup":
+            raise ProvisioningFailure("replica startup failed")
+
+    async def drain(name, launch_id, report_path):
+        assert runtime._reset_lock.locked()
+        assert name == "publication-replica"
+        assert launch_id == launches[-1]["id"]
+        assert report_path == launches[-1]["report"]
+        calls.append("drain")
+        if outcome == "drain":
+            raise ProvisioningFailure("replica drain failed")
+        runtime._children.pop(name)
+        if outcome == "reset_during_replacement":
+            runtime.config = dataclasses.replace(runtime.config, storage_generation=1)
+        return {}
+
+    async def probe(origins, pat, *, replace_replica, hold_budget_lock):
+        assert len(origins) == len(set(origins)) == 2
+        assert pat == runtime._pat_value
+        assert runtime._reset_lock.locked()
+        if outcome == "assertion":
+            raise AssertionError("wrong budget")
+        evidence = await replace_replica()
+        assert evidence["before"]["pid"] != evidence["after"]["pid"]
+        assert evidence["before"]["launch_id"] != evidence["after"]["launch_id"]
+        assert evidence["storage_generation"] == 0
+        assert launches[0]["port"] == launches[1]["port"]
+        return {"replacement": evidence}
+
+    def emit(event):
+        assert "publication-replica" not in runtime._children, "success emitted before drain"
+        completed.append(event)
+
+    monkeypatch.setattr(runtime, "_spawn_host_process", spawn)
+    monkeypatch.setattr(runtime, "_wait_http", ready)
+    monkeypatch.setattr(runtime, "_drain_backend_process", drain)
+    monkeypatch.setattr(publication_budget_probe, "run_checks", probe)
+    monkeypatch.setattr(e2e_runtime, "emit_gate_event", emit)
+    if outcome == "success":
+        await runtime._run_publication_budget_check()
+        assert runtime._prepared and runtime._lifecycle_state == "ready"
+        assert calls == ["start", "ready", "drain", "start", "ready", "drain"]
+        assert completed[0]["event"] == "publication_budget_complete"
+        assert completed[0]["checks"] == 5
+    else:
+        with pytest.raises((AssertionError, ProvisioningFailure)):
+            await runtime._run_publication_budget_check()
+        assert not runtime._prepared and runtime._lifecycle_state == "failed"
+        assert completed == []
+    assert not runtime._reset_lock.locked()
+    assert runtime._children["backend"] is primary
+    assert ("publication-replica" in runtime._children) is (outcome == "drain")

@@ -319,11 +319,29 @@ class InstallationProjection(ControlPlaneModel):
 
 
 class InstallationActiveStatus(BaseModel):
-    """Minimal canonical active flag exposed to Vault members."""
+    """Whether the canonical installation is active."""
 
     model_config = ConfigDict(extra="forbid")
 
     active: StrictBool
+
+
+class MemberInstallationVault(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+    name: str
+    description: str | None
+    status: str
+    role: str
+    managed_by: str | None
+    created_at: datetime | None
+
+
+class MemberInstallationVaults(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vaults: list[MemberInstallationVault]
 
 
 class ObservedStateRequest(ControlPlaneRequest):
@@ -480,6 +498,7 @@ class LegacyAdoptionCreateRequest(ControlPlaneRequest):
 class LegacyAdoptionTargetProjection(ControlPlaneModel):
     target_id: uuid.UUID
     vault_id: uuid.UUID
+    vault_deleted: bool = False
     table_allowlist: list[str]
     included_tables: list[str] = Field(default_factory=list)
     excluded_tables: list[str] = Field(default_factory=list)
