@@ -2,6 +2,8 @@
  * Do not edit: change src/index.css and run `pnpm run theme:tokens`. */
 :root {
   --akb-color-graph-edge: #526675;
+  --akb-color-hop-4: #7aae8f;
+  --akb-color-hop-5: #a3c2ae;
   --akb-color-settings-preview-light: #f6f7f9;
   --akb-color-settings-preview-dark: #0b0f14;
   --akb-color-settings-preview-line: #dfe3e8;
@@ -171,6 +173,8 @@
   --akb-color-cat-4: #e3a13f;
   --akb-color-cat-5: #f0744a;
   --akb-color-cat-6: #9aa4af;
+  --akb-color-hop-4: #8fdcb4;
+  --akb-color-hop-5: #b9e3cb;
   --akb-color-recency-h: #da8063;
   --akb-color-recency-d: #c58c7c;
   --akb-color-recency-w: #af9896;
@@ -249,6 +253,8 @@
     --akb-color-cat-4: #e3a13f;
     --akb-color-cat-5: #f0744a;
     --akb-color-cat-6: #9aa4af;
+    --akb-color-hop-4: #8fdcb4;
+    --akb-color-hop-5: #b9e3cb;
     --akb-color-recency-h: #da8063;
     --akb-color-recency-d: #c58c7c;
     --akb-color-recency-w: #af9896;
