@@ -50,7 +50,13 @@ from app.services.document_idempotency import document_actor_options
 from app.services.grep_replace import DEFAULT_MAX_REPLACEMENTS
 from app.services.revision_backend import get_revision_backend
 from app.services.search_service import SearchService
-from app.services.kg_service import get_resource_relations, get_graph, get_provenance, link_resources, unlink_resources
+from app.services.kg_service import (
+    get_graph,
+    get_provenance,
+    get_resource_relations,
+    link_resources,
+    unlink_resources,
+)
 from app.services.uri_service import doc_uri, parse_uri, split_uri
 from app.services.access_service import (
     authorized_vault, authorized_vault_id, check_vault_access, check_vault_scope, grant_access,
@@ -1150,6 +1156,11 @@ async def _handle_graph(args: dict, uid: str, user: _MCPUser) -> dict:
         hops=args.get("hops", 2),
         limit=args.get("limit", 50),
         vault_id=access["vault_id"],
+        # Omitted or null = every edge. Anything else, an empty string
+        # included, is validated by the service rather than coerced.
+        edge_type=args.get("edge_type"),
+        # Omitted or null = `both`; validated by the service the same way.
+        direction=args.get("direction"),
     )
 
 
@@ -1169,6 +1180,11 @@ async def _handle_link(args: dict, uid: str, user: _MCPUser) -> dict:
         vault,
         args["source"], args["target"], args["relation"],
         created_by=user.username,
+        # An omitted or null `edge_type` is "not specified" and goes through as
+        # None: the service keeps an existing edge's strength and makes a new
+        # edge strong. Any other value — including an empty string — is
+        # validated there, never coerced to a default here.
+        edge_type=args.get("edge_type"),
     )
 
 

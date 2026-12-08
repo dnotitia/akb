@@ -2803,12 +2803,29 @@ export const grepDocs = (query: string, vaults?: string[] | string, limit = 20, 
 };
 
 // ── Graph ──
+// Connection strength, separate from the relation name and from `kind`: an
+// implicit edge is always weak; an explicit (akb_link) edge is strong unless it
+// was made weak. Optional on the wire types so an older server stays valid.
+export type EdgeType = "strong" | "weak";
 export interface GraphApiNode {
   uri: string;
+  // The node's title; a document the vault does not hold is named by its path.
   name?: string;
   resource_type?: string;
   degree?: number | null;
   depth?: number | null;
+  // What the server knows about the resource, set only when it resolves in the
+  // vault and optional so an older server stays valid. `title` is a document's
+  // title or a table's / file's name; `doc_type`, `tags` and `path` are
+  // documents only.
+  title?: string;
+  doc_type?: string;
+  tags?: string[];
+  path?: string;
+  // When the resource last changed: ISO 8601 in UTC to the second
+  // (`2026-10-20T13:08:25Z`). Absent when the server has no time for it (or is
+  // older than this field), so a time filter must decide what absent means.
+  updated_at?: string;
 }
 export interface GraphApiEdge {
   source: string;
@@ -2817,6 +2834,7 @@ export interface GraphApiEdge {
   // 'implicit' (parsed from doc body) vs 'explicit' (akb_link). Present on
   // overview + BFS responses; optional so legacy callers stay valid.
   kind?: "implicit" | "explicit";
+  edge_type?: EdgeType;
 }
 // Build the canonical URI from (vault, path) before calling REST so
 // every call site presents the unified shape to the backend.
@@ -2824,6 +2842,14 @@ export interface GraphApiEdge {
 // `/coll/<path>/doc/<basename>` form transparently.
 import { docUri as _docUri } from "@/lib/uri";
 
+// GET /graph. With `uri` it is the neighbourhood walk; the server then also says
+// whether `limit` cut it short. Without it, the vault overview shape applies
+// (see GraphOverviewResponse). Optional so an older server stays valid.
+export interface GraphNeighborsResponse {
+  nodes: GraphApiNode[];
+  edges: GraphApiEdge[];
+  truncated?: boolean;
+}
 export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50, edgeType?: "strong" | "weak", direction: "outward" | "both" = "outward") => {
   // Backend 0.3.0 renamed the graph traversal radius from `depth`
   // to `hops` to disambiguate it from `browse?depth` (collection-tree
@@ -2839,7 +2865,7 @@ export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50, 
   // A strong walk goes outward (outgoing edges, plus what was derived from a resource), like the map's own walk,
   // unless the caller asks for both ways (the links that point at a resource as well).
   if (docPath && edgeType) { p.set("edge_type", edgeType); if (edgeType === "strong" && direction === "outward") p.set("direction", "outward"); }
-  return api<{ nodes: GraphApiNode[]; edges: GraphApiEdge[] }>(`/graph?${p}`);
+  return api<GraphNeighborsResponse>(`/graph?${p}`);
 };
 
 // Whole-vault overview: the top-`topK` highest-degree nodes + induced edges,
@@ -2905,7 +2931,15 @@ export interface RelationRow {
   uri: string;          // the "other" side
   resource_type?: string;
   kind: "implicit" | "explicit";
+  edge_type?: EdgeType;
+  // The other side's title (its path when the vault does not hold it), plus the
+  // same optional fields as GraphApiNode.
   name?: string;
+  title?: string;
+  doc_type?: string;
+  tags?: string[];
+  path?: string;
+  updated_at?: string;
 }
 export const getRelations = (vault: string, docPath: string) => {
   // The relations endpoint accepts any typed resource URI. Document callers
