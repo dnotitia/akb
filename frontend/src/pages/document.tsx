@@ -1,6 +1,13 @@
+import { readWithAccessBoundary } from "@/lib/query-access-boundary";
+import { DocumentReadingWorkspace } from "@/components/document-reading-workspace";
+import { DocumentUnavailableState } from "@/components/document-unavailable-state";
+import { DocumentFindBar, DocumentReaderToolsActions } from "@/components/document-reader-tools";
 import { Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
+import { useReadingChrome } from "@/contexts/reading-chrome-context";
+import { DocumentByline } from "@/components/document-byline";
+import { documentAuthorName } from "@/lib/document-author";
 import {
   Link,
   Navigate,
@@ -14,10 +21,15 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
   CheckCircle2,
-  GitCompareArrows,
+  Copy,
+  Globe2,
+  Link2,
+  Info,
+  SlidersHorizontal,
   History,
   Maximize2,
   Pencil,
+  FileText,
 } from "lucide-react";
 import {
   ApiError,
@@ -39,10 +51,16 @@ import { DocumentWatch } from "@/components/document-watch";
 import { WorkspacePin } from "@/components/workspace-pin";
 import { sameCommitRef } from "@/lib/commit";
 import { VAULT_SKILL_PATH } from "@/lib/skill";
+import { vaultGuideHref } from "@/lib/vault-guide-navigation";
 import { DocumentOutline } from "@/components/doc-outline";
+import { readingDocumentHref } from "@/lib/reading-workspace";
 import { DocumentView } from "@/components/document-view";
-import { DocumentCopyButton, DocumentIconButton, DocumentReadModes, DocumentStatistics, DocumentSummary, DocumentTimestamp } from "@/components/document-reading-controls";
+import { DocumentCopyButton, DocumentIconButton, DocumentReadModes, DocumentStatistics, DocumentTimestamp, type DocumentCopyHandle } from "@/components/document-reading-controls";
 import { DocumentContextPanel } from "@/components/document-context-panel";
+import { DocumentContents } from "@/components/document-contents";
+import { DocumentReferences } from "@/components/document-references";
+import { relationIsInVault } from "@/components/relations/relation-row-utils";
+import { useReaderTools } from "@/contexts/reader-tools-context";
 import { DocumentPublicationControl } from "@/components/document-publication-control";
 import { ResourceCommandRow } from "@/components/resource-command-row";
 import { ResourceBreadcrumb } from "@/components/resource-breadcrumb";
@@ -50,7 +68,6 @@ import { usePublishResourceLocation } from "@/contexts/resource-location-context
 import { useResourceNavigationGuard } from "@/contexts/resource-navigation-context";
 import { usePreviewEditorSession } from "@/contexts/document-preview-editor-context";
 import { useDocumentHistoryGuard } from "@/hooks/use-document-history-guard";
-import { SummaryFold } from "@/components/summary-fold";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -63,7 +80,7 @@ import { changedDocumentDetails, documentDetailsEqual, documentDetailsFrom, type
 import { MarkdownEditorFallback } from "@/components/markdown-editor-fallback";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { TooltipText } from "@/components/ui/tooltip-text";
-import { LoadingState } from "@/components/ui/loading-state";
+import { InlineLoadingState, LoadingState } from "@/components/ui/loading-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useVaultRefresh } from "@/contexts/vault-refresh-context";
 import { RelationsPanel } from "@/components/relations/relations-panel";
@@ -72,6 +89,7 @@ import { recordRecentDocumentView } from "@/lib/recent-document-views";
 import { ResourceActionsMenu } from "@/components/resource-actions-menu";
 import { ResourceDeleteDialog } from "@/components/resource-delete-dialog";
 import { DocumentMoveDialog } from "@/components/document-move-dialog";
+import { DocumentRenameDialog } from "@/components/document-rename-dialog";
 import { ArchiveVerificationError, changeDocumentArchiveState, checkDocumentArchiveState, documentArchiveDisabledReason } from "@/lib/document-archive";
 import { DocumentTitleConflictNotice } from "@/components/document-title-conflict-notice";
 import {
@@ -146,28 +164,30 @@ interface DocumentPageProps {
   presentation?: "page" | "preview";
   /** A background editor cannot intercept the foreground preview's history. */
   active?: boolean;
+  onClosePreview?: () => void;
 }
 
 export default function DocumentPage(props: DocumentPageProps) {
   const user = useCurrentUser();
   // Local drafts and editor state must never survive an account switch.
-  return <DocumentPageContent key={user?.user_id ?? "anonymous"} {...props} />;
+  return <DocumentReadingWorkspace enabled={props.presentation !== "preview"}>
+    <DocumentPageContent key={user?.user_id ?? "anonymous"} {...props} />
+  </DocumentReadingWorkspace>;
 }
 
 function DocumentPageContent({
   presentation = "page",
   active = true,
+  onClosePreview,
 }: DocumentPageProps) {
   const { name, id } = useParams<{ name: string; id: string }>();
   const currentUser = useCurrentUser();
+  const readingChrome = useReadingChrome();
+  const readerTools = useReaderTools();
+  const [referenceMode, setReferenceMode] = useState<"map" | "list">("list");
   const { checking: accessChecking, revision: accessRevision } = useAccessVerification();
   const resourceScope = JSON.stringify([name, id, currentUser?.user_id, accessRevision]);
   const viewId = useId();
-  // The preview already bounds the reading canvas. Avoid nesting the full-page
-  // reading measure inside it, which creates large empty columns on desktop.
-  const [readingWidth, setReadingWidth] = useState<"standard" | "wide">(
-    presentation === "preview" ? "wide" : "standard",
-  );
   const navigate = useNavigate();
   const routeLocation = useLocation();
   const queryClient = useQueryClient();
@@ -198,29 +218,64 @@ function DocumentPageContent({
     setLeavingEditor(false);
   }, [active, routeLocation.key]);
   const editorMenuDismissRef = useRef<(() => void) | null>(null);
-  const navigationFocusRef = useRef<HTMLElement | null>(null);
+  const navigationFocusRef = useRef<HTMLDivElement | null>(null);
   const [pendingExistingPath, setPendingExistingPath] = useState<string | null>(null);
   const [override, setOverride] = useState<{ scope: string; value: any } | null>(null);
   const docOverride = override?.scope === resourceScope ? override.value : null;
   const setDocOverride = (value: any) => setOverride(value ? { scope: resourceScope, value } : null);
   const [articleEl, setArticleEl] = useState<HTMLElement | null>(null);
   const [moveOpen, setMoveOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState("");
   const [archivePending, setArchivePending] = useState<{ vault: string; ref: string; status: "active" | "archived" } | null>(null);
-  const [detailsOpen, setDetailsOpen] = useState(false);
-  const [detailsTab, setDetailsTab] = useState<"info" | "outline" | "relations" | "history">("info");
+  const [localDetailsOpen, setLocalDetailsOpen] = useState(false);
+  const detailsOpen = readingChrome?.detailsOpen ?? localDetailsOpen;
+  const setDetailsOpen = readingChrome?.setDetailsOpen ?? setLocalDetailsOpen;
+  const [detailsTab, setDetailsTab] = useState<"info" | "relations" | "history">("info");
+  const [contextFocusRequest, setContextFocusRequest] = useState(0);
+  const [historyReturnFocus, setHistoryReturnFocus] = useState<string | null>(null);
+  const historyReturnFocusRef = useRef<HTMLButtonElement | null>(null);
+  const finishHistoryReturnFocus = useCallback(() => setHistoryReturnFocus(null), []);
+  const [copyNotice, setCopyNotice] = useState<{ label: string } | null>(null);
+  useEffect(() => {
+    if (!copyNotice) return;
+    const timer = window.setTimeout(() => setCopyNotice(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copyNotice]);
+  const detailsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const publicationTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const copyActionRef = useRef<DocumentCopyHandle | null>(null);
+  const linkCopyActionRef = useRef<DocumentCopyHandle | null>(null);
+  const menuHandoff = useRef<"copy" | "link" | "publication" | "reading" | null>(null);
+  useEffect(() => {
+    setDetailsOpen(false);
+    setRenameOpen(false);
+    setCopyNotice(null);
+    setDetailsTab("info");
+    setHistoryReturnFocus(null);
+    menuHandoff.current = null;
+  }, [resourceScope, setDetailsOpen]);
   const actionsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const lastConnectionsRequest = useRef(readingChrome?.connectionManagerRequest ?? 0);
+  useEffect(() => {
+    const request = readingChrome?.connectionManagerRequest ?? 0;
+    if (request === lastConnectionsRequest.current) return;
+    lastConnectionsRequest.current = request;
+    detailsTriggerRef.current = readingChrome?.connectionManagerOpener?.current ?? null;
+    setHistoryReturnFocus(null); setDetailsTab("relations"); setDetailsOpen(true);
+    setContextFocusRequest(value => value + 1);
+  }, [readingChrome?.connectionManagerRequest, readingChrome?.connectionManagerOpener, setDetailsOpen]);
   const editButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelEditButtonRef = useRef<HTMLButtonElement | null>(null);
-  const editTitleRef = useRef<HTMLInputElement | null>(null);
-  const mountEditTitle = useCallback((input: HTMLInputElement | null) => {
+  const editTitleRef = useRef<HTMLInputElement | HTMLHeadingElement | null>(null);
+  const mountEditTitle = useCallback((input: HTMLInputElement | HTMLHeadingElement | null) => {
     editTitleRef.current = input;
     if (!input) return;
     // Start the document form at its title. Body autofocus can scroll this
     // field behind the command row, especially in a short viewport.
-    const canvas = input.closest("main");
+    const canvas = input.closest<HTMLElement>("#document-reading-canvas");
     if (canvas) canvas.scrollTop = 0;
     input.focus({ preventScroll: true });
   }, []);
@@ -491,6 +546,7 @@ function DocumentPageContent({
     returnReadModeRef.current = view === "raw" ? "raw" : "rendered";
     focusDetailsRef.current = details;
     setDetailsOpen(false);
+    setHistoryReturnFocus(null);
     setView("edit");
   }
 
@@ -517,7 +573,7 @@ function DocumentPageContent({
 
   const docQuery = useQuery({
     queryKey: ["document", name, docId, documentVersion, currentUser?.user_id, accessRevision],
-    queryFn: () => getDocument(name!, docId, documentVersion),
+    queryFn: ({ queryKey, signal }) => readWithAccessBoundary(queryClient, queryKey, () => getDocument(name!, docId, documentVersion), signal),
     enabled: !!name && !!docId && !accessChecking,
     retry: false,
   });
@@ -533,9 +589,13 @@ function DocumentPageContent({
     return () => window.removeEventListener("akb:mock-document-refetch", onMockRefetch);
   }, [docId, name, queryClient]);
 
-  const doc = docOverride ?? docQuery.data ?? null;
-  // Local content/property overrides can outlive a metadata refetch. Dates
-  // always come from the current server snapshot, never an optimistic clock.
+  const documentAccessDenied = docQuery.error instanceof ApiError && [401, 403, 404].includes(docQuery.error.status);
+  const doc = useMemo(() => {
+    if (documentAccessDenied || !docQuery.data) return null;
+    // A saved-body override must not mask a subsequent title-only rename.
+    return docOverride ? { ...docOverride, title: docQuery.data.title } : docQuery.data;
+  }, [documentAccessDenied, docQuery.data, docOverride]);
+  // Dates also come from the current server snapshot, never an optimistic clock.
   const lastEditedAt = docQuery.data?.updated_at;
   useEffect(() => {
     // Access verification intentionally removes the previous query's data.
@@ -555,16 +615,19 @@ function DocumentPageContent({
     title: docQuery.data.title || "Untitled document",
     kind: "Document" as const,
     collectionPath: documentCollection(docQuery.data.path || ""),
+    resourceRef: docQuery.data.path,
+    status: docQuery.data.status,
   } : null;
   usePublishResourceLocation(resolvedLocation, presentation === "page");
   const historyQuery = useQuery({
     queryKey: ["document-history", name, doc?.path, currentUser?.user_id, accessRevision],
-    queryFn: () => getDocumentHistoryWithFallback(name!, doc!.path, 20),
+    queryFn: ({ queryKey, signal }) => readWithAccessBoundary(queryClient, queryKey, () => getDocumentHistoryWithFallback(name!, doc!.path, 20), signal),
     enabled: Boolean(name && doc?.path) && !accessChecking,
     staleTime: 30_000,
     retry: false,
   });
-  const provenance = historyQuery.data?.history ?? EMPTY_DOCUMENT_HISTORY;
+  const historyDenied = historyQuery.error instanceof ApiError && [401, 403, 404].includes(historyQuery.error.status);
+  const provenance = historyDenied ? EMPTY_DOCUMENT_HISTORY : historyQuery.data?.history ?? EMPTY_DOCUMENT_HISTORY;
   const currentUserId = currentUser?.user_id;
   const editTitleCandidatesQuery = useQuery({
     queryKey: ["document-edit-title-candidates", name],
@@ -627,7 +690,7 @@ function DocumentPageContent({
   // share a cache entry rather than double-fetching HEAD.
   const headQuery = useQuery({
     queryKey: ["document", name, docId, undefined, currentUser?.user_id, accessRevision],
-    queryFn: () => getDocument(name!, docId),
+    queryFn: ({ queryKey, signal }) => readWithAccessBoundary(queryClient, queryKey, () => getDocument(name!, docId), signal),
     enabled: !!name && !!docId && !!commitHash && !isDiffMode && !accessChecking,
     retry: false,
   });
@@ -641,20 +704,20 @@ function DocumentPageContent({
   // short hashes; current_commit is the full SHA) and returns false while HEAD
   // is still loading — so a real older version is never briefly editable.
   const isHistorical = !!commitHash && !sameCommitRef(commitHash, headCommit);
+  const isGuideDocument = doc?.path === VAULT_SKILL_PATH;
   const canEdit =
     !vaultReadOnly &&
-    (doc?.path !== VAULT_SKILL_PATH || vaultRole === "owner") &&
     !isHistorical &&
     !isDiffMode &&
-    (vaultRole === "writer" || vaultRole === "admin" || vaultRole === "owner");
+    (isGuideDocument ? vaultRole === "owner" : vaultRole === "writer" || vaultRole === "admin" || vaultRole === "owner");
 
   // Publishing has its own policy: the guide's owner-only editing restriction
-  // does not apply to public links, but historical/diff views must not publish HEAD.
+  // does not apply to publications, but historical/diff views must not publish HEAD.
   const publishDisabledReason = accessChecking || vaultInfoQuery.isPending
     ? "Checking publishing access…"
     : !verifiedVault ? "Publishing access could not be verified."
-    : isHistorical || isDiffMode ? "Open the latest document to manage public links."
-    : verifiedVault.is_archived ? "Restore this Vault before managing public links."
+    : isHistorical || isDiffMode ? "Open the latest document to manage publications."
+    : verifiedVault.is_archived ? "Restore this Vault before managing publications."
     : verifiedVault.is_external_git ? "External Git vaults are read-only."
     : !["writer", "admin", "owner"].includes(vaultRole ?? "") ? "Writer access or higher is required to publish."
     : undefined;
@@ -678,31 +741,21 @@ function DocumentPageContent({
     }
     if (!wasDiffModeRef.current || !diffOriginHashRef.current) return;
     wasDiffModeRef.current = false;
-    const originHash = diffOriginHashRef.current;
+    setHistoryReturnFocus(diffOriginHashRef.current);
     setDetailsTab("history");
     setDetailsOpen(true);
-    const firstFrame = window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        const triggers = document.querySelectorAll<HTMLButtonElement>(
-          "[data-document-diff-trigger]",
-        );
-        Array.from(triggers).find(
-          (trigger) => trigger.dataset.documentDiffTrigger === originHash,
-        )?.focus();
-      });
-    });
-    return () => window.cancelAnimationFrame(firstFrame);
-  }, [isDiffMode]);
+  }, [isDiffMode, setDetailsOpen]);
 
   // Each response belongs to this resource/account/access revision. Old
   // requests may populate their own cache, but cannot update the next reader.
   const relationsQuery = useQuery({
     queryKey: ["document-relations", name, doc?.path, currentUser?.user_id, accessRevision, doc?.current_commit],
-    queryFn: () => getRelations(name!, doc.path),
+    queryFn: ({ queryKey, signal }) => readWithAccessBoundary(queryClient, queryKey, () => getRelations(name!, doc.path), signal),
     enabled: !!name && !!doc?.path && !accessChecking,
     retry: false,
   });
-  const relations = accessChecking ? [] : relationsQuery.data?.relations || [];
+  const relationsDenied = relationsQuery.error instanceof ApiError && [401, 403, 404].includes(relationsQuery.error.status);
+  const relations = accessChecking || relationsDenied ? [] : relationsQuery.data?.relations || [];
   const relationsError = !accessChecking && relationsQuery.isError;
   const reloadRelations = () => {
     if (name && doc?.path && !accessChecking) void relationsQuery.refetch();
@@ -1115,21 +1168,21 @@ function DocumentPageContent({
       return;
     }
     setTitleTouched(true);
-    if (!normalizedEditingTitle) {
+    if (!isGuideDocument && !normalizedEditingTitle) {
       window.requestAnimationFrame(() => editTitleRef.current?.focus());
       return;
     }
     const activeConflict = serverTitleConflict ?? detectedTitleConflict;
-    if (titleConflictPolicy === "reject" && activeConflict) {
+    if (!isGuideDocument && titleConflictPolicy === "reject" && activeConflict) {
       await showTitleConflict(activeConflict);
       return;
     }
 
     const contentToSave = editingContent;
     const assetIdsToClaim = editingAssetIds;
-    const payload: DocumentUpdateInput = changedDocumentDetails(editingDetails, originalDetails);
+    const payload: DocumentUpdateInput = isGuideDocument ? {} : changedDocumentDetails(editingDetails, originalDetails);
     if (contentChanged) payload.content = contentToSave;
-    if (titleChanged) {
+    if (!isGuideDocument && titleChanged) {
       payload.title = normalizedEditingTitle;
       payload.title_conflict_policy = titleConflictPolicy;
     }
@@ -1151,7 +1204,7 @@ function DocumentPageContent({
       if (!validRevision(savedCommit)) {
         throw new Error("The server did not return a document revision after saving.");
       }
-      const titleToSave = titleChanged ? normalizedEditingTitle : originalTitle;
+      const titleToSave = !isGuideDocument && titleChanged ? normalizedEditingTitle : originalTitle;
       const hasFollowupEdits = draftRevisionRef.current !== saveRevision;
       const followup = editingSnapshotRef.current;
       // Advance the body immediately, but don't fabricate an exact server
@@ -1159,7 +1212,7 @@ function DocumentPageContent({
       // DocumentView consumes this same query key independently.
       const nextDoc = {
         ...(doc || {}),
-        ...changedDocumentDetails(editingDetails, originalDetails),
+        ...(!isGuideDocument ? changedDocumentDetails(editingDetails, originalDetails) : {}),
         content: contentToSave,
         title: titleToSave,
         updated_at: typeof saved.updated_at === "string" ? saved.updated_at : undefined,
@@ -1237,6 +1290,7 @@ function DocumentPageContent({
       continueNavigation(() => updateRouteParams(p, { replace: true }));
       void queryClient.invalidateQueries({ queryKey: ["document", name, docId] });
       void queryClient.invalidateQueries({ queryKey: ["document-history", name] });
+      if (isGuideDocument) void queryClient.invalidateQueries({ queryKey: ["vault-skill-preview", name] });
     } catch (e: unknown) {
       const conflict = documentTitleConflictFromError(e);
       if (conflict) {
@@ -1414,38 +1468,33 @@ function DocumentPageContent({
 
   if (accessChecking) return <><DocumentPageLoading presentation={presentation} />{navigationDialog}</>;
 
-  // The vault guide is system-managed: its only editing surface is the guide
-  // section in vault settings, so the plain full-page viewer bounces there.
-  // Search preview is exempt so every document result keeps the same modal
-  // reading flow. A ?commit= pin is also exempt — that is the URL-addressable
-  // version view (commit-log and activity links, and the settings editor's
-  // history entry point), and it must keep resolving. The gate is the raw
-  // param, not the computed
-  // `isHistorical`: that one reads false until the HEAD query resolves, which
-  // would redirect every version link away before it could settle.
-  if (
-    presentation !== "preview" &&
-    docId === VAULT_SKILL_PATH &&
-    !commitHash &&
-    vaultKind === "normal"
-  ) {
-    return <Navigate to={`/vault/${name}/settings#skill`} replace />;
+  // Guide editing is owner-only, including references resolved by UUID. Its
+  // shared editor saves body text and the revision pin, never managed metadata.
+  if (isGuideDocument && view === "edit" && !vaultInfoQuery.isPending && !canEdit) {
+    const params = new URLSearchParams(searchParams);
+    params.delete("view");
+    const search = params.toString();
+    return <Navigate to={`${vaultGuideHref(name!)}${search ? `?${search}` : ""}`} state={routeLocation.state} replace />;
   }
 
   if (docQuery.isError && !doc) {
-    const errorMsg = (docQuery.error as Error)?.message ?? "Unknown error";
+    const unavailableToolbar = <ResourceCommandRow appearance="reader" className="document-unified-toolbar" meta={
+      <span className="flex items-center gap-2"><FileText className="h-4 w-4" aria-hidden />Document</span>
+    } />;
     return (
-      <div ref={(element) => { navigationFocusRef.current = element; }} tabIndex={-1} className="py-8 fade-up">
-        <div className="coord-spark mb-2">⚠ Error</div>
-        <p className="text-destructive mb-6 max-w-xl">{errorMsg}</p>
-        <Button asChild variant="outline">
-          <Link to={`/vault/${name}`}>
-            <ArrowLeft className="h-4 w-4" aria-hidden />
-            Back to {name}
-          </Link>
-        </Button>
+      <section aria-label="Document workspace" data-presentation={presentation} className="flex h-full min-h-0 flex-col overflow-hidden bg-surface">
+        <div className={presentation === "preview" ? "shrink-0 pr-12 sm:pr-14" : undefined}>
+          {readingChrome?.toolbarHost ? createPortal(unavailableToolbar, readingChrome.toolbarHost) : unavailableToolbar}
+        </div>
+        <div ref={navigationFocusRef} tabIndex={-1} className="document-reading-inset rail-scroll min-h-0 flex-1 overflow-y-auto focus:outline-none">
+          <DocumentUnavailableState error={docQuery.error} retrying={docQuery.isFetching} onRetry={() => void docQuery.refetch()}
+            headingLevel={presentation === "preview" ? 2 : 1}
+            recovery={presentation === "preview" && onClosePreview
+              ? <Button variant={documentAccessDenied ? "default" : "outline"} onClick={onClosePreview}>Close preview</Button>
+              : <Button asChild variant={documentAccessDenied ? "default" : "outline"}><Link to="/vault">Browse Vaults</Link></Button>} />
+        </div>
         {navigationDialog}
-      </div>
+      </section>
     );
   }
 
@@ -1465,11 +1514,7 @@ function DocumentPageContent({
   const collectionPath = doc.path?.includes("/")
     ? doc.path.slice(0, doc.path.lastIndexOf("/"))
     : "Vault root";
-  const isUuid = (value: string) =>
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
-  const authorName =
-    doc.created_by_name ||
-    (doc.created_by && !isUuid(doc.created_by) ? doc.created_by : null);
+  const authorName = documentAuthorName(doc);
   const canWrite =
     vaultRole === "writer" || vaultRole === "admin" || vaultRole === "owner";
   const moveDisabledReason = documentMoveDisabledReason({
@@ -1503,6 +1548,8 @@ function DocumentPageContent({
   const openDiff = (hash: string, trigger: HTMLButtonElement) => {
     diffOriginHashRef.current = hash;
     trigger.blur();
+    setContextFocusRequest(0);
+    setHistoryReturnFocus(null);
     setDetailsOpen(false);
     const params = new URLSearchParams(searchParams);
     params.set("commit", hash);
@@ -1511,53 +1558,39 @@ function DocumentPageContent({
   };
 
   const publication = !inEditMode && (
-    <div role="group" aria-label="Document publishing" className="flex shrink-0 items-center">
-      <DocumentPublicationControl key={resourceScope} vault={name!} docId={docId}
+    <DocumentPublicationControl key={resourceScope} vault={name!} docId={docId}
+        triggerRef={publicationTriggerRef} menuAnchorRef={actionsTriggerRef}
         publicSlug={!isHistorical && !isDiffMode && doc.is_public ? doc.public_slug : undefined}
         disabledReason={publishDisabledReason}
         onPublished={(slug) => setDocOverride({ ...doc, is_public: true, public_slug: slug })}
         onUnpublish={handleUnpublish} />
-    </div>
   );
 
-  return (
-    <>
-      <section
-        aria-label="Document workspace"
-        className="@container/reader flex h-full min-h-0 flex-col overflow-hidden bg-surface"
-        data-presentation={presentation}
-      >
-        <h1 id="doc-title" className="sr-only">{doc.title || "Untitled document"}</h1>
-        {presentation === "preview" && (
-          <div className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface py-1 pl-4 pr-12 sm:pr-14">
-            {resolvedLocation ? <ResourceBreadcrumb className="flex-1" location={resolvedLocation} /> : <span className="flex-1 text-sm text-foreground-muted">Document</span>}
-            {publication}
-            <Button type="button" variant="ghost" size="sm" className="h-11 shrink-0 gap-2 text-link sm:h-9"
-              onClick={() => openFullPage(view)} aria-label="Open document in vault">
-              <span>Open in vault</span><Maximize2 className="h-4 w-4" aria-hidden />
-            </Button>
-          </div>
-        )}
-        <div data-slot="document-viewer-frame" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+  const detailsAction = <Button type="button" variant="ghost" size="sm" className="document-info-trigger" aria-label="Details" aria-haspopup="dialog" aria-expanded={detailsOpen && detailsTab !== "relations"} aria-controls={`${viewId}-details`} onClick={event => {
+    detailsTriggerRef.current = event.currentTarget; setHistoryReturnFocus(null); setDetailsTab("info"); setDetailsOpen(true); setContextFocusRequest(value => value + 1);
+  }}><Info size={14} aria-hidden /><span>Details</span></Button>;
+  const metadata = <DocumentByline author={authorName}
+    updatedAt={isHistorical || isDiffMode ? selectedHistoryEntry?.date : lastEditedAt}
+    timestampLabel={isHistorical || isDiffMode ? "Version saved" : "Last edited"}
+    status={doc.status} historical={isHistorical || isDiffMode} saved={Boolean(savedAt)} compact={!readingChrome} action={detailsAction} />;
+  const commandToolbar = (
         <div role="group" aria-label={inEditMode ? "Document editing tools" : "Document reading tools"}
           data-slot="document-reading-toolbar" className="shrink-0 bg-surface">
         <ResourceCommandRow
           appearance="reader"
-          className="document-unified-toolbar"
+          className={cn("document-unified-toolbar", inEditMode && "document-edit-toolbar", isDiffMode && "document-diff-toolbar")}
           meta={inEditMode ? (
             <span role="status" aria-live="polite" className="text-xs text-foreground-muted">
               {accessChecking || vaultInfoQuery.isPending ? "Checking access…" : !canEdit ? "Read-only · Draft preserved" : uploadingImage ? "Uploading image…" : isDirty ? "Unsaved changes" : draftStatus === "saving" ? "Saving draft locally…" : draftStatus === "saved" ? "Draft saved locally" : "No changes"}
             </span>
-          ) : (
-            <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
-              {doc.status === "draft" && !isHistorical && !isDiffMode && <Badge variant="draft">Draft</Badge>}
-              {savedAt && <span role="status" className="inline-flex shrink-0 items-center gap-1 text-xs text-success"><CheckCircle2 className="h-3.5 w-3.5" aria-hidden />Saved</span>}
-              <DocumentTimestamp value={isHistorical || isDiffMode ? selectedHistoryEntry?.date : lastEditedAt}
-                label={isHistorical || isDiffMode ? "Version saved" : "Last edited"} compact />
-              <span className="hidden @min-[32rem]/resource-commands:inline-flex"><DocumentStatistics content={doc.content || ""} /></span>
-              <span className="hidden min-w-0 flex-1 @[48rem]/reader:block"><DocumentSummary summary={doc.summary} /></span>
+          ) : isDiffMode ? (
+            <div className="flex min-w-0 flex-wrap items-center gap-x-1">
+              <Button type="button" variant="ghost" size="sm" data-reader-control aria-label="Back to version"
+                onClick={() => openVersion(commitHash, { replace: true })}><ArrowLeft className="h-3.5 w-3.5" aria-hidden />Version</Button>
+              <Button type="button" variant="ghost" size="sm" data-reader-control aria-label="Back to latest"
+                onClick={() => openVersion(undefined, { replace: true })}>Latest</Button>
             </div>
-          )}
+          ) : !readingChrome ? metadata : undefined}
         >
           {inEditMode ? <>
             <Button ref={cancelEditButtonRef} type="button" variant="outline" size="sm" data-reader-control onClick={handleCancelBody} disabled={savingBody}>Cancel</Button>
@@ -1566,18 +1599,34 @@ function DocumentPageContent({
               {savingBody ? "Saving…" : "Save changes"}
             </Button>
           </> : <>
-            {!isDiffMode && <DocumentReadModes view={view === "raw" ? "raw" : "rendered"} onChange={setView} idPrefix={viewId} />}
-            <div role="group" aria-label="Document actions" className="document-command-group">
-              <DocumentCopyButton content={doc.content || ""} />
-              {canEdit && <DocumentIconButton ref={editButtonRef} label="Edit" onClick={() => requestEdit()}>
-                <Pencil className="h-4 w-4" aria-hidden />
-              </DocumentIconButton>}
-            </div>
-            {presentation === "page" && publication}
-            <div role="group" aria-label="More document options" className="document-command-group">
+            {!isDiffMode && <div role="group" aria-label="Reading controls" className="document-reader-controls">
+              <DocumentReadModes view={view === "raw" ? "raw" : "rendered"} onChange={setView} idPrefix={viewId} contentId="document-reading-canvas" labelled={Boolean(readingChrome)} />
+            </div>}
+            {!isDiffMode && <DocumentReaderToolsActions anchorRef={actionsTriggerRef} settingsInMenu />}
+            {isDiffMode && detailsAction}
+            {readingChrome?.sideControl}
+            <DocumentCopyButton key={resourceScope} content={doc.content || ""} actionRef={copyActionRef} returnFocusRef={actionsTriggerRef} onCopied={label => setCopyNotice({ label })} hidden={isDiffMode} />
+            {canEdit && <DocumentIconButton ref={editButtonRef} label={isGuideDocument ? "Edit guide" : "Edit"} className="document-reader-edit text-link" onClick={() => requestEdit()}>
+              <Pencil className="h-4 w-4" aria-hidden />
+            </DocumentIconButton>}
             <ResourceActionsMenu
               triggerRef={actionsTriggerRef}
+              onCloseAutoFocus={event => {
+                const action = menuHandoff.current;
+                if (!action) return;
+                event.preventDefault();
+                menuHandoff.current = null;
+                requestAnimationFrame(() => {
+                  if (action === "publication") publicationTriggerRef.current?.click();
+                  else if (action === "reading") { actionsTriggerRef.current?.focus({ preventScroll: true }); readerTools?.setSettingsOpen(true); }
+                  else {
+                    actionsTriggerRef.current?.focus({ preventScroll: true });
+                    (action === "copy" ? copyActionRef : linkCopyActionRef).current?.copy();
+                  }
+                });
+              }}
               resourceName={doc.title || fileName}
+              onRename={canEdit && !isGuideDocument ? () => setRenameOpen(true) : undefined}
               archiveAction={doc.status === "archived" ? "restore" : "archive"}
               archiveDisabledReason={archiveDisabledReason}
               onArchiveAction={() => setArchiveOpen(true)}
@@ -1588,22 +1637,56 @@ function DocumentPageContent({
               onDelete={canDelete ? () => setDeleteOpen(true) : undefined}
               readerControl
             >
+              {readerTools && !isDiffMode && <>
+                <DropdownMenu.Item className="document-reader-menu-item" onSelect={() => { menuHandoff.current = "reading"; }}><SlidersHorizontal className="h-4 w-4" aria-hidden />Reading settings</DropdownMenu.Item>
+                <DropdownMenu.Separator className="my-1 h-px bg-border" />
+              </>}
+              <DropdownMenu.Item className="document-reader-menu-item" onSelect={() => { menuHandoff.current = "link"; }}><Link2 className="h-4 w-4" aria-hidden />Copy document link</DropdownMenu.Item>
+              <DropdownMenu.Item className="document-reader-menu-item" onSelect={() => { menuHandoff.current = "copy"; }}><Copy className="h-4 w-4" aria-hidden />Copy markdown</DropdownMenu.Item>
+              <DropdownMenu.Separator className="my-1 h-px bg-border" />
+              <DropdownMenu.Item className="document-reader-menu-item" aria-label={doc.is_public && !isHistorical && !isDiffMode ? "Publication" : "Publish"}
+                aria-describedby={(!doc.is_public || isHistorical || isDiffMode) && publishDisabledReason ? `${viewId}-publish-disabled` : undefined}
+                aria-disabled={(!doc.is_public || isHistorical || isDiffMode) && !!publishDisabledReason || undefined}
+                onSelect={event => {
+                  if ((!doc.is_public || isHistorical || isDiffMode) && publishDisabledReason) { event.preventDefault(); return; }
+                  menuHandoff.current = "publication";
+                }}>
+                <Globe2 className="h-4 w-4 shrink-0" aria-hidden /><span>{doc.is_public && !isHistorical && !isDiffMode ? "Publication" : "Publish"}
+                  {(!doc.is_public || isHistorical || isDiffMode) && publishDisabledReason && <span id={`${viewId}-publish-disabled`} className="mt-0.5 block max-w-64 text-xs leading-snug text-foreground-muted">{publishDisabledReason}</span>}
+                </span>
+              </DropdownMenu.Item>
               {!isHistorical && !isDiffMode && <DocumentWatch key={docUri(name!, doc.path)} uri={docUri(name!, doc.path)} presentation="menu" />}
               {!isHistorical && !isDiffMode && <WorkspacePin item={{ kind: "document", vault: name!, path: doc.path, title: doc.title || doc.path }} presentation="menu" />}
-              <DropdownMenu.Separator className="my-1 h-px bg-border" />
-              <DropdownMenu.Label className="px-2.5 py-1.5 text-xs text-foreground-muted">Reading width</DropdownMenu.Label>
-              <DropdownMenu.RadioGroup value={readingWidth} onValueChange={value => setReadingWidth(value as "standard" | "wide")} aria-label="Reading width">
-                {(["standard", "wide"] as const).map(width => <DropdownMenu.RadioItem key={width} value={width}
-                  className="flex cursor-pointer select-none items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-sm outline-none data-[highlighted]:bg-surface-hover">
-                  <span className="w-4"><DropdownMenu.ItemIndicator><CheckCircle2 className="h-4 w-4 text-link" aria-hidden /></DropdownMenu.ItemIndicator></span>
-                  {width === "standard" ? "Standard" : "Wide"}
-                </DropdownMenu.RadioItem>)}
-              </DropdownMenu.RadioGroup>
             </ResourceActionsMenu>
-            </div>
           </>}
         </ResourceCommandRow>
         </div>
+  );
+
+  return (
+    <>
+      <section
+        aria-label="Document workspace"
+        aria-busy={docQuery.isFetching}
+        className="@container/reader relative flex h-full min-h-0 flex-col overflow-hidden bg-surface"
+        data-presentation={presentation}
+      >
+        {docQuery.isFetching && <InlineLoadingState label="Updating document" className="shrink-0 px-4 py-2" />}
+        {docQuery.isError && <Alert variant="destructive" className="shrink-0 mx-4 my-2">Document could not be updated. Previous content shown. <Button size="sm" variant="outline" loading={docQuery.isFetching} onClick={() => void docQuery.refetch()}>Retry document</Button></Alert>}
+        {(inEditMode || isDiffMode) && <h1 className="sr-only">{doc.title || "Untitled document"}</h1>}
+        {presentation === "preview" && (
+          <div className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border bg-surface py-1 pl-4 pr-12 sm:pr-14">
+            {resolvedLocation ? <ResourceBreadcrumb className="flex-1" location={resolvedLocation} /> : <span className="flex-1 text-sm text-foreground-muted">Document</span>}
+            <Button type="button" variant="ghost" size="sm" className="h-11 shrink-0 gap-2 text-link sm:h-9"
+              onClick={() => openFullPage(view)} aria-label="Open document in vault">
+              <span>Open in vault</span><Maximize2 className="h-4 w-4" aria-hidden />
+            </Button>
+          </div>
+        )}
+        <div data-slot="document-viewer-frame" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
+        {readingChrome?.toolbarHost ? createPortal(commandToolbar, readingChrome.toolbarHost) : commandToolbar}
+        {publication}
+        <DocumentCopyButton key={`link-${resourceScope}`} content={docUri(name!, doc.path)} kind="link" actionRef={linkCopyActionRef} returnFocusRef={actionsTriggerRef} onCopied={label => setCopyNotice({ label })} hidden />
 
         {archiveNotice && <Alert variant="success" className="shrink-0">{archiveNotice}<Button variant="ghost" size="sm" onClick={() => setArchiveNotice("")}>Dismiss</Button></Alert>}
         {doc.status === "archived" && !isHistorical && !isDiffMode && view !== "edit" && (
@@ -1614,30 +1697,7 @@ function DocumentPageContent({
           </div>
         )}
 
-        {isDiffMode ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-info/30 bg-info-soft px-4 py-2 text-sm text-info-soft-foreground sm:px-6"
-          >
-            <div className="flex min-w-0 items-center gap-2">
-              <GitCompareArrows className="h-4 w-4 shrink-0" aria-hidden />
-              <span>
-                Comparing {baseHistoryEntry ? <code className="font-mono font-medium">{baseHistoryEntry.hash.slice(0, 7)}</code> : "the previous revision"}
-                <span aria-hidden> → </span>
-                <code className="font-mono font-medium">{commitHash?.slice(0, 7)}</code>
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" size="sm" onClick={() => openVersion(commitHash, { replace: true })}>
-                Back to version
-              </Button>
-              <Button type="button" variant="ghost" size="sm" onClick={() => openVersion(undefined, { replace: true })}>
-                Back to latest
-              </Button>
-            </div>
-          </div>
-        ) : isHistorical ? (
+        {!isDiffMode && isHistorical && (
           <div
             role="status"
             aria-live="polite"
@@ -1658,7 +1718,7 @@ function DocumentPageContent({
               Back to latest
             </Button>
           </div>
-        ) : null}
+        )}
 
         {docQuery.isRefetchError && (
           <div className="shrink-0 border-b border-border bg-surface px-4 py-3 sm:px-6">
@@ -1670,8 +1730,20 @@ function DocumentPageContent({
           </div>
         )}
 
-        <div className="relative flex min-h-0 flex-1 overflow-hidden">
-          <main
+        {!readingChrome && !inEditMode && !isDiffMode && <DocumentFindBar />}
+        <div className="document-reading-layout relative flex min-h-0 flex-1 overflow-hidden">
+          {!inEditMode && !isDiffMode && <DocumentContents identity={resourceScope} locked={detailsOpen} referencesRequest={readingChrome?.referencesRequest}
+            references={readingChrome?.references ?? <DocumentReferences key={resourceScope} vault={name!} title={doc.title || ""}
+              mode={referenceMode} onModeChange={setReferenceMode}
+              relations={relations.filter(row => relationIsInVault(row, name!))} loading={relationsQuery.isPending} error={relationsError} historical={isHistorical}
+              onRetry={reloadRelations} onOpen={target => navigate(target.href, { state: routeLocation.state })}
+              onManage={opener => { detailsTriggerRef.current = opener; setHistoryReturnFocus(null); setDetailsTab("relations"); setDetailsOpen(true); }} />}>
+            {view === "raw" ? <div className="space-y-3"><p className="text-xs leading-relaxed text-foreground-muted">Switch to Preview to navigate the document’s headings.</p><Button variant="outline" size="sm" onClick={() => setView("rendered")}>Show rendered document</Button></div> :
+              <DocumentOutline markdown={doc.content || ""} articleEl={articleEl} documentHref={readingDocumentHref(name!, doc.path || docId, commitHash ? `?commit=${encodeURIComponent(commitHash)}` : "")} />}
+          </DocumentContents>}
+          {/* The app shell's <main id="main"> is the page's only main landmark;
+              this scrolling canvas stays a focusable region inside it. */}
+          <div
             ref={navigationFocusRef}
             id="document-reading-canvas"
             tabIndex={-1}
@@ -1682,7 +1754,7 @@ function DocumentPageContent({
           >
             <article
               ref={setArticleEl}
-              aria-labelledby="doc-title"
+              aria-label={doc.title || "Untitled document"}
               className={cn(
                 "w-full",
                 inEditMode
@@ -1697,7 +1769,8 @@ function DocumentPageContent({
                 <DocumentAuthoringLayout
                   detailsId="document-edit-details"
                   detailsHeadingId="document-edit-details-heading"
-                  details={<div className="space-y-5 p-4 sm:p-5">
+                  writingProps={isGuideDocument ? { className: "mx-auto w-full max-w-5xl" } : undefined}
+                  details={!isGuideDocument && <div className="space-y-5 p-4 sm:p-5">
                     <h2 id="document-edit-details-heading" className="text-sm font-semibold">Document details</h2>
                     <div className="space-y-1.5 text-sm">
                       <p className="text-xs font-medium text-foreground-muted">Collection</p>
@@ -1723,6 +1796,7 @@ function DocumentPageContent({
                   <div>
                     <div className="border-b border-border">
                       <div className="space-y-1.5 px-4 py-4 sm:px-6">
+                        {isGuideDocument ? <h2 ref={mountEditTitle} tabIndex={-1} className="font-display text-xl font-semibold outline-none">{doc.title || "Vault guide"}</h2> : <>
                         <Button type="button" variant="ghost" size="sm" className="float-right @[52rem]/authoring:hidden" onClick={() => summaryFieldRef.current?.focus()}>Document details</Button>
                         <Label htmlFor="document-edit-title" className="text-xs text-foreground-muted">Document title</Label>
                         <Input
@@ -1770,6 +1844,7 @@ function DocumentPageContent({
                             />
                           </div>
                         )}
+                        </>}
                       </div>
                     </div>
                     <Suspense fallback={<MarkdownEditorFallback />}>
@@ -1804,7 +1879,7 @@ function DocumentPageContent({
                           setEditingAssetExpirations(expirations);
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
-                        ariaLabel="Document body (markdown)"
+                        ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
                         readOnly={savingBody || !canEdit}
                         vault={name!}
                         document={doc?.path}
@@ -1903,54 +1978,47 @@ function DocumentPageContent({
                   onViewChange={(next) => setView(next)}
                   appearance="file"
                   bodyOnly
-                  readingWidth={readingWidth}
+                  searchable
                   idPrefix={viewId}
+                  titleLevel={1}
+                  leadingMetadata={readingChrome ? metadata : undefined}
                 />
               )}
             </article>
-          </main>
+          </div>
 
           {!inEditMode && (
-            <DocumentContextPanel open={detailsOpen} onOpenChange={setDetailsOpen} view={detailsTab} onViewChange={setDetailsTab}>
-              {detailsTab === "info" && <>
+            <DocumentContextPanel id={`${viewId}-details`} open={detailsOpen}
+              onOpenChange={open => { setDetailsOpen(open); if (!open) setHistoryReturnFocus(null); }}
+              view={detailsTab} onViewChange={next => { setDetailsTab(next); setHistoryReturnFocus(null); }}
+              triggerRef={detailsTab === "relations" && readingChrome?.connectionManagerOpener ? readingChrome.connectionManagerOpener : detailsTriggerRef} focusRequest={contextFocusRequest}
+              focusTargetRef={historyReturnFocus ? historyReturnFocusRef : undefined} onFocusTarget={finishHistoryReturnFocus}
+              info={<>
               <section aria-labelledby="document-properties-heading">
                 <h3 id="document-properties-heading" className="sr-only">Document properties</h3>
-                  {canEdit && (
+                  {canEdit && !isGuideDocument && (
                     <Button type="button" variant="ghost" size="sm" className="mb-3" onClick={() => requestEdit(true)}>
                       <Pencil className="h-3.5 w-3.5" aria-hidden />
                       Edit properties
                     </Button>
                   )}
                 <dl className="space-y-2.5 text-xs">
-                  {doc.summary && (
-                    <div className="mb-3 rounded-[var(--radius-md)] bg-surface-2 px-3 py-2.5">
-                      <dt className="mb-1 text-[11px] font-medium text-foreground-muted">Summary</dt>
-                      <dd>
-                        <SummaryFold summary={doc.summary} className="" />
-                      </dd>
-                    </div>
-                  )}
                   <PropertyRow label="Title">
                     <span className="block break-words text-foreground">{doc.title}</span>
                   </PropertyRow>
+                  <PropertyRow label="Collection">
+                    <span className="break-words text-foreground [overflow-wrap:anywhere]">{collectionPath}</span>
+                  </PropertyRow>
+                  {authorName && <PropertyRow label="Author">
+                    <span className="min-w-0 break-words text-foreground [overflow-wrap:anywhere]">{authorName}</span>
+                  </PropertyRow>}
+                  <PropertyRow label="Created"><DocumentTimestamp value={doc.created_at} /></PropertyRow>
                   <PropertyRow label={isHistorical || isDiffMode ? "Latest edit" : "Last edited"}>
                     <DocumentTimestamp value={lastEditedAt} />
                   </PropertyRow>
                   {(isHistorical || isDiffMode) && <PropertyRow label="Version saved">
                     <DocumentTimestamp value={selectedHistoryEntry?.date} />
                   </PropertyRow>}
-                  <PropertyRow label="Created"><DocumentTimestamp value={doc.created_at} /></PropertyRow>
-                  <PropertyRow label="Size"><DocumentStatistics content={doc.content || ""} labelled={false} /></PropertyRow>
-                  {authorName && (
-                    <PropertyRow label="Author">
-                      <span className="text-foreground">{authorName}</span>
-                    </PropertyRow>
-                  )}
-                  <PropertyRow label="Collection">
-                    <TooltipText as="span" tip={collectionPath} className="block truncate text-foreground">
-                      {collectionPath}
-                    </TooltipText>
-                  </PropertyRow>
                   <PropertyRow label="Type">
                     <span className="text-foreground">{doc.type || "document"}</span>
                   </PropertyRow>
@@ -1973,6 +2041,7 @@ function DocumentPageContent({
                       </span>
                     </PropertyRow>
                   )}
+                  <PropertyRow label="Size"><DocumentStatistics content={doc.content || ""} labelled={false} /></PropertyRow>
                   <PropertyRow label="Commit">
                     <code className="font-mono text-foreground">{commitShort || "—"}</code>
                   </PropertyRow>
@@ -1981,43 +2050,32 @@ function DocumentPageContent({
               </section>
 
                 </>}
-
-                {detailsTab === "outline" && (
-                  isDiffMode ? <p className="text-sm leading-relaxed text-foreground-muted">
-                    Return to the document to navigate its headings. The table of contents is not available in a change comparison.
-                  </p> : view === "raw" ? <div className="space-y-3">
-                    <p className="text-sm leading-relaxed text-foreground-muted">Headings are available in the rendered document.</p>
-                    <Button type="button" variant="outline" size="sm" onClick={() => setView("rendered")}>Show rendered document</Button>
-                  </div> : <DocumentOutline markdown={doc.content || ""} articleEl={articleEl} />
-                )}
-                {detailsTab === "relations" && <>
+              relations={<>
                   <RelationsPanel
                     vault={name!}
                     sourceUri={doc.path ? docUri(name!, doc.path) : ""}
                     relations={relations}
                     relationsError={relationsError}
-                    canWrite={canEdit}
+                    initialLoading={relationsQuery.isPending}
+                    refreshing={relationsQuery.isFetching}
+                    hasSnapshot={Boolean(relationsQuery.data) && !relationsDenied}
+                    canWrite={canEdit && !isGuideDocument}
                     graphHref={`/vault/${name}/graph${doc.path ? `?entry=${encodeURIComponent(doc.path)}` : ""}`}
                     onReload={reloadRelations}
                   />
                 </>}
-                {detailsTab === "history" && <>
-                  <p className="mb-3 text-xs text-foreground-muted">Open a version or compare its changes.</p>
+              history={<div aria-busy={historyQuery.isFetching}>
+                  {historyQuery.isFetching && historyQuery.data && <InlineLoadingState label="Updating version history" />}
+                  {historyQuery.isError && <Alert variant="destructive" title="Couldn't load version history">
+                    <Button type="button" variant="outline" size="sm" loading={historyQuery.isFetching} onClick={() => void historyQuery.refetch()}>Try again</Button>
+                  </Alert>}
                   {historyQuery.isPending ? (
                     <LoadingState label="Loading version history" className="space-y-2">
                       <Skeleton className="h-16 w-full rounded-[var(--radius-md)]" />
                       <Skeleton className="h-16 w-full rounded-[var(--radius-md)]" />
                       <Skeleton className="h-16 w-full rounded-[var(--radius-md)]" />
                     </LoadingState>
-                  ) : historyQuery.isError ? (
-                    <Alert variant="destructive" title="Couldn't load version history">
-                      <div className="mt-2">
-                        <Button type="button" variant="outline" size="sm" onClick={() => void historyQuery.refetch()}>
-                          Try again
-                        </Button>
-                      </div>
-                    </Alert>
-                  ) : (
+                  ) : !historyQuery.data || historyDenied ? null : (
                     <div className="space-y-3">
                       {historyQuery.data?.source === "activity" && (
                         <Alert variant="info" title="Limited history from an older server">
@@ -2030,15 +2088,26 @@ function DocumentPageContent({
                         diffHash={isDiffMode ? commitHash : undefined}
                         onSelect={(hash) => openVersion(hash)}
                         onCompare={openDiff}
+                        compareFocusHash={historyReturnFocus ?? undefined}
+                        compareFocusRef={historyReturnFocusRef}
                       />
                     </div>
                   )}
-                </>}
-            </DocumentContextPanel>
+                </div>}
+            />
           )}
         </div>
         </div>
+        <div role="status" aria-live="polite" className="pointer-events-none absolute inset-x-4 bottom-4 z-[var(--z-toast)] flex justify-end">
+          {copyNotice && <span className="inline-flex items-center gap-2 rounded-[var(--radius-md)] border border-border bg-surface px-3 py-2 text-sm text-foreground shadow-sm"><CheckCircle2 className="h-4 w-4 text-success" aria-hidden />{copyNotice.label}</span>}
+        </div>
       </section>
+
+      {renameOpen && canEdit && !accessChecking && <DocumentRenameDialog
+        key={resourceScope} vault={name!} path={doc.path || docId}
+        returnFocusRef={actionsTriggerRef}
+        onOpenChange={setRenameOpen}
+        onRenamed={() => { setDocOverride(null); refetchTree(); setCopyNotice({ label: "Document title updated." }); }} />}
 
       <DocumentMoveDialog
         open={moveOpen}
@@ -2288,26 +2357,25 @@ function DocumentDiffModuleLoading() {
 }
 
 function DocumentPageLoading({ presentation }: { presentation: "page" | "preview" }) {
+  const chrome = useReadingChrome();
+  const toolbar = <ResourceCommandRow appearance="reader" className="document-unified-toolbar" meta={!chrome ?
+    <div className="document-reader-status"><Skeleton className="h-3 w-32" /></div> : undefined}>
+    <div className="document-reader-controls"><Skeleton data-reader-control className="w-16 rounded-[var(--radius-md)]" /></div>
+    {Array.from({ length: 4 }, (_, index) => <Skeleton key={index} data-reader-control data-reader-icon />)}
+  </ResourceCommandRow>;
   return (
-    <LoadingState label="Loading document" className="@container/reader flex h-full min-h-0 flex-col overflow-hidden bg-surface [&>div]:contents">
+    <LoadingState delayMs={200} label="Loading document" className="@container/reader flex h-full min-h-0 flex-col overflow-hidden bg-surface [&>div]:contents">
       {presentation === "preview" && <div className="flex h-14 items-center gap-3 border-b border-border px-4"><Skeleton className="h-4 w-2/3" /></div>}
       <div data-slot="document-viewer-frame" className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface">
-        <ResourceCommandRow appearance="reader" className="document-unified-toolbar" meta={<Skeleton className="h-3 w-40" />}>
-          <Skeleton data-reader-control className="w-28" />
-          <Skeleton data-reader-control className="w-16" />
-          <Skeleton data-reader-control className="w-28" />
-        </ResourceCommandRow>
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            <div className="mx-auto min-w-0 flex-1 max-w-5xl space-y-4 px-4 py-5 sm:px-6">
-              <Skeleton className="h-8 w-3/5" />
-              <Skeleton className="h-4 w-full" />
-              <Skeleton className="h-4 w-11/12" />
-              <Skeleton className="h-4 w-4/5" />
-            </div>
-            <div className="w-12 shrink-0 space-y-6 border-l border-border px-4 py-5">
-              {[0, 1, 2, 3].map(index => <Skeleton key={index} className="h-5 w-4" />)}
-            </div>
+        {chrome?.toolbarHost ? createPortal(<LoadingState delayMs={200} label="Loading document tools">{toolbar}</LoadingState>, chrome.toolbarHost) : toolbar}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="mx-auto min-w-0 flex-1 max-w-5xl space-y-4 px-4 py-5 sm:px-6">
+            <Skeleton className="h-8 w-3/5" />
+            <Skeleton className="h-4 w-full" />
+            <Skeleton className="h-4 w-11/12" />
+            <Skeleton className="h-4 w-4/5" />
           </div>
+        </div>
       </div>
     </LoadingState>
   );
@@ -2315,7 +2383,7 @@ function DocumentPageLoading({ presentation }: { presentation: "page" | "preview
 
 function PropertyRow({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3">
+    <div data-slot="property-row" className="grid grid-cols-[5rem_minmax(0,1fr)] items-start gap-3">
       <dt className="text-foreground-muted">{label}</dt>
       <dd className="min-w-0 text-right">{children}</dd>
     </div>

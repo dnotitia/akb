@@ -4,12 +4,16 @@ version = "0.1.0"
 description = "Source-blind MCP tool catalog benchmark for AKB"
 requires-python = ">=3.14"
 dependencies = [
-    "pydantic-ai-slim[mcp,openai]==2.41.0",
-    "pydantic-evals==2.41.0",
-    "fastmcp-slim==4.0.3",
+    "pydantic-ai-slim[mcp,openai]==2.53.0",
+    "pydantic-evals==2.53.0",
+    "fastmcp-slim==4.1.2",
     "mcp==2.2.0",
     "mcp-types==2.2.0",
     "httpx==0.28.1",
+    "jsonschema==4.26.0",
+    "pyyaml==6.0.3",
+    "scipy==1.18.1",
+    "sqlglot==30.22.0",
 ]
 
 [project.optional-dependencies]
@@ -20,7 +24,7 @@ dev = [
     "mypy==2.1.0",
 ]
 server = [
-    "fastmcp==4.0.3",
+    "fastmcp==4.1.2",
 ]
 
 [project.scripts]

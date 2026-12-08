@@ -67,7 +67,7 @@ from app.services.uri_service import doc_uri, file_uri, table_uri
 from mcp_server import server
 from tests.concurrency.test_native_derived_pipeline import _fresh_database
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _DSN = os.environ.get(

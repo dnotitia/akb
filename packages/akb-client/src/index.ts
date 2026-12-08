@@ -360,9 +360,16 @@ export interface AkbDocumentBrowseOptions extends AkbDocumentVaultOptions {
   depth?: number;
   includeHashes?: boolean;
   includeArchived?: boolean;
+  archiveScope?: "unarchived" | "archived" | "all";
+  contentType?: "all" | "collections" | "documents" | "tables" | "files";
+  /** Opt into bounded identity pages; follow the returned next_cursor. */
+  pageSize?: number;
+  cursor?: string;
 }
 
 export interface AkbDocumentPutInput extends AkbDocumentVaultOptions {
+  /** Native only. Keep this UUID and the complete request for a retry. */
+  idempotencyKey?: string | null;
   collection: string;
   title: string;
   content: string;
@@ -376,8 +383,9 @@ export interface AkbDocumentPutInput extends AkbDocumentVaultOptions {
   slug?: string | null;
 }
 
-export interface AkbDocumentUpdateInput {
-  content?: string | null;
+interface AkbDocumentUpdateFields {
+  /** Native only. Reuse with the unchanged request and original-read tokens. */
+  idempotencyKey?: string | null;
   title?: string | null;
   type?: string | null;
   status?: AkbDocumentStatus | null;
@@ -390,6 +398,18 @@ export interface AkbDocumentUpdateInput {
   expectedCommit?: string | null;
   expectedContentHash?: string | null;
 }
+
+/** Whole-body replacements require a condition from the original read.
+ * A hash protects body equality only; use a revision for metadata context.
+ * Never fetch a newer token just to submit a body derived from an older read.
+ */
+export type AkbDocumentUpdateInput = AkbDocumentUpdateFields & (
+  | { content?: null }
+  | ({ content: string } & (
+      | { expectedCommit: string }
+      | { expectedContentHash: string }
+    ))
+);
 
 export interface AkbStorageVaultOptions {
   vault?: string | null;
@@ -1322,6 +1342,10 @@ function makeDocsFacade(
       appendOptional(params, "depth", options.depth);
       appendOptional(params, "include_hashes", options.includeHashes);
       appendOptional(params, "include_archived", options.includeArchived);
+      appendOptional(params, "archive_scope", options.archiveScope);
+      appendOptional(params, "content_type", options.contentType);
+      appendOptional(params, "page_size", options.pageSize);
+      appendOptional(params, "cursor", options.cursor);
       const query = params.size > 0 ? `?${params}` : "";
       return request<import("./core/schema.gen.js").AkbDocumentEnvelope>(
         `/browse/${encodePathSegment(vault)}${query}`,
@@ -1713,6 +1737,7 @@ function documentPutPayload(
 ): Record<string, unknown> {
   const vault = resolveDocumentVault(input.vault ?? defaultVault);
   return omitUndefined({
+    idempotency_key: input.idempotencyKey,
     vault,
     collection: input.collection,
     title: input.title,
@@ -1730,6 +1755,7 @@ function documentPutPayload(
 
 function documentUpdatePayload(input: AkbDocumentUpdateInput): Record<string, unknown> {
   return omitUndefined({
+    idempotency_key: input.idempotencyKey,
     content: input.content,
     title: input.title,
     type: input.type,

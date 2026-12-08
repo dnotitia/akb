@@ -15,13 +15,14 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
 import asyncpg
 
 from app.exceptions import ConflictError, NotFoundError, ValidationError
 from app.repositories.events_repo import emit_event
 from app.repositories.native_revision_repo import NativeRevisionRepository
+from app.services import native_document_assets
 from app.services.m1_reference_payload_store import (
     M1ReferencePayloadStore,
     PreparedReferencePayload,
@@ -191,6 +192,7 @@ class NativeRevisionService:
         summary: str | None,
         requested_resource_id: uuid.UUID | None = None,
         expected_resource_id: uuid.UUID | None = None,
+        allow_unavailable_asset_refs: bool = False,
     ) -> str:
         canonical = json.dumps(
             {
@@ -209,6 +211,7 @@ class NativeRevisionService:
                     str(requested_resource_id) if requested_resource_id is not None else None
                 ),
                 "expected_resource_id": str(expected_resource_id) if expected_resource_id is not None else None,
+                **({"allow_unavailable_asset_refs": True} if allow_unavailable_asset_refs else {}),
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -230,6 +233,7 @@ class NativeRevisionService:
         subject: str | None,
         summary: str | None,
         expected_resource_id: uuid.UUID | None = None,
+        retain_document_assets: bool = True,
     ) -> str:
         canonical = json.dumps(
             {
@@ -244,6 +248,7 @@ class NativeRevisionService:
                 "subject": subject,
                 "summary": summary,
                 "expected_resource_id": str(expected_resource_id) if expected_resource_id is not None else None,
+                **({"retain_document_assets": False} if not retain_document_assets else {}),
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -275,6 +280,34 @@ class NativeRevisionService:
             occurred_at=row["occurred_at"],
             idempotent_replay=replay,
         )
+
+    async def find_request_result(
+        self, *, namespace_id: uuid.UUID, mutation_id: uuid.UUID, fingerprint: str,
+    ) -> NativeMutationResult | None:
+        """Read a committed receipt before the facade generates dynamic fields.
+
+        This is internal; callers must authorize the current request first.
+        Publication still checks the same identity under the mutation lock,
+        so this optimistic lookup does not arbitrate concurrent requests.
+        """
+        async with self.pool.acquire() as conn:
+            prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
+        if prior is None:
+            return None
+        if prior["request_fingerprint"] != fingerprint:
+            raise ConflictError("Native idempotency key was reused with different input")
+        return self._from_row(prior, replay=True)
+
+    @staticmethod
+    def _request_fingerprint(value: str | None, fallback: str) -> str:
+        # Only the trusted facade supplies this server-computed request hash.
+        # Generated timestamps, paths and merged metadata are deliberately not
+        # the public retry identity. Internal callers keep their payload hash.
+        if value is None:
+            return fallback
+        if len(value) != 64 or any(ch not in "0123456789abcdef" for ch in value):
+            raise ValidationError("Request fingerprint must be a SHA-256 digest")
+        return value
 
     @staticmethod
     def _opaque_revision_id() -> str:
@@ -412,6 +445,8 @@ class NativeRevisionService:
         summary: str | None = None,
         expected_digest: str | None = None,
         expected_size: int | None = None,
+        allow_unavailable_asset_refs: bool = False,
+        request_fingerprint: str | None = None,
     ) -> NativeMutationResult:
         self._validate_common(surface=surface, path=path, actor=actor, mutation_id=mutation_id)
         if resource_id is not None and not isinstance(resource_id, uuid.UUID):
@@ -434,6 +469,9 @@ class NativeRevisionService:
             subject=subject,
             summary=summary,
             prepared=prepared,
+            asset_ids=await native_document_assets.image_ids(payload) if surface == "document" else set(),
+            allow_unavailable_asset_refs=allow_unavailable_asset_refs,
+            request_fingerprint=request_fingerprint,
         )
         await self._hit("authority.after_commit_before_response")
         return result
@@ -454,6 +492,7 @@ class NativeRevisionService:
         summary: str | None = None,
         expected_digest: str | None = None,
         expected_size: int | None = None,
+        allow_unavailable_asset_refs: bool = False,
     ) -> NativeMutationResult:
         """Create text within an existing caller-owned PostgreSQL transaction."""
         if not conn.is_in_transaction():
@@ -483,6 +522,8 @@ class NativeRevisionService:
             summary=summary,
             prepared=prepared,
             conn=conn,
+            asset_ids=await native_document_assets.image_ids(payload) if surface == "document" else set(),
+            allow_unavailable_asset_refs=allow_unavailable_asset_refs,
         )
 
     async def _create_prepared_text(
@@ -498,10 +539,13 @@ class NativeRevisionService:
         subject: str | None,
         summary: str | None,
         prepared: PreparedReferencePayload,
+        asset_ids: set[uuid.UUID],
+        allow_unavailable_asset_refs: bool,
         conn: asyncpg.Connection | None = None,
+        request_fingerprint: str | None = None,
     ) -> NativeMutationResult:
         await self._hit("payload.after_verified")
-        fingerprint = self._fingerprint(
+        fingerprint = self._request_fingerprint(request_fingerprint, self._fingerprint(
             action="create",
             namespace_id=namespace_id,
             surface=surface,
@@ -513,7 +557,8 @@ class NativeRevisionService:
             subject=subject,
             summary=summary,
             requested_resource_id=resource_id,
-        )
+            allow_unavailable_asset_refs=allow_unavailable_asset_refs,
+        ))
         await self._hit("payload.after_prepare_before_tx")
         result = await self._publish_create(
             namespace_id=namespace_id,
@@ -528,6 +573,8 @@ class NativeRevisionService:
             fingerprint=fingerprint,
             resource_id=resource_id,
             conn=conn,
+            asset_ids=asset_ids,
+            allow_unavailable_asset_refs=allow_unavailable_asset_refs,
         )
         return result
 
@@ -545,6 +592,8 @@ class NativeRevisionService:
         prepared: PreparedReferencePayload,
         fingerprint: str,
         resource_id: uuid.UUID | None,
+        asset_ids: set[uuid.UUID],
+        allow_unavailable_asset_refs: bool,
         conn: asyncpg.Connection | None = None,
     ) -> NativeMutationResult:
         resource_id = resource_id or uuid.uuid4()
@@ -622,6 +671,12 @@ class NativeRevisionService:
                     occurred_at=occurred_at,
                 )
                 await self._hit("authority.after_head")
+                if surface == "document":
+                    await native_document_assets.publish(
+                        conn, namespace_id=namespace_id, resource_id=resource_id,
+                        path=path, revision_id=revision_id, asset_ids=asset_ids,
+                        allow_unavailable=allow_unavailable_asset_refs,
+                    )
                 await self._hit("authority.after_path")
                 if reused_alias is not None:
                     await self.repository.retire_live_alias(
@@ -696,6 +751,7 @@ class NativeRevisionService:
         expected_size: int | None = None,
         notification_previous_status: str | None = None,
         notification_status: str | None = None,
+        request_fingerprint: str | None = None,
     ) -> NativeMutationResult:
         self._validate_common(surface=surface, path=path, actor=actor, mutation_id=mutation_id)
         self._validate_expected_revision(expected_revision_id)
@@ -707,7 +763,7 @@ class NativeRevisionService:
             expected_size=expected_size,
         )
         await self._hit("payload.after_verified")
-        fingerprint = self._fingerprint(
+        fingerprint = self._request_fingerprint(request_fingerprint, self._fingerprint(
             action="replace",
             namespace_id=namespace_id,
             surface=surface,
@@ -719,7 +775,7 @@ class NativeRevisionService:
             subject=subject,
             summary=summary,
             expected_resource_id=expected_resource_id,
-        )
+        ))
         await self._hit("payload.after_prepare_before_tx")
         result = await self._publish_replace(
             namespace_id=namespace_id,
@@ -734,6 +790,7 @@ class NativeRevisionService:
             summary=summary,
             prepared=prepared,
             fingerprint=fingerprint,
+            asset_ids=await native_document_assets.image_ids(payload) if surface == "document" else set(),
             notification_previous_status=notification_previous_status,
             notification_status=notification_status,
         )
@@ -755,6 +812,7 @@ class NativeRevisionService:
         summary: str | None,
         prepared: PreparedReferencePayload,
         fingerprint: str,
+        asset_ids: set[uuid.UUID],
         notification_previous_status: str | None = None,
         notification_status: str | None = None,
     ) -> NativeMutationResult:
@@ -786,6 +844,11 @@ class NativeRevisionService:
                         f"{expected_revision_id}, current Head is {parent_revision_id}"
                     )
                 resource_id = resource["resource_id"]
+
+                previous_ids = (
+                    await native_document_assets.locked_head_image_ids(conn, self.repository, resource_id)
+                    if surface == "document" else set()
+                )
 
                 occurred_at = datetime.now(UTC)
                 await self.repository.insert_manifest(
@@ -828,6 +891,12 @@ class NativeRevisionService:
                     occurred_at=occurred_at,
                 )
                 await self._hit("authority.after_head")
+                if surface == "document":
+                    await native_document_assets.publish(
+                        conn, namespace_id=namespace_id, resource_id=resource_id,
+                        path=current_path, revision_id=revision_id, asset_ids=asset_ids,
+                        previous_ids=previous_ids, previous_revision_id=parent_revision_id,
+                    )
                 await self._hit("authority.after_path")
                 await self.repository.insert_activity(
                     conn,
@@ -934,6 +1003,7 @@ class NativeRevisionService:
             summary=summary,
             prepared=prepared,
             fingerprint=fingerprint,
+            asset_ids=await native_document_assets.image_ids(payload) if surface == "document" else set(),
         )
         await self._hit("authority.after_commit_before_response")
         return result
@@ -953,6 +1023,7 @@ class NativeRevisionService:
         summary: str | None,
         prepared: PreparedReferencePayload,
         fingerprint: str,
+        asset_ids: set[uuid.UUID],
     ) -> NativeMutationResult:
         revision_id = await self._allocate_revision_id()
         manifest_id = uuid.uuid4()
@@ -1045,6 +1116,11 @@ class NativeRevisionService:
                         occurred_at=occurred_at,
                     )
                     await self._hit("authority.after_head")
+                    if surface == "document":
+                        await native_document_assets.publish(
+                            conn, namespace_id=namespace_id, resource_id=expected_resource_id,
+                            path=path, revision_id=revision_id, asset_ids=asset_ids,
+                        )
                     await self._hit("authority.after_path")
                     if reused_alias is not None:
                         await self.repository.retire_live_alias(
@@ -1228,6 +1304,10 @@ class NativeRevisionService:
                     )
                     if head is None or head["payload_manifest_id"] is None:
                         raise ReferencePayloadIntegrityError("Live native Head does not pin a payload manifest")
+                    asset_ids = (
+                        await native_document_assets.locked_head_image_ids(conn, self.repository, resource_id)
+                        if surface == "document" else set()
+                    )
                     occurred_at = datetime.now(UTC)
                     await self.repository.copy_manifest(
                         conn,
@@ -1288,6 +1368,13 @@ class NativeRevisionService:
                         occurred_at=occurred_at,
                     )
                     await self._hit("authority.after_alias")
+                    if surface == "document":
+                        await native_document_assets.publish(
+                            conn, namespace_id=namespace_id, resource_id=resource_id,
+                            path=path_to, revision_id=revision_id, asset_ids=asset_ids,
+                            previous_ids=asset_ids, previous_revision_id=parent_revision_id,
+                            previous_path=old_path,
+                        )
                     await self.repository.insert_activity(
                         conn,
                         activity_event_id=activity_id,
@@ -1349,6 +1436,7 @@ class NativeRevisionService:
         message: str | None = None,
         subject: str | None = None,
         summary: str | None = None,
+        retain_document_assets: bool = True,
     ) -> NativeMutationResult:
         self._validate_common(
             surface=surface,
@@ -1369,6 +1457,7 @@ class NativeRevisionService:
             subject=subject,
             summary=summary,
             expected_resource_id=expected_resource_id,
+            retain_document_assets=retain_document_assets,
         )
         result = await self._publish_delete(
             namespace_id=namespace_id,
@@ -1382,6 +1471,7 @@ class NativeRevisionService:
             subject=subject,
             summary=summary,
             fingerprint=fingerprint,
+            retain_document_assets=retain_document_assets,
         )
         await self._hit("authority.after_commit_before_response")
         return result
@@ -1400,6 +1490,7 @@ class NativeRevisionService:
         subject: str | None,
         summary: str | None,
         fingerprint: str,
+        retain_document_assets: bool,
     ) -> NativeMutationResult:
         revision_id = await self._allocate_revision_id()
         activity_id = uuid.uuid4()
@@ -1451,6 +1542,12 @@ class NativeRevisionService:
                     invalidation_intent_id=intent_id,
                 )
                 await self._hit("authority.after_revision")
+                if surface == "document" and retain_document_assets:
+                    asset_ids = await native_document_assets.locked_head_image_ids(conn, self.repository, resource_id)
+                    await native_document_assets.retain_for_delete(
+                        conn, namespace_id=namespace_id, resource_id=resource_id,
+                        path=current_path, revision_id=parent_revision_id, asset_ids=asset_ids,
+                    )
                 await self.repository.set_head(
                     conn,
                     resource_id=resource_id,
@@ -1659,6 +1756,12 @@ class NativeRevisionService:
         surface: str,
         path_like: str | None = None,
         max_slashes: int | None = None,
+        resource_ids: list[uuid.UUID] | None = None,
+        paths: list[str] | None = None,
+        excluded_paths: list[str] | None = None,
+        before: tuple[datetime, uuid.UUID] | None = None,
+        limit: int | None = None,
+        conn: asyncpg.Connection | None = None,
     ) -> list[NativeRevisionSnapshot]:
         """Read and verify every live Head under a namespace in one query.
 
@@ -1668,11 +1771,17 @@ class NativeRevisionService:
         as browse would otherwise pay several sequential round-trips per
         Resource.
         """
+        bounded: dict[str, Any] = {}
+        for key, value in (("resource_ids", resource_ids), ("paths", paths), ("excluded_paths", excluded_paths),
+                           ("before", before), ("limit", limit), ("conn", conn)):
+            if value is not None:
+                bounded[key] = value
         rows = await self.repository.list_live_heads_with_payloads(
             namespace_id=namespace_id,
             surface=surface,
             path_like=path_like,
             max_slashes=max_slashes,
+            **bounded,
         )
         for row in rows:
             if row["revision_id"] is None:

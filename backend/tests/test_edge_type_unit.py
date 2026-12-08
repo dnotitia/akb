@@ -34,7 +34,7 @@ from app.config import settings
 # storage directory; point it somewhere writable before that import.
 settings.git_storage_path = tempfile.mkdtemp(prefix="akb-edge-type-unit-")
 
-from app.services import kg_service
+from app.services import document_counters, kg_service
 from app.services.kg_service import DEFAULT_EDGE_TYPE, EDGE_TYPES, resolve_edge_type
 from mcp_server import server
 
@@ -339,7 +339,15 @@ async def test_relations_filtered_by_type_still_serve_edge_type(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_provenance_relations_carry_edge_type(monkeypatch):
+    # The legacy catalog arm; both arms serve their relations through
+    # `get_resource_relations`, which is what this test is about.
+    monkeypatch.setattr(document_counters, "native_documents_are_authoritative", lambda: False)
+
     class _Connection:
+        async def fetchval(self, query: str, *_args):
+            assert "FROM vaults" in query, query
+            return VAULT
+
         async def fetchrow(self, query: str, *_args):
             assert "FROM documents d" in query, query
             return {

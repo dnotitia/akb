@@ -59,7 +59,7 @@ from app.services.kg_service import (
 from app.services.uri_service import doc_uri
 from mcp_server import server
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _DSN = os.environ.get(

@@ -7,6 +7,8 @@ import re
 import uuid
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 from app.api.deps import get_current_user
@@ -16,11 +18,12 @@ from app.api.routes.admin_auth import (
     get_product_admin_mutation,
 )
 from app.config import settings
-from app.exceptions import ForbiddenError
+from app.exceptions import AKBError, ForbiddenError
 from app.models.admin_sso import (
     SsoIdentityMigrationResponse,
     SsoProviderCatalogResponse,
     SsoProviderMutationResponse,
+    SsoRealmAccountResidueResponse,
 )
 from app.services import audit_log
 from app.sso.keycloak_admin import (
@@ -40,7 +43,15 @@ from app.sso.models import (
     ProviderMutationReadback,
     ProviderReadback,
 )
+from app.sso.realm_residue import realm_account_residue
 from app.sso.registry import provider_types
+from app.sso.identity_operations import (
+    provider_credentials_guard,
+    provider_initialization_guard,
+    provider_mutation_guard,
+)
+from app.api.routes.admin_sso_operations import router as operations_router
+from app.api.routes.admin_sso_operation_requests import router as operation_requests_router
 
 
 class ConfigureProviderRequest(BaseModel):
@@ -55,6 +66,52 @@ class ConfigureProviderRequest(BaseModel):
     # authenticated route validates the raw value and returns a value-less
     # provider error, while OpenAPI still describes a nullable string.
     client_secret: SkipValidation[str] | None = Field(default=None, repr=False)
+
+
+class InitializeProviderRequest(ConfigureProviderRequest):
+    # This route is create-only; a new provider must receive a credential.
+    client_secret: SkipValidation[str] = Field(repr=False)
+    expected_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    secret_revision: str = Field(min_length=1, max_length=255)
+    expected_target_id: uuid.UUID | None = None
+    expected_realm_id: uuid.UUID | None = None
+
+
+class ProviderClientCredentialsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_id: str = Field(min_length=1, max_length=255)
+    # Write-only, validated in the value-less domain boundary like configure.
+    client_secret: SkipValidation[str] | None = Field(default=None, repr=False)
+    expected_fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
+    secret_revision: str | None = Field(default=None, min_length=1, max_length=255)
+    expected_target_id: uuid.UUID | None = None
+    expected_realm_id: uuid.UUID | None = None
+
+
+class _ValueLessValidationRoute(APIRoute):
+    """Refuse a malformed credential request without reflecting any of it.
+
+    FastAPI's validation error carries the rejected input, and for a missing or
+    unknown field that input is the whole body, client secret included.
+    """
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def value_less_handler(request):
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "message": "SSO provider configuration is invalid",
+                        "code": "provider_client_credentials_request_invalid",
+                    },
+                ) from None
+
+        return value_less_handler
 
 
 class IdentityMigrationRequest(BaseModel):
@@ -149,6 +206,10 @@ def _require_sso_mode() -> None:
 
 
 router = APIRouter(dependencies=[Depends(_require_sso_mode)])
+credentials_router = APIRouter(
+    dependencies=[Depends(_require_sso_mode)],
+    route_class=_ValueLessValidationRoute,
+)
 
 
 async def get_sso_provider_control_actor(
@@ -158,13 +219,13 @@ async def get_sso_provider_control_actor(
 ) -> ProductAdminActor:
     """Resolve the browser administrator or the platform's service administrator.
 
-    The bearer exception is deliberately local to provider catalog/configuration
-    and enable/disable routes. It does not change the general product-admin
+    The bearer exception is deliberately local to provider catalog/configuration,
+    client-credential and enable/disable routes. It does not change the general product-admin
     dependency and therefore does not turn a service token into a browser admin
     session. ``get_current_user`` still enforces the token's method scope before
     this stricter service-admin conjunction is checked.
     """
-    if authorization:
+    if authorization is not None:
         actor = await get_current_user(request)
         if (
             not actor.is_admin
@@ -356,7 +417,9 @@ async def configure_sso_provider(
             client_id=request.client_id,
             client_secret=raw_secret,
         )
-        mutation = await get_keycloak_provider_control().configure(spec)
+        async with provider_mutation_guard(alias, actor) as complete:
+            mutation = await get_keycloak_provider_control().configure(spec)
+            await complete(mutation.after)
     except ProviderControlError as error:
         _audit(
             "admin.sso.provider.configure",
@@ -390,10 +453,12 @@ async def _toggle_sso_provider(
     verb = "enable" if enabled else "disable"
     _audit(f"admin.sso.provider.{verb}.requested", actor, alias)
     try:
-        mutation = await get_keycloak_provider_control().set_enabled(
-            alias,
-            enabled=enabled,
-        )
+        async with provider_mutation_guard(alias, actor, enabled=enabled) as complete:
+            mutation = await get_keycloak_provider_control().set_enabled(
+                alias,
+                enabled=enabled,
+            )
+            await complete(mutation.after)
     except ProviderControlError as error:
         _audit(
             f"admin.sso.provider.{verb}",
@@ -438,6 +503,94 @@ async def disable_sso_provider(
     actor: ProductAdminActor = Depends(get_sso_provider_control_actor),
 ):
     return await _toggle_sso_provider(alias, enabled=False, actor=actor)
+
+
+@credentials_router.put(
+    "/admin/sso/providers/{alias}/initialize",
+    response_model=SsoProviderMutationResponse,
+    summary="Initialize an absent, disabled SSO provider",
+)
+async def initialize_sso_provider(
+    alias: str,
+    request: InitializeProviderRequest,
+    actor: ProductAdminActor = Depends(get_sso_provider_control_actor),
+):
+    action = "admin.sso.provider.initialize"
+    _audit(f"{action}.requested", actor, alias)
+    try:
+        raw_secret: object = request.client_secret
+        if raw_secret is None:
+            raise ProviderControlError("provider_client_secret_required")
+        if not isinstance(raw_secret, str):
+            raise ProviderControlError("provider_client_secret_invalid")
+        spec = ProviderConfigureSpec(
+            provider_type=request.provider_type, alias=alias, display_name=request.display_name,
+            issuer=request.issuer, discovery_url=request.discovery_url,
+            client_id=request.client_id, client_secret=raw_secret,
+        )
+        async with provider_initialization_guard(
+            alias, actor, expected_fingerprint=request.expected_fingerprint,
+            secret_revision=request.secret_revision, expected_target_id=request.expected_target_id,
+            expected_realm_id=request.expected_realm_id,
+        ) as guard:
+            mutation = await guard.control.configure(spec, require_absent=True)
+            await guard.complete(mutation)
+    except ProviderControlError as error:
+        _audit(action, actor, alias, outcome="error", code=error.code)
+        _raise_control_error(error)
+    except AKBError as error:
+        _audit(action, actor, alias, outcome="error", code=error.code)
+        raise
+    except Exception:
+        _audit(action, actor, alias, outcome="error", code="internal_error")
+        raise
+    _audit(action, actor, alias, mutation=mutation)
+    return {"provider": mutation.after.admin_view()}
+
+
+@credentials_router.put(
+    "/admin/sso/providers/{alias}/client-credentials",
+    response_model=SsoProviderMutationResponse,
+    summary="Change an SSO provider's upstream client credentials without disabling it",
+)
+async def change_sso_provider_client_credentials(
+    alias: str,
+    request: ProviderClientCredentialsRequest,
+    actor: ProductAdminActor = Depends(get_sso_provider_control_actor),
+):
+    action = "admin.sso.provider.client_credentials"
+    _audit(f"{action}.requested", actor, alias)
+    try:
+        raw_secret: object = request.client_secret
+        if raw_secret is None:
+            raise ProviderControlError("provider_client_secret_required")
+        if not isinstance(raw_secret, str):
+            raise ProviderControlError("provider_client_secret_invalid")
+        async with provider_credentials_guard(
+            alias,
+            actor,
+            expected_fingerprint=request.expected_fingerprint,
+            secret_revision=request.secret_revision, expected_target_id=request.expected_target_id,
+            expected_realm_id=request.expected_realm_id,
+        ) as guard:
+            mutation = await guard.control.set_client_credentials(
+                alias,
+                client_id=request.client_id,
+                client_secret=raw_secret,
+                precondition=guard.check,
+            )
+            await guard.complete(mutation)
+    except ProviderControlError as error:
+        _audit(action, actor, alias, outcome="error", code=error.code)
+        _raise_control_error(error)
+    except AKBError as error:
+        _audit(action, actor, alias, outcome="error", code=error.code)
+        raise
+    except Exception:
+        _audit(action, actor, alias, outcome="error", code="internal_error")
+        raise
+    _audit(action, actor, alias, mutation=mutation)
+    return {"provider": mutation.after.admin_view()}
 
 
 def _prelink_response(
@@ -656,3 +809,29 @@ async def rollback_sso_identity_migration(
         actor,
         operation="rollback",
     )
+
+
+@router.get(
+    "/admin/sso/realm-account-residue",
+    summary="Count realm accounts with neither an AKB binding nor a recorded arrival",
+    response_model=SsoRealmAccountResidueResponse,
+)
+async def read_realm_account_residue(
+    _actor: ProductAdminActor = Depends(get_current_product_admin),
+):
+    """Read-only reconciliation for a signed-in product administrator.
+
+    It uses only the management client's existing read access to realm users
+    and never deletes, disables, or expires an account. A failed realm read is
+    returned as ``state=unavailable`` with null counts, not as an error that a
+    caller might render as an empty list.
+    """
+    return await realm_account_residue(get_keycloak_provider_control())
+
+
+legacy_router = router
+router = APIRouter()
+router.include_router(legacy_router)
+router.include_router(credentials_router)
+router.include_router(operations_router)
+router.include_router(operation_requests_router)

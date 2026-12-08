@@ -14,7 +14,7 @@ concurrency:
   group: images-${{ github.ref }}
   cancel-in-progress: true
 
-# Keep one packaging check alongside the five existing test/static checks.
+# Keep one packaging check alongside the test and static checks.
 # PostgreSQL is already built and run in live-DB and runtime E2E; application
 # image builds still catch packaging failures that those jobs cannot (#669).
 jobs:
@@ -53,6 +53,8 @@ jobs:
         with:
           context: backend
           file: backend/Dockerfile
+          build-args: |
+            AKB_SOURCE_REVISION=${{ github.sha }}
           push: false
           cache-from: type=gha,scope=akb-ci-backend
           cache-to: type=gha,mode=max,scope=akb-ci-backend

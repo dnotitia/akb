@@ -65,8 +65,8 @@ async function fixture(page: Page, scene = fixtureScene(), options: {
     requests.push(url);
     const path = url.pathname;
     if (path.endsWith("/auth/config")) return route.fulfill({ json: {
-      schema_version: 2, auth_mode: "local", local_auth: { enabled: true },
-      keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false },
+      schema_version: 3, auth_mode: "local", local_auth: { enabled: true },
+      keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/",
     } });
     if (path.endsWith("/auth/me")) return route.fulfill({ json: {
       user_id: "graph-fixture-user", username: "reviewer", display_name: "Graph reviewer",
@@ -192,7 +192,9 @@ async function expectNonblankCanvas(page: Page) {
 
 async function graphReady(page: Page, count: number) {
   const host = page.getByTestId("graph-canvas");
-  await expect(host).toBeVisible();
+  // The 3D viewer is a lazy chunk on software WebGL. On a 4-vCPU runner it
+  // mounts about 5 s after navigation, which is the default expect timeout.
+  await expect(host).toBeVisible({ timeout: 15_000 });
   await expect(host).toHaveAccessibleName(new RegExp("^3D knowledge graph: " + count + " resources?\\b"));
   const canvas = host.locator("canvas").first();
   await expect(canvas).toBeVisible();

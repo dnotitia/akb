@@ -11,6 +11,14 @@ import {
 import type { ComponentPropsWithoutRef, DragEventHandler, ReactNode } from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { EditorContent, useEditor } from '@tiptap/react'
+import { createPortal } from 'react-dom'
+import { MarkdownViewerReadingTools, type MarkdownViewerReadingOptions } from './markdown-reading-tools.js'
+import { MarkdownViewerFootnotes } from './markdown-footnotes.js'
+import { installHeadingPresentation } from './markdown-heading-presentation.js'
+export { findReadingTextMatches, revealMarkdownTarget } from './markdown-reading-tools.js'
+export type { MarkdownViewerReadingOptions, MarkdownViewerCodeBlock, ReadingTextMatch } from './markdown-reading-tools.js'
+import { Plugin, PluginKey, type EditorState } from '@tiptap/pm/state'
+import { Decoration, DecorationSet } from '@tiptap/pm/view'
 import type { Editor } from '@tiptap/core'
 import {
   Bold,
@@ -660,11 +668,14 @@ function releaseMarkdownResolution(resolution: MarkdownTargetResolution | undefi
   }
 }
 
+/** Presentation widgets are React-owned, not authored Markdown DOM. */
+function markdownContentElements<T extends HTMLElement>(root: HTMLElement, selector: string): T[] {
+  return Array.from(root.querySelectorAll<T>(selector)).filter(element => !element.closest('[data-markdown-leading-adornment]'))
+}
+
 function markdownKeyboardControls(root: HTMLElement): HTMLElement[] {
   return Array.from(
-    root.querySelectorAll<HTMLElement>(
-      'a[href]:not([aria-disabled="true"]), a[data-markdown-reference-runtime-url][role="link"]:not([aria-disabled="true"]), input[type="checkbox"]:not(:disabled), pre[data-markdown-code][tabindex="0"]',
-    ),
+    markdownContentElements<HTMLElement>(root, 'a[href]:not([aria-disabled="true"]), a[data-markdown-reference-runtime-url][role="link"]:not([aria-disabled="true"]), input[type="checkbox"]:not(:disabled), pre[data-markdown-code][tabindex="0"]'),
   )
 }
 
@@ -707,95 +718,26 @@ export function MarkdownSurface({
   }, [editor])
 
   useLayoutEffect(() => {
-    const root = editor?.view.dom
-    if (!root) return
-
-    const addedClasses = (contentClassName ?? '').split(/\s+/).filter(Boolean).filter(
-      className => !root.classList.contains(className),
-    )
-    root.classList.add(...addedClasses)
-
-    const previousAttributes = new Map<string, string | null>()
-    for (const [name, value] of Object.entries(contentAttributes ?? {})) {
-      previousAttributes.set(name, root.getAttribute(name))
-      if (value === null || value === undefined) root.removeAttribute(name)
-      else root.setAttribute(name, String(value))
-    }
-
-    return () => {
-      root.classList.remove(...addedClasses)
-      for (const [name, value] of previousAttributes) {
-        if (value === null) root.removeAttribute(name)
-        else root.setAttribute(name, value)
+    if (!editor || (!contentClassName && !contentAttributes)) return
+    // ProseMirror refreshes root attributes when plugins change. Keep product
+    // roles, labels and classes in that same owner rather than mutating its DOM.
+    const previous = editor.view.props.attributes
+    const attributes = (state: EditorState) => {
+      const result = { ...(typeof previous === 'function' ? previous(state) : previous) }
+      for (const [name, value] of Object.entries(contentAttributes ?? {})) {
+        if (value === null || value === undefined) delete result[name]
+        else result[name] = String(value)
       }
+      if (contentClassName) result.class = [result.class, contentClassName].filter(Boolean).join(' ')
+      return result
     }
+    editor.view.setProps({ attributes })
+    return () => { if (!editor.isDestroyed && editor.view.props.attributes === attributes) editor.view.setProps({ attributes: previous }) }
   }, [contentAttributes, contentClassName, editor])
 
   useLayoutEffect(() => {
-    const root = editor?.view.dom
-    if (!root || editable || !headings) return
-
-    const managed = new Map<HTMLElement, { tagName: string; id: string | null }>()
-    const apply = () => {
-      const offset = Math.trunc(headings.levelOffset ?? 0)
-      root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6').forEach((heading, index) => {
-        const original = managed.get(heading) ?? {
-          tagName: heading.tagName.toLowerCase(),
-          id: heading.getAttribute('id'),
-        }
-        managed.set(heading, original)
-        const sourceLevel = Number(original.tagName.slice(1))
-        const nextLevel = Math.max(1, Math.min(6, sourceLevel + offset))
-        let target = heading
-        const tagName = `h${nextLevel}`
-        if (heading.tagName.toLowerCase() !== tagName) {
-          const replacement = root.ownerDocument.createElement(tagName)
-          for (const attribute of Array.from(heading.attributes)) {
-            replacement.setAttribute(attribute.name, attribute.value)
-          }
-          replacement.innerHTML = heading.innerHTML
-          heading.replaceWith(replacement)
-          managed.delete(heading)
-          managed.set(replacement, original)
-          target = replacement
-        }
-        const id = headings.ids?.[index]
-        if (id) target.id = id
-        else if (original.id === null) target.removeAttribute('id')
-        else target.id = original.id
-      })
-    }
-
-    const restore = () => {
-      for (const [heading, original] of managed) {
-        if (!heading.isConnected) continue
-        let target = heading
-        if (heading.tagName.toLowerCase() !== original.tagName) {
-          const replacement = root.ownerDocument.createElement(original.tagName)
-          for (const attribute of Array.from(heading.attributes)) {
-            replacement.setAttribute(attribute.name, attribute.value)
-          }
-          replacement.innerHTML = heading.innerHTML
-          heading.replaceWith(replacement)
-          target = replacement
-        }
-        if (original.id === null) target.removeAttribute('id')
-        else target.id = original.id
-      }
-    }
-
-    apply()
-    editor.on('transaction', apply)
-    const observer = typeof MutationObserver === 'undefined'
-      ? null
-      : new MutationObserver(apply)
-    observer?.observe(root, { childList: true, subtree: true })
-
-    return () => {
-      editor.off('transaction', apply)
-      observer?.disconnect()
-      restore()
-    }
+    if (!editor || editable || !headings) return
+    return installHeadingPresentation(editor, headings)
   }, [editable, editor, headings])
 
   useLayoutEffect(() => {
@@ -815,7 +757,7 @@ export function MarkdownSurface({
       }
     >()
     const apply = () => {
-      for (const table of root.querySelectorAll<HTMLTableElement>('table')) {
+      for (const table of markdownContentElements<HTMLTableElement>(root, 'table')) {
         const addedClasses = addedTableClasses.get(table) ?? tableClasses.filter(
           className => !table.classList.contains(className),
         )
@@ -883,29 +825,29 @@ export function MarkdownSurface({
     if (!root || !editor) return
 
     const applyLocaleNames = () => {
-      root.querySelectorAll<HTMLElement>('pre[data-markdown-code]').forEach(code => {
+      markdownContentElements<HTMLElement>(root, 'pre[data-markdown-code]').forEach(code => {
         const language = code.dataset.markdownCodeLanguage || undefined
         setAttributeIfChanged(code, 'aria-label', messages.codeRegion(language))
       })
-      root.querySelectorAll<HTMLElement>('li[data-checked]').forEach(task => {
+      markdownContentElements<HTMLElement>(root, 'li[data-checked]').forEach(task => {
         const checkbox = task.querySelector<HTMLInputElement>('input[type="checkbox"]')
         if (!checkbox) return
         const text = markdownTaskText(task)
         const label = messages.taskCheckbox(text)
         setAttributeIfChanged(checkbox, 'aria-label', label)
       })
-      root.querySelectorAll<HTMLTableElement>('table').forEach(table => {
+      markdownContentElements<HTMLTableElement>(root, 'table').forEach(table => {
         setAttributeIfChanged(
           table,
           'aria-label',
           editable ? messages.table.editableTable : messages.table.readOnlyTable,
         )
       })
-      root.querySelectorAll<HTMLElement>('div[data-markdown-table-wrapper="true"]').forEach(wrapper => {
+      markdownContentElements<HTMLElement>(root, 'div[data-markdown-table-wrapper="true"]').forEach(wrapper => {
         setAttributeIfChanged(wrapper, 'role', 'region')
         setAttributeIfChanged(wrapper, 'aria-label', messages.table.scrollable)
       })
-      root.querySelectorAll<HTMLElement>('[data-markdown-image-frame]').forEach(frame => {
+      markdownContentElements<HTMLElement>(root, '[data-markdown-image-frame]').forEach(frame => {
         const state = frame.dataset.markdownImageState
         if (state === 'available') return
         const image = frame.querySelector<HTMLImageElement>('img[data-markdown-target], img[data-markdown-image]')
@@ -918,7 +860,7 @@ export function MarkdownSurface({
         const message = frame.querySelector<HTMLElement>('[data-markdown-image-message]')
         if (message && message.textContent !== label) message.textContent = label
       })
-      root.querySelectorAll<HTMLElement>('[data-markdown-resolution="unavailable"]').forEach(element => {
+      markdownContentElements<HTMLElement>(root, '[data-markdown-resolution="unavailable"]').forEach(element => {
         const target = element.dataset.markdownTarget
         const resolution = target ? resolutions.get(target) : undefined
         if (resolution?.status === 'unavailable' && resolution.label) return
@@ -929,7 +871,7 @@ export function MarkdownSurface({
           setAttributeIfChanged(element, 'aria-label', messages.reference.unavailable)
         }
       })
-      root.querySelectorAll<HTMLElement>('[data-markdown-reference="true"]').forEach(element => {
+      markdownContentElements<HTMLElement>(root, '[data-markdown-reference="true"]').forEach(element => {
         const status = element.dataset.markdownReferenceResolution
         if (status === 'pending') {
           setAttributeIfChanged(element, 'title', messages.reference.resolving)
@@ -962,7 +904,7 @@ export function MarkdownSurface({
     const root = editor?.view.dom
     if (!root) return
 
-    root.querySelectorAll<HTMLImageElement>('img[data-markdown-image], img[data-markdown-target]').forEach(
+    markdownContentElements<HTMLImageElement>(root, 'img[data-markdown-image], img[data-markdown-target]').forEach(
       element => {
         if (image?.referrerPolicy) element.setAttribute('referrerpolicy', image.referrerPolicy)
         else element.removeAttribute('referrerpolicy')
@@ -1109,7 +1051,7 @@ export function MarkdownSurface({
       const managedTargets = new Set(
         extractMarkdownTargets(serializeEditorMarkdown(editor)).map(({ target }) => target),
       )
-      const frames = [...root.querySelectorAll<HTMLElement>('[data-markdown-image-frame]')]
+      const frames = [...markdownContentElements<HTMLElement>(root, '[data-markdown-image-frame]')]
       const framedImages = new Set<HTMLImageElement>()
       for (const frame of frames) {
         const element = frame.querySelector<HTMLImageElement>('img[data-markdown-target], img[data-markdown-image]')
@@ -1121,7 +1063,7 @@ export function MarkdownSurface({
         applyImage(frame, element, target, undefined, managedTargets.has(target))
       }
 
-      root.querySelectorAll<HTMLImageElement>('img[data-markdown-target], img[data-markdown-image]').forEach(element => {
+      markdownContentElements<HTMLImageElement>(root, 'img[data-markdown-target], img[data-markdown-image]').forEach(element => {
         if (framedImages.has(element)) return
         const target = element.dataset.markdownTarget
         if (!target) return
@@ -1129,7 +1071,7 @@ export function MarkdownSurface({
         applyImage(element, element, target, undefined, managedTargets.has(target))
       })
 
-      root.querySelectorAll<HTMLElement>('a[href]').forEach(element => {
+      markdownContentElements<HTMLElement>(root, 'a[href]').forEach(element => {
         if (element.dataset.markdownReference === 'true') return
         const target =
           element.dataset.markdownTarget ??
@@ -1200,14 +1142,13 @@ export function MarkdownSurface({
 
     const applyTaskSemantics = () => {
       if (editable) {
-        root
-          .querySelectorAll<HTMLAnchorElement>('a[href]:not([aria-disabled="true"])')
+        markdownContentElements<HTMLAnchorElement>(root, 'a[href]:not([aria-disabled="true"])')
           .forEach(link => {
             if (!link.hasAttribute('tabindex')) link.tabIndex = 0
           })
       }
 
-      root.querySelectorAll<HTMLElement>('li[data-checked]').forEach(taskItem => {
+      markdownContentElements<HTMLElement>(root, 'li[data-checked]').forEach(taskItem => {
         const checkbox = taskItem.querySelector<HTMLInputElement>('input[type="checkbox"]')
         if (!checkbox) return
 
@@ -1426,8 +1367,7 @@ export function MarkdownSurface({
     }
 
     const applyReferences = () => {
-      root
-        .querySelectorAll<HTMLElement>('[data-markdown-reference="true"]')
+      markdownContentElements<HTMLElement>(root, '[data-markdown-reference="true"]')
         .forEach(applyReference)
     }
 
@@ -1976,6 +1916,12 @@ export function MarkdownEditor({
 }
 
 export interface MarkdownViewerProps extends Omit<MarkdownSurfaceProps, 'editor' | 'editable'> {
+  /** Optional presentation-only code controls, folding and literal text search. */
+  reading?: MarkdownViewerReadingOptions
+  /** Read-only presentation after a leading heading, or before a headingless body. Never serialized. */
+  afterLeadingHeading?: ReactNode
+  /** Read-only presentation before the entire body. Never serialized or searched as source. */
+  beforeContent?: ReactNode
   markdown: string
   profile?: MarkdownProfile
   adapters?: MarkdownAdapters
@@ -1985,6 +1931,9 @@ export interface MarkdownViewerProps extends Omit<MarkdownSurfaceProps, 'editor'
 
 export function MarkdownViewer({
   markdown,
+  reading,
+  afterLeadingHeading,
+  beforeContent,
   profile = 'preserve',
   adapters,
   reference,
@@ -2000,6 +1949,47 @@ export function MarkdownViewer({
     slash: false,
   })
   const rawEditor = getMarkdownEditor(editor)
+  const [adornmentHost] = useState(() => {
+    if (typeof document === 'undefined') return null
+    const element = document.createElement('div')
+    element.dataset.markdownLeadingAdornment = 'true'
+    element.setAttribute('contenteditable', 'false')
+    return element
+  })
+  const [beforeHost] = useState(() => {
+    if (typeof document === 'undefined') return null
+    const element = document.createElement('div')
+    element.dataset.markdownLeadingAdornment = 'true'
+    element.setAttribute('contenteditable', 'false')
+    return element
+  })
+  const hasAdornment = afterLeadingHeading != null && afterLeadingHeading !== false
+  const hasBefore = beforeContent != null && beforeContent !== false
+  useLayoutEffect(() => {
+    if (!rawEditor || !adornmentHost || !beforeHost || (!hasAdornment && !hasBefore)) return
+    const key = new PluginKey('markdownViewerLeadingAdornment')
+    rawEditor.registerPlugin(new Plugin({
+      key,
+      props: {
+        decorations(state) {
+          const first = state.doc.firstChild
+          const position = first?.type.name === 'heading' ? first.nodeSize : 0
+          const decorations = []
+          if (hasBefore) decorations.push(Decoration.widget(0, beforeHost, {
+            key: 'before-content', side: -2, ignoreSelection: true,
+            stopEvent: () => true,
+          }))
+          if (hasAdornment) decorations.push(Decoration.widget(position, adornmentHost, {
+            key: 'leading-adornment', side: -1, ignoreSelection: true,
+            stopEvent: () => true,
+          }))
+          return DecorationSet.create(state.doc, decorations)
+        },
+      },
+    }))
+    return () => { rawEditor.unregisterPlugin(key) }
+  }, [rawEditor, adornmentHost, beforeHost, hasAdornment, hasBefore])
+
   const resolutions = useMarkdownTargetResolutions(
     markdown,
     adapters?.targetResolver,
@@ -2028,15 +2018,21 @@ export function MarkdownViewer({
   }, [rawEditor])
 
   return (
-    <MarkdownSurface
-      {...props}
-      editor={editor}
-      editable={false}
-      resolutions={resolutions}
-      resolvingTargets={Boolean(adapters?.targetResolver)}
-      referenceResolutions={referenceResolutions}
-      resolvingReferences={Boolean(referenceAdapter?.resolve)}
-    />
+    <>
+      <MarkdownSurface
+        {...props}
+        editor={editor}
+        editable={false}
+        resolutions={resolutions}
+        resolvingTargets={Boolean(adapters?.targetResolver)}
+        referenceResolutions={referenceResolutions}
+        resolvingReferences={Boolean(referenceAdapter?.resolve)}
+      />
+      <MarkdownViewerReadingTools editor={rawEditor} options={reading} />
+      <MarkdownViewerFootnotes editor={rawEditor} />
+      {hasAdornment && adornmentHost && createPortal(afterLeadingHeading, adornmentHost)}
+      {hasBefore && beforeHost && createPortal(beforeContent, beforeHost)}
+    </>
   )
 }
 

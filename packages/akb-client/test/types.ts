@@ -242,16 +242,32 @@ const documentPutInput: AkbDocumentPutInput = {
 };
 const browsedDocs = await docs.browse({ collection: "guides", depth: 0, includeHashes: true });
 browsedDocs.throwOnError().data.kind satisfies "document";
+const browsePage = browsedDocs.throwOnError().data;
+browsePage.complete satisfies boolean | null | undefined;
+browsePage.scanned satisfies number | null | undefined;
+if (browsePage.next_cursor) await docs.browse({ pageSize: 100, cursor: browsePage.next_cursor });
+await docs.browse({ contentType: "collections", pageSize: 100, cursor: "opaque", archiveScope: "all" });
+// @ts-expect-error paging resource kinds use the API's plural names.
+docs.browse({ contentType: "document" });
 const fetchedDoc = await docs.get("guides/readme.md", { version: "abc1234" });
 fetchedDoc.throwOnError().data.content satisfies string | null | undefined;
 const putDoc = await docs.put(documentPutInput);
 putDoc.throwOnError().data.kind satisfies "document_write";
 const updatedDoc = await docs.update("guides/readme.md", {
   summary: "Fresh summary",
-  expectedCommit: "abc1234",
-  expectedContentHash: "hash1234",
+  expectedCommit: "a".repeat(40),
+  expectedContentHash: "b".repeat(64),
 });
 updatedDoc.throwOnError().data.current_commit satisfies string | null | undefined;
+docs.update("guides/readme.md", { content: "new body", expectedCommit: "a".repeat(40) });
+docs.update("guides/readme.md", { content: "", expectedContentHash: "b".repeat(64) });
+docs.update("guides/readme.md", { content: null, title: "metadata only" });
+docs.put({ collection: "guides", title: "Draft", content: "body", idempotencyKey: "11111111-2222-4333-8444-555555555555" });
+docs.update("guides/readme.md", { content: "body", expectedCommit: "a".repeat(40), idempotencyKey: "11111111-2222-4333-8444-555555555556" });
+// @ts-expect-error Whole-body replacement requires a read condition.
+docs.update("guides/readme.md", { content: "unprotected body" });
+// @ts-expect-error Null conditions do not authorize a full replacement.
+docs.update("guides/readme.md", { content: "", expectedCommit: null });
 const deletedDoc = await docs.delete("guides/readme.md");
 deletedDoc.throwOnError().data.deleted satisfies boolean | undefined;
 const historyOptions: AkbDocumentHistoryOptions = { vault: "eng", limit: 20 };

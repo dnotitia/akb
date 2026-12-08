@@ -28,7 +28,7 @@
 #       dnseahorse/akb
 
 # ---------- frontend build ----------
-FROM node:22-slim AS frontend-builder
+FROM node:22.23.4-slim AS frontend-builder
 
 WORKDIR /src
 COPY frontend/package.json frontend/pnpm-lock.yaml frontend/pnpm-workspace.yaml ./frontend/
@@ -46,9 +46,10 @@ COPY frontend/ ./frontend/
 RUN cd frontend && pnpm run build
 
 # ---------- MinIO server + mc client ----------
-# IBM mirrors the original upstream server digest after the Quay removal.
+# Pin an upstream-content mirror independently of registry availability.
+# Its amd64 platform manifest is unchanged; existing binary hashes still apply.
 # This image includes both minio and mc; no separate client image is needed.
-FROM icr.io/fusion-open/minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e AS minio
+FROM docker.io/dappros/minio@sha256:624bad2fe79a8613aa3c5c9b765ebcab365080b8445cf1b05c357cc7753725f0 AS minio
 
 # ---------- final image ----------
 FROM pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
@@ -83,15 +84,23 @@ RUN echo "7c5bd8512c6e966455b1d198209358b2d191c77a83ab377c4073281065fb855f  /usr
 # bookworm 3.11 fails with "requires a different Python: 3.11 not in
 # '>=3.14'" — the all-in-one was unbuildable from 0.6.5's 3.14 bump
 # until this.
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+RUN curl -LsSf https://astral.sh/uv/0.12.12/install.sh | sh
 ENV PATH=/root/.local/bin:$PATH
 RUN uv venv --python 3.14 /opt/venv
 
-COPY backend/pyproject.toml /tmp/akb-backend/pyproject.toml
+# Third-party packages come from backend/uv.lock, hash-checked, with no
+# resolution at build time, so this image runs the versions the backend
+# image and CI run (see backend/Dockerfile).
+COPY backend/pyproject.toml backend/uv.lock /tmp/akb-backend/
 COPY backend/app /tmp/akb-backend/app
 COPY backend/mcp_server /tmp/akb-backend/mcp_server
-RUN uv pip install --python /opt/venv/bin/python --no-cache /tmp/akb-backend \
-    && rm -rf /tmp/akb-backend
+RUN UV_PYTHON_DOWNLOADS=never uv export --quiet --locked --no-dev --no-emit-project \
+        --project /tmp/akb-backend --format requirements.txt --no-header \
+        --output-file /tmp/akb-requirements.txt \
+    && uv pip install --python /opt/venv/bin/python --no-cache --no-deps \
+        --require-hashes -r /tmp/akb-requirements.txt \
+    && uv pip install --python /opt/venv/bin/python --no-cache --no-deps /tmp/akb-backend \
+    && rm -rf /tmp/akb-backend /tmp/akb-requirements.txt
 
 # Backend source (used at runtime — venv only carries dependencies).
 COPY backend /app/backend

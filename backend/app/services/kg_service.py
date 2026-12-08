@@ -24,7 +24,7 @@ from typing import Literal, NamedTuple, cast, get_args
 
 from markdown_it import MarkdownIt
 
-from app.exceptions import ValidationError
+from app.exceptions import NotFoundError, ValidationError
 from app.db.postgres import get_pool
 from app.repositories.vault_files_repo import confirmed_file_predicate
 from app.services.asset_service import ASSET_URL_PREFIX
@@ -974,12 +974,12 @@ async def get_resource_relations(
     Every row carries ``kind`` (provenance: implicit | explicit) and
     ``edge_type`` (strength: strong | weak — see :func:`resolve_edge_type`).
 
-    A row also names the resource at its other end: ``name`` is its title when
-    it has one, and a document additionally carries ``title`` / ``doc_type`` /
-    ``tags`` / ``path`` (see :func:`_batch_resolve_labels`, one batch for the
-    whole result — never a lookup per row). Any resolved resource also carries
-    ``updated_at``, when it last changed (UTC); a row whose resource has no time
-    to give states none.
+    A row also names the resource at its other end: ``name`` is its title, a
+    document additionally carries ``title`` / ``doc_type`` / ``tags`` /
+    ``path``, and a table or file ``title`` (see :func:`_batch_resolve_names`,
+    one batch for the whole result — never a lookup per row). Any resolved
+    resource also carries ``updated_at``, when it last changed (UTC); a row
+    whose resource has no time to give states none.
     """
     if not uri_is_in_vault(resource_uri, vault):
         return []
@@ -1061,7 +1061,7 @@ async def get_resource_relations(
                 })
                 uris_to_resolve.append((r["source_uri"], r["source_type"]))
 
-        labels = await _batch_resolve_labels(
+        labels = await _batch_resolve_names(
             conn, uris_to_resolve, vault_id=vault_id, vault_name=vault,
         )
         for entry in results:
@@ -1085,10 +1085,10 @@ async def get_graph(
     Returns { nodes: [...], edges: [...] } suitable for visualization.
     Nodes include all resource types (doc, table, file). Every edge carries
     ``kind`` (implicit | explicit) and ``edge_type`` (strong | weak). Every
-    node is named by its title when it has one (``name``); a document also
-    carries ``title`` / ``doc_type`` / ``tags`` / ``path`` — see
-    :func:`_batch_resolve_labels`. A node also carries ``updated_at``, when its
-    resource last changed (UTC), and states none when that is unknown.
+    node is named by its title (``name``); a document also carries ``title`` /
+    ``doc_type`` / ``tags`` / ``path`` — see :func:`_batch_resolve_names`. A
+    node also carries ``updated_at``, when its resource last changed (UTC), and
+    states none when that is unknown.
 
     ``hops`` is the BFS traversal radius in edge hops — distinct from
     ``akb_browse.depth`` which counts collection-tree levels. 0.3.0
@@ -1187,25 +1187,92 @@ async def get_graph(
     }
 
 
-# The overview's orphan documents are enumerated from the `documents` catalog on
-# either authority (see the CHANGELOG), so their time is the catalog row's — except
-# on a native installation, where a row that survived cutover is no longer written
-# by document edits: the resource that shares its id holds the newer, true time.
-# Nothing native is read on a legacy installation.
-_ORPHAN_DOCS_LEGACY_SQL = (
-    "SELECT path, title, doc_type, tags, updated_at FROM documents "
-    "WHERE vault_id = $1 AND status != 'archived' AND path != ALL($2::text[]) "
-    "ORDER BY created_at DESC LIMIT $3"
-)
-_ORPHAN_DOCS_NATIVE_SQL = (
-    "SELECT d.path, d.title, d.doc_type, d.tags, "
-    "COALESCE(r.updated_at, d.updated_at) AS updated_at "
-    "FROM documents d LEFT JOIN native_resources r "
-    "ON r.resource_id = d.id AND r.namespace_id = d.vault_id "
-    "AND r.surface = 'document' AND r.lifecycle = 'live' "
-    "WHERE d.vault_id = $1 AND d.status != 'archived' AND d.path != ALL($2::text[]) "
-    "ORDER BY d.created_at DESC LIMIT $3"
-)
+async def _graph_document_rows(
+    conn, vault_id, *, paths: list[str] | None = None,
+    excluded_paths: list[str] | None = None, limit: int | None = None,
+    include_archived: bool = False, label_fields: bool = False,
+) -> list[dict]:
+    """Graph metadata from the selected authority, not a frozen mirror.
+
+    Native metadata lives in verified Head payloads. Read bounded pages on
+    the caller's connection and snapshot, retaining only metadata afterwards.
+    This also keeps the exact health count coherent under concurrent edits.
+
+    Each row is ``{"path", "title"}``. With ``label_fields`` a row also
+    carries what a graph label shows besides the name: ``doc_type``, ``tags``
+    and ``updated_at``. On a Native installation they come from the same Head
+    frontmatter as the title, with the same retained-row fill, and
+    ``updated_at`` is the resource's own time (``native_resources.updated_at``,
+    what the Native document API serves); otherwise from the catalog row.
+    """
+    from app.services.document_counters import native_documents_are_authoritative
+
+    if paths == [] or limit == 0:
+        return []
+    if not native_documents_are_authoritative():
+        clauses = ["vault_id = $1"]
+        params: list = [vault_id]
+        if not include_archived:
+            clauses.append("status != 'archived'")
+        if paths is not None:
+            params.append(paths)
+            clauses.append(f"path = ANY(${len(params)}::text[])")
+        if excluded_paths:
+            params.append(excluded_paths)
+            clauses.append(f"path != ALL(${len(params)}::text[])")
+        columns = "path, title, doc_type, tags, updated_at" if label_fields else "path, title"
+        sql = f"SELECT {columns} FROM documents WHERE " + " AND ".join(clauses) + " ORDER BY created_at DESC"
+        if limit is not None:
+            params.append(limit)
+            sql += f" LIMIT ${len(params)}"
+        return [dict(row) for row in await conn.fetch(sql, *params)]
+
+    from app.services.document_service import _parse_markdown
+    from app.services.native_document_service import NativeDocumentService, _fill_from_legacy
+    from app.services.native_revision_service import NativeRevisionService
+
+    native = NativeRevisionService(await get_pool())
+    result: list[dict] = []
+    cursor = None
+    # Never hold the whole Vault's body bytes, nor a second pool connection.
+    async with conn.transaction(isolation="repeatable_read", readonly=True):
+        while True:
+            page = await native.list_live_head_snapshots(
+                namespace_id=vault_id, surface="document", paths=paths,
+                excluded_paths=excluded_paths, before=cursor, limit=256, conn=conn,
+            )
+            if not page:
+                break
+            parsed = await asyncio.to_thread(lambda: [_parse_markdown(s.text)[0] for s in page])
+            incomplete = [s.resource_id for s, fm in zip(page, parsed, strict=True)
+                          if not NativeDocumentService._has_complete_native_frontmatter(fm)]
+            legacy = {}
+            if incomplete:
+                rows = await conn.fetch(
+                    "SELECT id, title, doc_type, status, summary, domain, created_by, "
+                    "created_at, updated_at, tags FROM documents "
+                    "WHERE vault_id = $1 AND id = ANY($2::uuid[])", vault_id, incomplete,
+                )
+                legacy = {row["id"]: dict(row) for row in rows}
+            for snapshot, fm in zip(page, parsed, strict=True):
+                if snapshot.resource_id in legacy:
+                    _fill_from_legacy(fm, legacy[snapshot.resource_id])
+                if not include_archived and fm.get("status") == "archived":
+                    continue
+                row = {"path": snapshot.path,
+                       "title": fm.get("title") or snapshot.path.rsplit("/", 1)[-1]}
+                if label_fields:
+                    row.update(doc_type=fm.get("type"), tags=fm.get("tags"),
+                               updated_at=snapshot.resource_updated_at)
+                result.append(row)
+                if limit is not None and len(result) >= limit:
+                    return result
+            # Advance even if every item was archived. Updated-at is stable
+            # for this scan because every page shares the snapshot above.
+            cursor = (page[-1].resource_updated_at, page[-1].resource_id)
+            if len(page) < 256:
+                break
+    return result
 
 
 async def _fetch_orphan_nodes(
@@ -1233,11 +1300,8 @@ async def _fetch_orphan_nodes(
     orphan docs never starves orphan tables/files (the motivating case).
     """
     per = max(0, limit)
-    from app.services.document_counters import native_documents_are_authoritative
-
-    doc_rows = await conn.fetch(
-        _ORPHAN_DOCS_NATIVE_SQL if native_documents_are_authoritative() else _ORPHAN_DOCS_LEGACY_SQL,
-        vault_id, list(doc_paths), per,
+    doc_rows = await _graph_document_rows(
+        conn, vault_id, excluded_paths=list(doc_paths), limit=per, label_fields=True,
     )
     tbl_rows = await conn.fetch(
         "SELECT t.name, t.description, t.updated_at, c.path AS coll "
@@ -1255,13 +1319,11 @@ async def _fetch_orphan_nodes(
         vault_id, list(file_ids), per,
     )
 
-    # Labelled exactly like a connected node (`_batch_resolve_labels`), from the
-    # rows already in hand — an orphan costs no extra query.
-    docs = [{"uri": doc_uri(vault, r["path"]), "resource_type": "doc", "degree": 0,
-             **_doc_label(
-                 r["path"], title=r["title"], doc_type=r["doc_type"], tags=r["tags"],
-                 updated_at=r.get("updated_at"),
-             )}
+    # Labelled like a connected node (`_batch_resolve_names`), from the rows
+    # already in hand — an orphan costs no extra query. A document without a
+    # title keeps its URI as its name.
+    docs = [{"uri": doc_uri(vault, r["path"]), "resource_type": "doc",
+             "name": doc_uri(vault, r["path"]), "degree": 0, **_doc_label(r)}
             for r in doc_rows]
     tables = [{"uri": table_uri(vault, r["name"], r["coll"]), "resource_type": "table", "degree": 0,
                **_table_label(r["name"], r["description"], r.get("updated_at"))} for r in tbl_rows]
@@ -1414,7 +1476,7 @@ async def get_overview(
                     "edge_type": resolve_edge_type(r["kind"], r["stored_edge_type"]),
                 })
 
-        labels = await _batch_resolve_labels(
+        labels = await _batch_resolve_names(
             conn, [(u, n["resource_type"]) for u, n in nodes.items()],
             vault_id=vault_id, vault_name=vault,
         )
@@ -1552,10 +1614,7 @@ async def get_health(
         connected = {r["uri"] for r in connected_rows}
 
         # Orphans: non-archived docs whose URI is in no edge.
-        doc_rows = await conn.fetch(
-            "SELECT path, title FROM documents WHERE vault_id = $1 AND status != 'archived'",
-            vault_id,
-        )
+        doc_rows = await _graph_document_rows(conn, vault_id)
         orphan_count = 0
         orphan_sample: list[dict] = []
         for r in doc_rows:
@@ -1572,7 +1631,7 @@ async def get_health(
 
         hubs: list[dict] = []
         if hub_rows:
-            hub_labels = await _batch_resolve_labels(
+            hub_labels = await _batch_resolve_names(
                 conn, [(r["uri"], r["rtype"]) for r in hub_rows],
                 vault_id=vault_id, vault_name=vault,
             )
@@ -1601,144 +1660,88 @@ async def get_provenance(doc_id: str, *, vault_id: uuid.UUID) -> dict:
     the scope a doc_id alone would let anyone read another vault's
     document title/path/author/commit metadata.
     """
+    from app.repositories.document_repo import DocumentRepository
+    from app.repositories.native_revision_repo import NativeRevisionRepository
+    from app.services.document_counters import native_documents_are_authoritative
+    from app.services.native_document_service import NativeDocumentService
+
     pool = await get_pool()
+    native = native_documents_are_authoritative()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT d.id, d.title, d.path, d.created_by, d.created_at, d.updated_at,
-                   d.current_commit, d.metadata, v.name as vault_name
-            FROM documents d
-            JOIN vaults v ON d.vault_id = v.id
-            WHERE d.id::text = $1 AND d.vault_id = $2
-            """,
-            doc_id, vault_id,
-        )
-        if not row:
+        vault = await conn.fetchval("SELECT name FROM vaults WHERE id = $1", vault_id)
+        if not vault:
             return err("Document not found", code=NOT_FOUND)
+        if native:
+            resource = await NativeRevisionRepository(pool).resolve_live_reference(
+                namespace_id=vault_id, surface="document", reference=doc_id, conn=conn,
+            )
+            row = None
+        else:
+            resource = None
+            row = await DocumentRepository(pool).find_by_ref_with_conn(conn, vault_id, doc_id)
 
-        uri = doc_uri(row["vault_name"], row["path"])
-        relations = await get_resource_relations(row["vault_name"], uri, vault_id=vault_id)
-
-        return {
-            "doc_id": str(row["id"]),
-            "title": row["title"],
-            "path": row["path"],
-            "vault": row["vault_name"],
-            "uri": uri,
+    # Resolve once to a stable identity. A delete/recreate at the path between
+    # these reads must not disclose the replacement document's provenance.
+    if native:
+        if resource is None:
+            return err("Document not found", code=NOT_FOUND)
+        try:
+            document = await NativeDocumentService(pool=pool).get_by_resource_id(vault, resource["resource_id"])
+        except NotFoundError:
+            return err("Document not found", code=NOT_FOUND)
+        result = {
+            "doc_id": str(resource["resource_id"]), "title": document.title,
+            "path": document.path, "vault": vault, "uri": document.uri,
+            "created_by": document.created_by,
+            "created_at": document.created_at.isoformat() if document.created_at else None,
+            "updated_at": document.updated_at.isoformat() if document.updated_at else None,
+            "current_commit": document.current_commit,
+        }
+    else:
+        if row is None:
+            return err("Document not found", code=NOT_FOUND)
+        result = {
+            "doc_id": str(row["id"]), "title": row["title"], "path": row["path"],
+            "vault": vault, "uri": doc_uri(vault, row["path"]),
             "created_by": row["created_by"],
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
             "current_commit": row["current_commit"],
-            "relations": relations,
         }
+    # The lookup connection is released before relation/name hydration.
+    result["relations"] = await get_resource_relations(vault, result["uri"], vault_id=vault_id)
+    return result
 
 
-# ── Batch label resolution ───────────────────────────────────
+# ── Batch name resolution ────────────────────────────────────
 #
-# A graph node and a relation row both name the resource at an endpoint. The
-# label is looked up once per call, in a batch of at most one query per
-# resource type — never one per node — and carries more than a name:
+# A graph node and a relation row both name the resource at an endpoint, looked
+# up once per call in a batch of at most one query per resource type. Besides
+# the name, a resolved resource carries the fields a client needs to draw it
+# without a second request:
 #
-#   document   name   its title when it has one, else its vault path (the
-#                     value every caller already got for an unresolved one)
-#              title  the real title; absent when the document has none
-#              doc_type, tags, path
-#   table/file name   unchanged: a table's description (else its name), a
-#                     file's name. ``title`` repeats it, so a consumer can read
-#                     ``title`` on any resolved resource.
+#   document    name, title  its title, as `_graph_document_rows` reads it from
+#                            the selected authority (the Native Head frontmatter
+#                            with the retained-row fill, or the catalog row)
+#               doc_type     `note` when none is stated
+#               tags, path
+#   table/file  name, title  a table's description (else its name), a file's name
 #
 # Every resolved resource may also carry ``updated_at``: when it last changed,
-# as UTC to the second (``YYYY-MM-DDTHH:MM:SSZ``). It comes out of the same
-# batched statement as the rest of the label, from the store that owns the
-# resource, and is left out when that store has no time for it:
+# as UTC to the second (``YYYY-MM-DDTHH:MM:SSZ``), from the store that owns the
+# resource, and left out when that store has no time for it:
 #
-#   document, native authority   `native_resources.updated_at`, the moment the head
-#                     revision was published by a create, replace, restore or
-#                     move. Every writer sets it together with the head revision's
-#                     `occurred_at` (`NativeRevisionRepository.set_head`), so the
-#                     two are one value, and it is what the native document API
-#                     serves as the document's `updated_at`. A document only the
-#                     catalog holds (never copied into the ledger) is dated by its
-#                     catalog row instead.
-#   document, legacy authority   `documents.updated_at`: set by create, update,
-#                     edit and move, and by the metadata worker's backfill.
-#   table             `vault_tables.updated_at`: set at creation and by every
-#                     schema change (columns, unique keys, indexes). Writing rows
-#                     does not touch it; the registry keeps no row-level time.
-#   file              `vault_files.updated_at`: set when the upload is confirmed
-#                     and by every later replacement of the stored bytes and
-#                     every size or integrity-metadata update.
+#   document  on a Native installation `native_resources.updated_at`, the moment
+#             the Head was published, which is what the Native document API
+#             serves as `updated_at`; otherwise `documents.updated_at`.
+#   table     `vault_tables.updated_at`: set at creation and by every schema
+#             change. Writing rows does not touch it.
+#   file      `vault_files.updated_at`: set when the upload is confirmed and by
+#             every later replacement or size / integrity-metadata update.
 #
 # A resource the vault does not hold gets its identifier as ``name`` (and, for a
-# document, as ``path``) and nothing the catalog would have told: the label never
-# invents a fact, a time included. A URI from another vault gets no label at all.
-#
-# WHERE a document's title lives depends on the installation's document
-# authority (`document_counters.native_documents_are_authoritative`):
-#
-#   * legacy — the `documents` catalog row (`title`, `doc_type`, `tags`);
-#   * native — the head revision's frontmatter. The native ledger deliberately
-#     keeps no mutable title projection ("title lives in immutable revision
-#     frontmatter": `NativeDocumentService._find_native_title_conflict`), and a
-#     document written by it gets no `documents` row (`_resolve_document_endpoint`
-#     below: the native arm "writes `native_resources` and never touches" the
-#     catalog). A lookup that only asks the catalog therefore misses every such
-#     document and falls back to its path — which is what the graph, `akb_graph`
-#     and `akb_relations` showed for a native vault.
-#     A document migrated at cutover can still lean on its retained catalog row
-#     for the fields its preserved frontmatter lacks, exactly as
-#     `NativeDocumentService._document_frontmatter` fills them.
-
-# Second read window for a document whose frontmatter does not close inside the
-# first one (a hub that lists hundreds of relations). Bounded in size and in
-# rows: a label is decoration, and a reader must not be able to turn it into an
-# unbounded read by writing wide frontmatter. A document past either bound is
-# labelled from the first statement alone (its path or retained catalog title,
-# and its time), never left without a label.
-_LABEL_RETRY_WINDOW_BYTES = 128 * 1024
-_LABEL_RETRY_MAX_ROWS = 50
-
-# One batch for every requested path, native head and retained catalog row
-# together. Both catalog joins are index lookups (primary key / the
-# `(vault_id, path)` unique key); the second only applies when no native
-# resource holds the path, so a document the native ledger owns is never labelled
-# from a stale catalog row that happens to share its path.
-#
-# `updated_at` follows the same rule: the native resource's own time when the
-# ledger holds the path, and the catalog row's (`dp`, which joins only when no
-# resource does) when it does not. The retained row `dn` never dates a native
-# document: it is frozen at cutover, and the resource row is not.
-_NATIVE_DOC_LABELS_SQL = """
-    SELECT req.path AS path,
-           r.resource_id AS resource_id,
-           COALESCE(r.updated_at, dp.updated_at) AS updated_at,
-           p.byte_size AS body_size,
-           substring(p.canonical_bytes FROM 1 FOR $3::int) AS body_slice,
-           COALESCE(dn.id, dp.id) AS legacy_id,
-           COALESCE(dn.title, dp.title) AS legacy_title,
-           COALESCE(dn.doc_type, dp.doc_type) AS legacy_doc_type,
-           COALESCE(dn.tags, dp.tags) AS legacy_tags
-      FROM unnest($2::text[]) AS req(path)
-      LEFT JOIN native_resources r
-        ON r.namespace_id = $1
-       AND r.surface = 'document'
-       AND r.lifecycle = 'live'
-       AND r.current_path = req.path
-      LEFT JOIN native_revisions nr
-        ON nr.resource_id = r.resource_id
-       AND nr.revision_id = r.head_revision_id
-      LEFT JOIN native_payload_manifests pm
-        ON pm.payload_manifest_id = nr.payload_manifest_id
-      LEFT JOIN m1_reference_payloads p
-        ON p.payload_id = pm.private_locator
-      LEFT JOIN documents dn
-        ON dn.vault_id = $1
-       AND dn.id = r.resource_id
-      LEFT JOIN documents dp
-        ON dp.vault_id = $1
-       AND r.resource_id IS NULL
-       AND dp.path = req.path
-"""
+# document, as ``path``) and nothing a catalog would have told. A URI from
+# another vault gets no label at all.
 
 
 def _non_blank(value: object) -> str | None:
@@ -1784,18 +1787,19 @@ def _utc_stamp(value: object) -> str | None:
         return None
 
 
-def _doc_label(
-    path: str, *, title: object, doc_type: object, tags: object, updated_at: object = None,
-) -> dict:
-    """The label of a document the vault holds."""
-    real_title = _non_blank(title)
-    label: dict = {"name": real_title or path}
-    if real_title is not None:
-        label["title"] = real_title
-    label["doc_type"] = _non_blank(doc_type) or "note"
-    label["tags"] = _tag_list(tags)
-    label["path"] = path
-    _stamp_label(label, updated_at)
+def _doc_label(row: dict) -> dict:
+    """The label of a document from a :func:`_graph_document_rows` row.
+
+    ``name`` and ``title`` are the row's title; a document whose title is empty
+    gets neither, so each caller keeps the fallback it always used.
+    """
+    label: dict = {}
+    if row["title"]:
+        label["name"] = label["title"] = row["title"]
+    label["doc_type"] = _non_blank(row.get("doc_type")) or "note"
+    label["tags"] = _tag_list(row.get("tags"))
+    label["path"] = row["path"]
+    _stamp_label(label, row.get("updated_at"))
     return label
 
 
@@ -1820,106 +1824,7 @@ def _stamp_label(label: dict, updated_at: object) -> None:
         label["updated_at"] = stamp
 
 
-def _label_native_row(row, metadata: dict | None) -> dict:
-    """One document's label from the joined native / catalog row.
-
-    ``metadata`` is the parsed frontmatter of the head revision, or None when it
-    could not be read. A native resource's own frontmatter wins; the retained
-    catalog row fills only a field the frontmatter does not state, mirroring
-    `native_document_service._fill_from_legacy`. With no native resource the
-    catalog row is the whole answer, and with neither the document is unknown.
-    """
-    path = row["path"]
-    has_catalog_row = row["legacy_id"] is not None
-    # The time is the row's own, never the frontmatter's: a body kept byte for
-    # byte from Git states whatever it stated, and a revision's body is not the
-    # moment it was published.
-    updated_at = row.get("updated_at")
-    if row["resource_id"] is None:
-        if not has_catalog_row:
-            return {"name": path, "path": path}
-        return _doc_label(
-            path,
-            title=row["legacy_title"],
-            doc_type=row["legacy_doc_type"],
-            tags=row["legacy_tags"],
-            updated_at=updated_at,
-        )
-    fm = metadata or {}
-
-    def stated(key: str, catalog_column: str) -> object:
-        value = fm.get(key)
-        if value is None and has_catalog_row:
-            return row[catalog_column]
-        return value
-
-    return _doc_label(
-        path,
-        title=stated("title", "legacy_title"),
-        doc_type=stated("type", "legacy_doc_type"),
-        tags=stated("tags", "legacy_tags"),
-        updated_at=updated_at,
-    )
-
-
-def _label_native_rows(rows, *, final: bool) -> tuple[dict[str, dict], list[str]]:
-    """Parse every row's frontmatter window and label its document.
-
-    CPU-bound (YAML), so it runs on a worker thread as one hop for the whole
-    batch. Returns ``(labels by path, paths whose frontmatter outgrew the
-    window)``; the second list is only filled when a later window exists.
-
-    Every row gets a label, a retry candidate included. Such a document is
-    labelled from what the row itself holds (its path, the time of the resource,
-    and the retained catalog row if it kept one) and queued for a wider read that
-    may replace the label. The wider read is capped in rows, so a candidate past
-    the cap is never read again and keeps this label: leaving it out would drop
-    the time the statement already fetched.
-    """
-    from app.services.search_service import _filtered_native_metadata
-
-    labels: dict[str, dict] = {}
-    retry: list[str] = []
-    for row in rows:
-        metadata: dict | None = None
-        if row["resource_id"] is not None and row["body_slice"] is not None:
-            metadata = _filtered_native_metadata(row)
-            # None means the envelope opens but does not close inside the
-            # window. Worth a wider read only when the body goes on past it.
-            if metadata is None and not final and (row["body_size"] or 0) > len(row["body_slice"]):
-                retry.append(row["path"])
-        labels[row["path"]] = _label_native_row(row, metadata)
-    return labels, retry
-
-
-async def _native_doc_labels(conn, vault_id: uuid.UUID, paths: list[str]) -> dict[str, dict]:
-    """Labels for documents on an installation whose document authority is native.
-
-    One query for the whole batch; a second, bounded one only for the rare
-    document whose frontmatter does not fit the first read window. The second
-    read replaces a label and never creates one: a document it does not reach
-    keeps the label the first read gave it (`_label_native_rows`).
-    """
-    from app.services.search_service import NATIVE_CANDIDATE_FRONTMATTER_SLICE_BYTES
-
-    # The candidate-filter window, +1 so a closing delimiter that ends exactly on
-    # its boundary is still seen — one definition of "the leading envelope".
-    windows = (NATIVE_CANDIDATE_FRONTMATTER_SLICE_BYTES + 1, _LABEL_RETRY_WINDOW_BYTES)
-    labels: dict[str, dict] = {}
-    pending = list(paths)
-    for stage, window in enumerate(windows):
-        if not pending:
-            break
-        rows = await conn.fetch(_NATIVE_DOC_LABELS_SQL, vault_id, pending, window)
-        found, pending = await asyncio.to_thread(
-            _label_native_rows, rows, final=stage == len(windows) - 1,
-        )
-        labels.update(found)
-        pending = pending[:_LABEL_RETRY_MAX_ROWS]
-    return labels
-
-
-async def _batch_resolve_labels(
+async def _batch_resolve_names(
     conn, uris: list[tuple[str, str]],
     *,
     vault_id: uuid.UUID,
@@ -1928,8 +1833,8 @@ async def _batch_resolve_labels(
     """Resolve multiple URIs to display labels in batch (3 queries max, not N).
 
     Returns ``{uri: label}``; see the block comment above for what a label
-    holds and where each field comes from. Every label has a non-empty
-    ``name``, so a caller can ``node.update(label)`` without a fallback.
+    holds. A caller merges a label into a node or row that already has its own
+    fallback ``name``: a document whose title is empty brings no ``name``.
 
     Scoped to both ``vault_id`` and ``vault_name``. A URI from another vault is
     ignored rather than receiving an identifier fallback; callers must not be
@@ -1960,26 +1865,12 @@ async def _batch_resolve_labels(
     labels: dict[str, dict] = {}
 
     if doc_uris:
-        from app.services.document_counters import native_documents_are_authoritative
-
-        found: dict[str, dict]
-        if native_documents_are_authoritative():
-            found = await _native_doc_labels(conn, vault_id, list(doc_uris))
-        else:
-            rows = await conn.fetch(
-                "SELECT path, title, doc_type, tags, updated_at FROM documents "
-                "WHERE path = ANY($1::text[]) AND vault_id = $2",
-                list(doc_uris), vault_id,
-            )
-            found = {
-                r["path"]: _doc_label(
-                    r["path"], title=r["title"], doc_type=r.get("doc_type"), tags=r.get("tags"),
-                    updated_at=r.get("updated_at"),
-                )
-                for r in rows
-            }
-        # Unresolved (cross-vault or genuinely missing): fall back to the path
-        # so the visualization still renders something.
+        rows = await _graph_document_rows(
+            conn, vault_id, paths=list(doc_uris), include_archived=True, label_fields=True,
+        )
+        found = {r["path"]: _doc_label(r) for r in rows}
+        # Fallback for unresolved (cross-vault or genuinely missing): use
+        # the path/identifier so the visualization still renders something.
         for path, spellings in doc_uris.items():
             for uri in spellings:
                 labels[uri] = found.get(path) or {"name": path, "path": path}
@@ -2460,7 +2351,7 @@ async def _bfs_collect(
     edges[:] = [e for e in edges if e["source"] in nodes and e["target"] in nodes]
 
     uris_to_resolve = [(uri, n["resource_type"]) for uri, n in nodes.items()]
-    labels = await _batch_resolve_labels(
+    labels = await _batch_resolve_names(
         conn, uris_to_resolve, vault_id=vault_id, vault_name=vault_name,
     )
     for uri, node in nodes.items():

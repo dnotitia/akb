@@ -780,7 +780,7 @@ def test_legacy_publication_view_grant_remains_valid_during_rollout(
     monkeypatch.setattr(public.settings, "publication_view_grant_session_secs", 3600)
     message = f"grant:share:{now}".encode()
     signature = hmac.new(
-        public.settings.jwt_secret.encode(), message, hashlib.sha256,
+        public.settings.system_hmac_secret.encode(), message, hashlib.sha256,
     ).hexdigest()
     legacy_grant = f"{now}.{signature}"
 
@@ -963,7 +963,7 @@ async def test_legacy_view_grant_cannot_be_promoted_to_a_longer_session(
     monkeypatch.setattr(public.settings, "publication_view_grant_ttl_secs", 600)
     monkeypatch.setattr(public.settings, "publication_view_grant_session_secs", 3600)
     signature = hmac.new(
-        public.settings.jwt_secret.encode(),
+        public.settings.system_hmac_secret.encode(),
         f"grant:share:{now}".encode(),
         hashlib.sha256,
     ).hexdigest()
@@ -1305,6 +1305,7 @@ async def test_regular_file_confirm_rejects_attachment_before_storage_access(
         "lease_file_upload_confirmation",
         fake_lease,
     )
+    monkeypatch.setattr(file_service.vault_files_repo, "find_by_id_for_update", fake_lease)
     monkeypatch.setattr(file_service.s3_adapter, "head", unexpected_head)
 
     with pytest.raises(NotFoundError):
