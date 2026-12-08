@@ -199,9 +199,12 @@ async def test_native_rest_and_mcp_reads_enforce_real_vault_acl_without_a_legacy
                         assert response.json()["doc_id"] == str(created.resource_id)
                         assert response.json()["current_commit"] == created.revision_id
                     elif expected == 200 and route == "graph/overview":
-                        assert response.json()["nodes"] == [{
+                        (node,) = response.json()["nodes"]
+                        assert {key: node[key] for key in ("uri", "name", "resource_type", "degree")} == {
                             "uri": uri, "name": "Native API canary", "resource_type": "doc", "degree": 0,
-                        }]
+                        }
+                        # The optional label fields come from the same Native Head.
+                        assert (node["title"], node["path"]) == ("Native API canary", "canary.md")
                     elif expected == 200 and route == "graph/health":
                         assert response.json()["orphans"]["count"] == 1
                 user = mcp._MCPUser(user_id=str(uid))
