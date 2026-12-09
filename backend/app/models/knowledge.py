@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.services.kg_service import LinkRelationType
+from app.services.kg_service import EdgeType, LinkRelationType
 from app.util.text import NFCModel
 
 
@@ -29,6 +29,19 @@ class LinkRequest(NFCModel):
     target: str
     relation: LinkRelationType
     metadata: dict | None = None
+    # No advertised default, and `null` is the same as leaving it out. A request
+    # that names no strength says nothing about it: a new edge is strong, an
+    # existing one keeps its strength. A default of `strong` here would turn every
+    # bare re-link (a client that predates the field, one updating only `metadata`)
+    # into a promotion, and a generator that fills defaults would do the same.
+    edge_type: EdgeType | None = Field(
+        default=None,
+        description=(
+            "Connection strength: strong or weak; body links are always weak. "
+            "Omit it to keep an existing link's strength (a new link is strong). "
+            "Stored under the reserved `edge_type` key of `metadata`."
+        ),
+    )
 
 
 class KnowledgeResponse(BaseModel):
@@ -38,11 +51,25 @@ class KnowledgeResponse(BaseModel):
 
 
 class GraphNode(KnowledgeResponse):
+    """A resource in a graph. ``name`` is its title.
+
+    ``title`` / ``doc_type`` / ``tags`` are set only when the resource
+    resolves in the vault: a document carries all three, a table or file just
+    ``title``. A document also carries its ``path``. ``updated_at`` (UTC,
+    ``YYYY-MM-DDTHH:MM:SSZ``) says when the resource last changed and is left
+    out when that is unknown.
+    """
+
     uri: str
     name: str
     resource_type: ResourceType
     depth: int | None = None
     degree: int | None = None
+    title: str | None = None
+    doc_type: str | None = None
+    tags: list[str] | None = None
+    path: str | None = None
+    updated_at: str | None = None
 
 
 class GraphEdge(KnowledgeResponse):
@@ -50,6 +77,7 @@ class GraphEdge(KnowledgeResponse):
     target: str
     relation: ReadRelationType
     kind: EdgeKind
+    edge_type: EdgeType
 
 
 class RelationItem(KnowledgeResponse):
@@ -58,7 +86,15 @@ class RelationItem(KnowledgeResponse):
     uri: str
     resource_type: ResourceType
     kind: EdgeKind
+    edge_type: EdgeType
+    # The resource at the other end: ``name`` is its title, and the rest
+    # follow `GraphNode` (set only when the resource resolves).
     name: str | None = None
+    title: str | None = None
+    doc_type: str | None = None
+    tags: list[str] | None = None
+    path: str | None = None
+    updated_at: str | None = None
 
 
 class OrphanSummary(KnowledgeResponse):
@@ -70,6 +106,9 @@ class GraphNeighborsResponse(KnowledgeResponse):
     kind: Literal["graph_neighbors"] = "graph_neighbors"
     nodes: list[GraphNode]
     edges: list[GraphEdge]
+    # True when the `limit` node cap cut the walk short: more nodes qualified
+    # within `hops` than were returned. Parallel to the overview's `truncated`.
+    truncated: bool | None = None
 
 
 class GraphOverviewResponse(KnowledgeResponse):
@@ -108,6 +147,7 @@ class RelationLinkResponse(KnowledgeResponse):
     source: str
     target: str
     relation: LinkRelationType
+    edge_type: EdgeType
 
 
 class RelationUnlinkResponse(KnowledgeResponse):
