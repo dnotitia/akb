@@ -21,7 +21,7 @@ from app.services.event_tail_service import EventCursorCodec
 from tests.test_event_tail_postgres import _database_dsn, _fresh_database, _insert_event, _listening_hub, _make_vault
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _POOL_SIZE = 2
 _STREAMS = 6
@@ -42,8 +42,8 @@ async def _until(predicate: Callable[[], bool], *, timeout: float = 10.0) -> Non
     await asyncio.wait_for(poll(), timeout)
 
 
-async def test_more_open_streams_than_pool_connections_leave_the_pool_usable(monkeypatch):
-    async with _fresh_database() as setup_pool:
+async def test_more_open_streams_than_pool_connections_leave_the_pool_usable(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "event-pool")
         pool = await asyncpg.create_pool(_database_dsn(database), min_size=0, max_size=_POOL_SIZE)

@@ -23,7 +23,7 @@ from app.services.event_tail_service import EventCursorCodec, format_heartbeat
 from tests.test_event_tail_postgres import _database_dsn, _fresh_database, _insert_event, _make_vault
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _LISTENER_APPLICATION_NAME = "akb-event-tail-listener"
 # Stands in for the 15 s production interval so a heartbeat re-read happens
@@ -103,8 +103,8 @@ class _CountedWakeup(asyncio.Event):
         super().set()
 
 
-async def test_hub_listens_on_its_own_connection_and_recovers_after_the_server_drops_it(monkeypatch):
-    async with _fresh_database() as pool:
+async def test_hub_listens_on_its_own_connection_and_recovers_after_the_server_drops_it(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as pool:
         database = await pool.fetchval("SELECT current_database()")
         _point_settings_at(monkeypatch, _database_dsn(database))
         vault_id = await _make_vault(pool, "event-hub")
@@ -147,13 +147,13 @@ async def test_hub_listens_on_its_own_connection_and_recovers_after_the_server_d
         assert await _listener_pids(pool, database) == []
 
 
-async def test_stream_reads_a_commit_on_its_heartbeat_while_the_listener_cannot_reconnect(monkeypatch):
+async def test_stream_reads_a_commit_on_its_heartbeat_while_the_listener_cannot_reconnect(monkeypatch, application_schema_template):
     """A row committed while nothing LISTENs still reaches an open stream.
 
     The commit's NOTIFY goes nowhere and the hub, unable to reconnect, wakes no
     stream, so the stream's own heartbeat re-read is the only way to the row.
     """
-    async with _fresh_database() as pool:
+    async with _fresh_database(application_schema_template) as pool:
         database = await pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(pool, "event-hub-down")
         connector = _ListenerThatCannotReconnect(_database_dsn(database), refusals=_REFUSED_RECONNECTS)
