@@ -304,6 +304,16 @@ describe("table cell expansion", () => {
     expect(text).toHaveClass("whitespace-pre-wrap");
   });
 
+  it("indents a jsonb value that the rows API returns as JSON text", async () => {
+    // The rows endpoint serializes a json/jsonb column's value to its JSON text.
+    listRowsMock.mockResolvedValue(rowsResponse({ metadata: JSON.stringify(metadata) }));
+    const user = userEvent.setup();
+    renderTable();
+    await user.click(await findCell("metadata"));
+
+    expect(valueRegion("metadata").querySelector("pre")?.textContent).toBe(formatCellValue(metadata).text);
+  });
+
   it("keeps an expanded cell open across a refresh and shows its current value", async () => {
     const user = userEvent.setup();
     const writeText = stubClipboard();

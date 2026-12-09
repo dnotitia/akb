@@ -8,6 +8,8 @@ import { cn } from "@/lib/utils";
 export interface TableCellExpandedProps {
   value: unknown;
   columnName: string;
+  /** The column's schema type; a `json` / `jsonb` column's JSON text is indented. */
+  columnType?: string;
   /** 1-based row number as shown in the grid's `#` column. */
   rowNumber: number;
   /** Return the cell to its truncated text: Collapse, or Escape anywhere inside. */
@@ -21,8 +23,8 @@ export interface TableCellExpandedProps {
  * inside the cell. The ref is the value region, the focus target on expand.
  */
 export const TableCellExpanded = forwardRef<HTMLDivElement, TableCellExpandedProps>(
-  function TableCellExpanded({ value, columnName, rowNumber, onCollapse }, ref) {
-    const formatted = formatCellValue(value);
+  function TableCellExpanded({ value, columnName, columnType, rowNumber, onCollapse }, ref) {
+    const formatted = formatCellValue(value, columnType);
     // Several cells can be open at once, each with the same two buttons: they
     // are described by their value region, named after its column and row.
     const valueId = useId();

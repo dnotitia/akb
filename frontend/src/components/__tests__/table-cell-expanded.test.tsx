@@ -19,11 +19,23 @@ describe("formatCellValue", () => {
   ])("renders %j as its full text", (value, text, kind) => {
     expect(formatCellValue(value)).toEqual({ text, kind });
   });
+
+  // The rows API returns a json/jsonb column's value as its JSON text.
+  it.each([
+    ["jsonb", '{"impact": {"retries": 3}, "tags": ["api"]}', '{\n  "impact": {\n    "retries": 3\n  },\n  "tags": [\n    "api"\n  ]\n}', "json"],
+    ["JSON", "  [1, 2]", "[\n  1,\n  2\n]", "json"],
+    ["jsonb", '{"broken": ', '{"broken": ', "text"],
+    ["jsonb", '"just a string"', '"just a string"', "text"],
+    ["jsonb", "42", "42", "text"],
+    ["text", '{"looks": "like json"}', '{"looks": "like json"}', "text"],
+  ])("for a %s column renders %j as %j", (columnType, value, text, kind) => {
+    expect(formatCellValue(value, columnType)).toEqual({ text, kind });
+  });
 });
 
-function renderExpanded(value: unknown) {
+function renderExpanded(value: unknown, columnType?: string) {
   const onCollapse = vi.fn();
-  render(<TableCellExpanded value={value} columnName="payload" rowNumber={12} onCollapse={onCollapse} />);
+  render(<TableCellExpanded value={value} columnName="payload" columnType={columnType} rowNumber={12} onCollapse={onCollapse} />);
   return { onCollapse, region: screen.getByRole("region", { name: "payload, row 12" }) };
 }
 
@@ -45,6 +57,13 @@ describe("TableCellExpanded", () => {
   it("shows an object as two-space indented JSON in a monospace block", () => {
     const value = { service: "gateway", tags: ["api"] };
     const { region } = renderExpanded(value);
+    const pre = region.querySelector("pre");
+    expect(pre?.textContent).toBe('{\n  "service": "gateway",\n  "tags": [\n    "api"\n  ]\n}');
+    expect(pre).toHaveClass("font-mono", "whitespace-pre-wrap");
+  });
+
+  it("indents a jsonb column's JSON text like an object", () => {
+    const { region } = renderExpanded('{"service": "gateway", "tags": ["api"]}', "jsonb");
     const pre = region.querySelector("pre");
     expect(pre?.textContent).toBe('{\n  "service": "gateway",\n  "tags": [\n    "api"\n  ]\n}');
     expect(pre).toHaveClass("font-mono", "whitespace-pre-wrap");

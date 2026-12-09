@@ -683,6 +683,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                                   key={columnName}
                                   value={value}
                                   columnName={columnName}
+                                  columnType={columnType}
                                   rowNumber={rowNumber}
                                   gridRow={rowIndex}
                                   gridColumn={columnIndex}
@@ -1259,6 +1260,7 @@ const LINE_BREAK = /[\r\n]/;
 function TableDataCell({
   value,
   columnName,
+  columnType,
   rowNumber,
   gridRow,
   gridColumn,
@@ -1276,6 +1278,8 @@ function TableDataCell({
 }: {
   value: unknown;
   columnName: string;
+  /** The column's schema type, when the schema names one. */
+  columnType: string | undefined;
   /** 1-based row number as shown in the grid's `#` column. */
   rowNumber: number;
   /** The cell's place among the records on screen, for keyboard movement. */
@@ -1394,6 +1398,7 @@ function TableDataCell({
             ref={valueRef}
             value={value}
             columnName={columnName}
+            columnType={columnType}
             rowNumber={rowNumber}
             onCollapse={collapse}
           />
