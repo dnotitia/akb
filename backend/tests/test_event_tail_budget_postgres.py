@@ -39,7 +39,7 @@ _BUDGET = 2
 # The readiness probe's whole budget for reaching the database.
 _PROBE_BUDGET_SECONDS = 2.0
 _PROBE_INTERVAL_SECONDS = 0.1
-_CURSOR_SECRET = "cursor-secret"
+_CURSOR_SECRET = "cursor-secret"  # pragma: allowlist secret
 
 
 async def _until(predicate: Callable[[], bool], *, timeout: float = 10.0) -> None:
