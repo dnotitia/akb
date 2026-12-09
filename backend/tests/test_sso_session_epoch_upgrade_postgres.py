@@ -46,6 +46,9 @@ _EXACT_BASE_NATIVE_MIGRATIONS = (
     "061_native_revision_authority.py",
     "105_bridge_body_digest.py",
 )
+# Migration 015 created the events outbox well before this release, and
+# migrations 131, 133 and 134 change that table.
+_EXACT_BASE_EVENTS_MIGRATIONS = ("015_events_outbox.py",)
 _DSN = os.environ.get(
     "AKB_TEST_DSN",
     "postgresql://akb:akb@localhost:15432/akb",  # pragma: allowlist secret
@@ -89,11 +92,12 @@ async def _init_db_regression_database(*, exact_base: bool):
                 # The frozen init.sql snapshot does not contain tables added by
                 # migrations, while its schema_migrations ledger represents a
                 # real release where those migrations had run. Materialize the
-                # Native dependency slice before recording that historical
-                # ledger so later migrations see the same database shape.
+                # Native and events outbox dependency slices before recording
+                # that historical ledger so later migrations see the same
+                # database shape.
                 from app.db.postgres import _load_migration
 
-                for filename in _EXACT_BASE_NATIVE_MIGRATIONS:
+                for filename in sorted((*_EXACT_BASE_NATIVE_MIGRATIONS, *_EXACT_BASE_EVENTS_MIGRATIONS)):
                     migration = _load_migration(filename)
                     assert migration is not None
                     await migration.migrate(conn=conn)

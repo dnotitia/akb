@@ -85,7 +85,9 @@ The backend reads exactly two YAML files — `app.yaml` (non-secret) and
 `secret.yaml` (gitignored) — from `./config/` or `/etc/akb/`. **No environment
 variables configure application settings in `app/config.py`.** Deployment-layer
 exceptions include PostgreSQL pool sizing (`AKB_PG_POOL_MIN_SIZE` /
-`AKB_PG_POOL_MAX_SIZE`), the optional stats listener (`AKB_STATS_PORT`),
+`AKB_PG_POOL_MAX_SIZE`), the optional stats listener (`AKB_STATS_PORT`), the
+event tail limits (`AKB_EVENT_TAIL_MAX_STREAMS`,
+`AKB_EVENT_TAIL_MAX_STREAMS_PER_USER`, `AKB_EVENT_TAIL_DB_CONCURRENCY`),
 process composition (`AKB_PROCESS_ROLE`, `AKB_TOKENIZER_PROCESSES`), and the
 per-vault health cache TTL (`AKB_VAULT_HEALTH_CACHE_TTL_SECS`). Where one of
 them replaces an `app.yaml` key, the variable wins. When you need a new
