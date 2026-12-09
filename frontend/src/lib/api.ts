@@ -1,3 +1,4 @@
+import type { McpCallTrace, MonitoringReport, OperationDetails } from "./mcp-monitoring";
 import { changesInventory, notifyInventoryChanged } from "./inventory-refresh";
 
 const API_BASE = "/api/v1";
@@ -385,10 +386,7 @@ export interface AuthProviderOption {
   login_url: string | null;
 }
 
-export interface AuthConfig {
-  available: boolean;
-  schema_version: 2 | null;
-  auth_mode: AuthMode | null;
+interface AuthConfigCapabilities {
   local_auth: { enabled: boolean };
   keycloak: {
     enabled: boolean;
@@ -396,7 +394,13 @@ export interface AuthConfig {
   };
   providers: AuthProviderOption[];
   mcp_oauth: { enabled: boolean };
+  personal_access_tokens: { enabled: boolean };
 }
+
+export type AuthConfig = AuthConfigCapabilities & (
+  | { available: true; schema_version: 3; auth_mode: AuthMode; mcp_endpoint_url: string }
+  | { available: false; schema_version: null; auth_mode: null; mcp_endpoint_url: null }
+);
 
 export const AUTH_CONFIG_UNAVAILABLE: AuthConfig = {
   available: false,
@@ -409,6 +413,8 @@ export const AUTH_CONFIG_UNAVAILABLE: AuthConfig = {
   },
   providers: [],
   mcp_oauth: { enabled: false },
+  personal_access_tokens: { enabled: false },
+  mcp_endpoint_url: null,
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -434,19 +440,39 @@ function hasControlCharacters(value: string): boolean {
   });
 }
 
-function parseV2AuthConfig(value: unknown): AuthConfig | null {
+function isMcpEndpointUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !/^https?:\/\/[^/@]+\//.test(value) || /[\s\\?#]/.test(value) || hasControlCharacters(value)) {
+    return false;
+  }
+  try {
+    const url = new URL(value);
+    return Boolean(url.hostname) && !url.username && !url.password && url.pathname.endsWith("/mcp/");
+  } catch {
+    return false;
+  }
+}
+
+function parseV3AuthConfig(value: unknown): AuthConfig | null {
   const root = record(value);
   const localAuth = record(root?.local_auth);
   const keycloak = record(root?.keycloak);
   const mcpOauth = record(root?.mcp_oauth);
+  const personalAccessTokens = record(root?.personal_access_tokens);
+  const mcpEndpointUrl = root?.mcp_endpoint_url;
   const mode = root?.auth_mode;
   const providerValues = root?.providers;
   if (
-    !hasExactKeys(root, ["schema_version", "auth_mode", "local_auth", "keycloak", "providers", "mcp_oauth"]) ||
+    !hasExactKeys(root, [
+      "schema_version", "auth_mode", "local_auth", "keycloak", "providers", "mcp_oauth",
+      "personal_access_tokens", "mcp_endpoint_url",
+    ]) ||
     !hasExactKeys(localAuth, ["enabled"]) ||
     !hasExactKeys(keycloak, ["enabled", "browser_session_ready"]) ||
     !hasExactKeys(mcpOauth, ["enabled"]) ||
-    root?.schema_version !== 2 ||
+    !hasExactKeys(personalAccessTokens, ["enabled"]) ||
+    typeof personalAccessTokens.enabled !== "boolean" ||
+    !isMcpEndpointUrl(mcpEndpointUrl) ||
+    root?.schema_version !== 3 ||
     (mode !== "local" && mode !== "sso") ||
     typeof localAuth?.enabled !== "boolean" ||
     typeof keycloak?.enabled !== "boolean" ||
@@ -498,7 +524,7 @@ function parseV2AuthConfig(value: unknown): AuthConfig | null {
   }
   return {
     available: true,
-    schema_version: 2,
+    schema_version: 3,
     auth_mode: mode,
     local_auth: { enabled: localAuth.enabled },
     keycloak: {
@@ -507,17 +533,19 @@ function parseV2AuthConfig(value: unknown): AuthConfig | null {
     },
     providers,
     mcp_oauth: { enabled: mcpOauth.enabled },
+    personal_access_tokens: { enabled: personalAccessTokens.enabled },
+    mcp_endpoint_url: mcpEndpointUrl,
   };
 }
 
 export function parseAuthConfig(value: unknown): AuthConfig {
-  return parseV2AuthConfig(value) ?? AUTH_CONFIG_UNAVAILABLE;
+  return parseV3AuthConfig(value) ?? AUTH_CONFIG_UNAVAILABLE;
 }
 
 /** Versioned public capabilities. Any transport/schema error is deny-all. */
 export async function getAuthConfig(): Promise<AuthConfig> {
   try {
-    const response = await fetch(`${API_BASE}/auth/config`);
+    const response = await fetch(`${API_BASE}/auth/config`, { cache: "no-store" });
     if (!response.ok) return AUTH_CONFIG_UNAVAILABLE;
     const config = parseAuthConfig(await response.json());
     if (config.available && config.auth_mode !== null) {
@@ -660,6 +688,50 @@ function adminCsrfCookieName(): string {
   return window.location.protocol === "https:"
     ? "__Host-akb_admin_csrf"
     : "akb_dev_admin_csrf";
+}
+
+export async function loginMcpMonitoring(username: string, password: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring/auth/local/login`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!response.ok) await throwJsonApiError(response);
+}
+
+export async function logoutMcpMonitoring(): Promise<void> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring/auth/logout`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "X-AKB-Monitoring-Logout": "1" },
+  });
+  if (!response.ok) await throwJsonApiError(response);
+}
+
+export async function getMcpMonitoring(query: URLSearchParams, signal?: AbortSignal): Promise<MonitoringReport> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring?${query}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return response.json();
+}
+
+export async function getMcpOperationCalls(actor: string, operation: string, query: URLSearchParams, signal?: AbortSignal): Promise<OperationDetails> {
+  const path = `${API_BASE}/admin/mcp-monitoring/operations/${encodeURIComponent(actor)}/${encodeURIComponent(operation)}/calls`;
+  const response = await fetch(`${path}?${query}`, { credentials: "same-origin", cache: "no-store", signal });
+  if (!response.ok) await throwJsonApiError(response);
+  return response.json();
+}
+
+export async function getMcpCallTrace(id: string, signal?: AbortSignal): Promise<McpCallTrace> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring/calls/${encodeURIComponent(id)}/trace`, {
+    credentials: "same-origin", cache: "no-store", signal,
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return response.json();
 }
 
 export async function getAdminSession(): Promise<AdminSession | null> {
@@ -2731,12 +2803,29 @@ export const grepDocs = (query: string, vaults?: string[] | string, limit = 20, 
 };
 
 // ── Graph ──
+// Connection strength, separate from the relation name and from `kind`: an
+// implicit edge is always weak; an explicit (akb_link) edge is strong unless it
+// was made weak. Optional on the wire types so an older server stays valid.
+export type EdgeType = "strong" | "weak";
 export interface GraphApiNode {
   uri: string;
+  // The node's title; a document the vault does not hold is named by its path.
   name?: string;
   resource_type?: string;
   degree?: number | null;
   depth?: number | null;
+  // What the server knows about the resource, set only when it resolves in the
+  // vault and optional so an older server stays valid. `title` is a document's
+  // title or a table's / file's name; `doc_type`, `tags` and `path` are
+  // documents only.
+  title?: string;
+  doc_type?: string;
+  tags?: string[];
+  path?: string;
+  // When the resource last changed: ISO 8601 in UTC to the second
+  // (`2026-10-20T13:08:25Z`). Absent when the server has no time for it (or is
+  // older than this field), so a time filter must decide what absent means.
+  updated_at?: string;
 }
 export interface GraphApiEdge {
   source: string;
@@ -2745,6 +2834,7 @@ export interface GraphApiEdge {
   // 'implicit' (parsed from doc body) vs 'explicit' (akb_link). Present on
   // overview + BFS responses; optional so legacy callers stay valid.
   kind?: "implicit" | "explicit";
+  edge_type?: EdgeType;
 }
 // Build the canonical URI from (vault, path) before calling REST so
 // every call site presents the unified shape to the backend.
@@ -2752,7 +2842,15 @@ export interface GraphApiEdge {
 // `/coll/<path>/doc/<basename>` form transparently.
 import { docUri as _docUri } from "@/lib/uri";
 
-export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50) => {
+// GET /graph. With `uri` it is the neighbourhood walk; the server then also says
+// whether `limit` cut it short. Without it, the vault overview shape applies
+// (see GraphOverviewResponse). Optional so an older server stays valid.
+export interface GraphNeighborsResponse {
+  nodes: GraphApiNode[];
+  edges: GraphApiEdge[];
+  truncated?: boolean;
+}
+export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50, edgeType?: "strong" | "weak", direction: "outward" | "both" = "outward") => {
   // Backend 0.3.0 renamed the graph traversal radius from `depth`
   // to `hops` to disambiguate it from `browse?depth` (collection-tree
   // depth). The frontend mirrors the rename so call sites stay
@@ -2763,7 +2861,11 @@ export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50) 
   // canonical URI so the same backend endpoint can center the BFS correctly.
   if (docPath) p.set("uri", docPath.startsWith("akb://") ? docPath : _docUri(vault, docPath));
   else p.set("vault", vault);
-  return api<{ nodes: GraphApiNode[]; edges: GraphApiEdge[] }>(`/graph?${p}`);
+  // A neighbourhood walk of one strength (server 0.18+); an older server ignores it and returns every edge.
+  // A strong walk goes outward (outgoing edges, plus what was derived from a resource), like the map's own walk,
+  // unless the caller asks for both ways (the links that point at a resource as well).
+  if (docPath && edgeType) { p.set("edge_type", edgeType); if (edgeType === "strong" && direction === "outward") p.set("direction", "outward"); }
+  return api<GraphNeighborsResponse>(`/graph?${p}`);
 };
 
 // Whole-vault overview: the top-`topK` highest-degree nodes + induced edges,
@@ -2829,7 +2931,15 @@ export interface RelationRow {
   uri: string;          // the "other" side
   resource_type?: string;
   kind: "implicit" | "explicit";
+  edge_type?: EdgeType;
+  // The other side's title (its path when the vault does not hold it), plus the
+  // same optional fields as GraphApiNode.
   name?: string;
+  title?: string;
+  doc_type?: string;
+  tags?: string[];
+  path?: string;
+  updated_at?: string;
 }
 export const getRelations = (vault: string, docPath: string) => {
   // The relations endpoint accepts any typed resource URI. Document callers

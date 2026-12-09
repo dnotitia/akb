@@ -24,7 +24,7 @@ from tests.test_event_tail_budget_postgres import _CURSOR_SECRET, _changes, _mak
 from tests.test_event_tail_postgres import _database_dsn, _fresh_database, _insert_event, _make_vault, _sweep
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _MIGRATION = "133_event_retention_watermark.py"
 _BACKFILL = "134_event_retention_backfill.py"
@@ -101,8 +101,8 @@ async def _waits_for(pool: asyncpg.Pool, waiter: asyncpg.Connection, holder: asy
     await asyncio.wait_for(poll(), 5)
 
 
-async def test_a_cursor_taken_before_a_vaults_first_event_is_not_refused(monkeypatch):
-    async with _fresh_database() as setup_pool:
+async def test_a_cursor_taken_before_a_vaults_first_event_is_not_refused(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "retention-first-event")
         other_vault_id = await _make_vault(setup_pool, "retention-other")
         user_id = await _make_reader(setup_pool, "retention-reader", [vault_id])
@@ -123,8 +123,8 @@ async def test_a_cursor_taken_before_a_vaults_first_event_is_not_refused(monkeyp
         assert _positions(delivered) == [event_id]
 
 
-async def test_a_cursor_older_than_swept_events_is_refused_at_the_watermark(monkeypatch):
-    async with _fresh_database() as setup_pool:
+async def test_a_cursor_older_than_swept_events_is_refused_at_the_watermark(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "retention-swept")
         user_id = await _make_reader(setup_pool, "retention-swept-reader", [vault_id])
         event_ids = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(5)]
@@ -156,8 +156,8 @@ async def test_a_cursor_older_than_swept_events_is_refused_at_the_watermark(monk
                 assert _positions(delivered) == event_ids[3:]
 
 
-async def test_a_delete_records_the_watermark_in_its_own_statement(monkeypatch):
-    async with _fresh_database() as setup_pool:
+async def test_a_delete_records_the_watermark_in_its_own_statement(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-sweeper")
         first = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(2)]
@@ -200,7 +200,7 @@ async def test_a_delete_records_the_watermark_in_its_own_statement(monkeypatch):
         assert await _watermarks(setup_pool) == {gone: orphaned}
 
 
-async def test_the_watermark_starts_at_the_old_boundary_for_vaults_that_have_events(monkeypatch):
+async def test_the_watermark_starts_at_the_old_boundary_for_vaults_that_have_events(monkeypatch, application_schema_template):
     """Deletions before migration 133 left no record.
 
     A Vault that still has events starts just below its earliest one, where
@@ -209,7 +209,7 @@ async def test_the_watermark_starts_at_the_old_boundary_for_vaults_that_have_eve
     that no longer exists get an inert one: nothing reads it, as Vault ids
     are never reused.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         with_events = await _make_vault(setup_pool, "retention-backfill")
         await _make_vault(setup_pool, "retention-backfill-empty")
         gone = uuid.uuid4()
@@ -234,7 +234,7 @@ async def test_the_watermark_starts_at_the_old_boundary_for_vaults_that_have_eve
         assert await _watermarks(setup_pool) == {with_events: earliest, gone: gone_first - 1}
 
 
-async def test_a_deletion_before_the_migration_cannot_be_reconstructed(monkeypatch):
+async def test_a_deletion_before_the_migration_cannot_be_reconstructed(monkeypatch, application_schema_template):
     """The starting mark cannot recover a deletion that left an earlier event in place.
 
     Of a Vault's two events, the later one alone was deleted before migration
@@ -243,7 +243,7 @@ async def test_a_deletion_before_the_migration_cannot_be_reconstructed(monkeypat
     received the deleted one: the boundary the tail used before had the same
     limit, and nothing in the database tells the two cases apart.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "retention-partial")
         user_id = await _make_reader(setup_pool, "retention-partial-reader", [vault_id])
         await _as_before_the_migration(setup_pool)
@@ -271,14 +271,14 @@ async def test_a_deletion_before_the_migration_cannot_be_reconstructed(monkeypat
         assert _positions(delivered) == [later]
 
 
-async def test_applying_the_migration_again_sets_no_starting_mark():
+async def test_applying_the_migration_again_sets_no_starting_mark(application_schema_template):
     """Once the trigger records deletions, a starting mark would only claim one that never happened.
 
     A Vault that was empty when the migration first ran, and has an event
     since, used to get a mark below that event from a second application, and
     a cursor taken while it was empty was then refused.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "retention-reapplied")
         await _insert_event(setup_pool, vault_id, "document.put", "alice")
         async with setup_pool.acquire() as conn:
@@ -290,13 +290,13 @@ async def test_applying_the_migration_again_sets_no_starting_mark():
         assert await setup_pool.fetchval("SELECT count(*) FROM event_retention_backfill") == 0
 
 
-async def test_a_delete_by_an_earlier_release_records_the_watermark(monkeypatch):
+async def test_a_delete_by_an_earlier_release_records_the_watermark(monkeypatch, application_schema_template):
     """During a rolling deployment, or after a rollback, an earlier release's sweeper deletes events.
 
     It knows nothing of the watermark, and its deletions used to go unrecorded,
     so a cursor that never received a deleted event resumed past it.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "retention-earlier-release")
         user_id = await _make_reader(setup_pool, "retention-earlier-reader", [vault_id])
         event_ids = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -318,14 +318,14 @@ async def test_a_delete_by_an_earlier_release_records_the_watermark(monkeypatch)
 
 
 @pytest.mark.parametrize("first", ["delete", "migration"])
-async def test_a_delete_during_the_install_is_recorded_or_waits(first: str):
+async def test_a_delete_during_the_install_is_recorded_or_waits(first: str, application_schema_template):
     """No delete falls between the backfill boundary and the trigger.
 
     A delete already under way when migration 133 starts finishes first, and
     the starting marks see its result; one that starts while 133 runs waits
     for it, and the trigger records it.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-migrating")
         event_ids = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -365,7 +365,7 @@ async def test_a_delete_during_the_install_is_recorded_or_waits(first: str):
         assert await _watermarks(setup_pool) == {vault_id: event_ids[0]}
 
 
-async def test_later_event_writes_go_through_while_the_migration_waits_for_its_lock():
+async def test_later_event_writes_go_through_while_the_migration_waits_for_its_lock(application_schema_template):
     """A lock request that waits queues every later event insert, of any Vault, behind it.
 
     While a long transaction holds an event it wrote, the migration's request
@@ -375,7 +375,7 @@ async def test_later_event_writes_go_through_while_the_migration_waits_for_its_l
     nothing while it backs off; the migration finishes once the long
     transaction ends.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         busy = await _make_vault(setup_pool, "retention-lock-busy")
         other = await _make_vault(setup_pool, "retention-lock-other")
@@ -417,9 +417,9 @@ async def test_later_event_writes_go_through_while_the_migration_waits_for_its_l
         assert await setup_pool.fetchval("SELECT count(*) FROM schema_migrations WHERE filename = $1", _MIGRATION) == 1
 
 
-async def test_the_migration_gives_up_with_an_error_that_names_the_cause(monkeypatch):
+async def test_the_migration_gives_up_with_an_error_that_names_the_cause(monkeypatch, application_schema_template):
     """A transaction that keeps its event open past every attempt stops the migration, not the writers."""
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-lock-bound")
         await _as_before_the_migration(setup_pool)
@@ -446,14 +446,14 @@ async def test_the_migration_gives_up_with_an_error_that_names_the_cause(monkeyp
         assert await setup_pool.fetchval("SELECT count(*) FROM event_retention_backfill") == 0
 
 
-async def test_applying_the_install_again_asks_for_no_lock(monkeypatch):
+async def test_applying_the_install_again_asks_for_no_lock(monkeypatch, application_schema_template):
     """With the trigger in place, migration 133 has nothing to do, and waits for nothing.
 
     It used to ask for the events lock before it looked for the trigger, so
     applying it again beside a transaction that kept an event open waited
     through every attempt and then failed.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-reinstall")
         migration = _load_migration(_MIGRATION)
@@ -479,9 +479,9 @@ async def test_applying_the_install_again_asks_for_no_lock(monkeypatch):
         assert await setup_pool.fetchval("SELECT count(*) FROM event_retention_backfill") == 0
 
 
-async def test_an_install_that_finds_the_trigger_under_its_lock_adds_nothing():
+async def test_an_install_that_finds_the_trigger_under_its_lock_adds_nothing(application_schema_template):
     """Two installs at once: the second saw no trigger before it asked for the lock, and finds it once it holds it."""
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         await _as_before_the_migration(setup_pool)
         migration = _load_migration(_MIGRATION)
@@ -511,7 +511,7 @@ async def test_an_install_that_finds_the_trigger_under_its_lock_adds_nothing():
         assert await setup_pool.fetchval("SELECT count(*) FROM event_retention_backfill") == 1
 
 
-async def test_the_install_reads_no_events_under_its_lock_even_when_deleted_rows_await_cleanup():
+async def test_the_install_reads_no_events_under_its_lock_even_when_deleted_rows_await_cleanup(application_schema_template):
     """Migration 133 holds inserts and deletes on events, so it must not read them.
 
     It first set the starting marks under that lock with a grouped scan of
@@ -522,7 +522,7 @@ async def test_the_install_reads_no_events_under_its_lock_even_when_deleted_rows
     now comes from the id sequence, and a Vault whose first event comes after
     the install still gets no mark.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         swept = await _make_vault(setup_pool, "retention-swept-all")
         later = await _make_vault(setup_pool, "retention-after-sweep")
@@ -576,9 +576,9 @@ async def test_the_install_reads_no_events_under_its_lock_even_when_deleted_rows
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_event_writes_go_through_while_the_backfill_runs():
+async def test_event_writes_go_through_while_the_backfill_runs(application_schema_template):
     """Migration 134 reads events without the lock that stops writes."""
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-backfill-writes")
         other = await _make_vault(setup_pool, "retention-backfill-other")
@@ -611,7 +611,7 @@ async def test_event_writes_go_through_while_the_backfill_runs():
 
 
 @pytest.mark.parametrize("first", ["delete", "backfill"])
-async def test_a_delete_racing_the_backfill_is_recorded_and_no_lower_mark_replaces_it(first: str):
+async def test_a_delete_racing_the_backfill_is_recorded_and_no_lower_mark_replaces_it(first: str, application_schema_template):
     """Migration 134 runs beside deletes, and its marks must not undo the trigger's.
 
     Whichever writes the Vault's mark first, the other waits for it. If the
@@ -620,7 +620,7 @@ async def test_a_delete_racing_the_backfill_is_recorded_and_no_lower_mark_replac
     the delete stays recorded, and the starting mark, just below the
     earliest event the backfill saw, does not lower it.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-racing")
         event_ids = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -664,14 +664,14 @@ async def test_a_delete_racing_the_backfill_is_recorded_and_no_lower_mark_replac
         assert await _watermarks(setup_pool) == {vault_id: event_ids[1]}
 
 
-async def test_the_backfill_gives_no_mark_to_a_vault_whose_events_all_came_after_the_install(monkeypatch):
+async def test_the_backfill_gives_no_mark_to_a_vault_whose_events_all_came_after_the_install(monkeypatch, application_schema_template):
     """Events above the boundary are the trigger's alone.
 
     A Vault that was empty when the trigger was installed, and has events by
     the time the backfill runs, would otherwise get a mark just below its
     first event, and a cursor taken while it was empty would be refused.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         older = await _make_vault(setup_pool, "retention-before-install")
         newer = await _make_vault(setup_pool, "retention-after-install")
         user_id = await _make_reader(setup_pool, "retention-after-reader", [newer])
@@ -702,7 +702,7 @@ async def test_the_backfill_gives_no_mark_to_a_vault_whose_events_all_came_after
         assert _positions(delivered) == [first_newer]
 
 
-async def test_the_backfill_keeps_a_mark_the_trigger_recorded_since_the_install(monkeypatch):
+async def test_the_backfill_keeps_a_mark_the_trigger_recorded_since_the_install(monkeypatch, application_schema_template):
     """A Vault's ids interleave with other Vaults', so its next event can be far above a deleted one.
 
     Its first event was deleted between the two migrations, and the trigger
@@ -710,7 +710,7 @@ async def test_the_backfill_keeps_a_mark_the_trigger_recorded_since_the_install(
     the earliest event left, over ids that other Vaults' events use, and a
     cursor at the deleted event, which missed nothing, was refused.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "retention-interleaved")
         user_id = await _make_reader(setup_pool, "retention-interleaved-reader", [vault_id])
         # Events of a Vault that no longer exists take the ids in between, and
@@ -749,14 +749,14 @@ async def test_the_backfill_keeps_a_mark_the_trigger_recorded_since_the_install(
         assert _positions(delivered) == [second]
 
 
-async def test_the_backfill_takes_no_vault_lock():
+async def test_the_backfill_takes_no_vault_lock(application_schema_template):
     """Migration 134 neither reads nor locks a Vault, so no transaction on one holds it up.
 
     It locked the Vaults it set marks for, so a delete of one of them that was
     still open held up the backfill, and with it the server's start. A mark
     it sets for a Vault deleted meanwhile is inert.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         target = await _make_vault(setup_pool, "retention-locked-target")
         first = await _insert_event(setup_pool, target, "document.put", "alice")
@@ -783,7 +783,7 @@ async def test_the_backfill_takes_no_vault_lock():
         assert await setup_pool.fetchval("SELECT count(*) FROM event_retention_backfill") == 0
 
 
-async def test_ids_a_session_drew_ahead_before_the_install_land_above_the_boundary(monkeypatch):
+async def test_ids_a_session_drew_ahead_before_the_install_land_above_the_boundary(monkeypatch, application_schema_template):
     """With a sequence cache above 1, a session holds ids it drew ahead and has not used.
 
     Ids it handed out after the install were at or below the boundary, so the
@@ -793,7 +793,7 @@ async def test_ids_a_session_drew_ahead_before_the_install_land_above_the_bounda
     install now sets the cache to 1, which makes the session drop the rest of
     its block, and its next id lands above the boundary.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-cached-ids")
         user_id = await _make_reader(setup_pool, "retention-cached-reader", [vault_id])
@@ -835,14 +835,14 @@ async def test_ids_a_session_drew_ahead_before_the_install_land_above_the_bounda
         assert cache == 1
 
 
-async def test_the_backfill_waits_for_no_vault_it_sets_no_mark_for():
+async def test_the_backfill_waits_for_no_vault_it_sets_no_mark_for(application_schema_template):
     """Migration 134 locks only the Vaults it sets marks for.
 
     It used to lock every Vault, so a long transaction on another Vault's
     row, such as a delete, held up the backfill, and with it the server's
     start.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         target = await _make_vault(setup_pool, "retention-backfill-target")
         bystander = await _make_vault(setup_pool, "retention-backfill-bystander")
@@ -883,7 +883,7 @@ async def _done_or_waiting(
     await asyncio.wait_for(poll(), 5)
 
 
-async def test_a_vault_cleanup_and_a_delete_of_its_events_do_not_deadlock():
+async def test_a_vault_cleanup_and_a_delete_of_its_events_do_not_deadlock(application_schema_template):
     """A Vault cleanup locks its Vault and then deletes the Vault's events.
 
     The failed create's cleanup does so. A plain delete of the same events
@@ -892,7 +892,7 @@ async def test_a_vault_cleanup_and_a_delete_of_its_events_do_not_deadlock():
     for those rows: PostgreSQL broke the deadlock by failing one of the two.
     Recording a deletion now waits for no Vault row.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-cleanup")
         for _ in range(3):
@@ -938,7 +938,7 @@ async def test_a_vault_cleanup_and_a_delete_of_its_events_do_not_deadlock():
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_a_vault_delete_beside_a_sweep_takes_the_mark_the_sweep_raises(monkeypatch):
+async def test_a_vault_delete_beside_a_sweep_takes_the_mark_the_sweep_raises(monkeypatch, application_schema_template):
     """The sweep and a Vault delete both succeed, and the Vault's mark goes with it.
 
     The sweep raises the Vault's mark without waiting for the Vault; the
@@ -946,7 +946,7 @@ async def test_a_vault_delete_beside_a_sweep_takes_the_mark_the_sweep_raises(mon
     commits. A mark a sweep inserts for the first time beside the delete, or
     after it, is left behind, and is inert.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         doomed = await _make_vault(setup_pool, "retention-sweep-doomed")
         kept = await _make_vault(setup_pool, "retention-sweep-kept")
@@ -979,13 +979,13 @@ async def test_a_vault_delete_beside_a_sweep_takes_the_mark_the_sweep_raises(mon
         assert await _watermarks(setup_pool) == {kept: kept_ids[-1]}
 
 
-async def test_a_sweep_waits_for_no_vault_delete(monkeypatch):
+async def test_a_sweep_waits_for_no_vault_delete(monkeypatch, application_schema_template):
     """The sweep takes no Vault lock, so a Vault delete still open holds it up no longer.
 
     Its mark for the Vault being deleted is left behind if the delete commits
     first, and is inert, as Vault ids are never reused.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         doomed = await _make_vault(setup_pool, "retention-sweep-first-doomed")
         kept = await _make_vault(setup_pool, "retention-sweep-first-kept")
@@ -1006,7 +1006,7 @@ async def test_a_sweep_waits_for_no_vault_delete(monkeypatch):
         assert (await _watermarks(setup_pool))[kept] == kept_ids[-1]
 
 
-async def test_a_vault_delete_and_a_sweep_take_marks_in_the_same_order():
+async def test_a_vault_delete_and_a_sweep_take_marks_in_the_same_order(application_schema_template):
     """Writers of marks must take their rows in one order, or two of them can deadlock.
 
     The sweep's trigger raises marks in Vault id order, A before B. The Vault
@@ -1022,7 +1022,7 @@ async def test_a_vault_delete_and_a_sweep_take_marks_in_the_same_order():
     """
     vault_a = uuid.UUID("00000000-0000-4000-8000-00000000000a")
     vault_b = uuid.UUID("00000000-0000-4000-8000-00000000000b")
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         # B's Vault, events and mark are stored before A's.
         for vault_id, name in ((vault_b, "retention-order-b"), (vault_a, "retention-order-a")):
@@ -1078,7 +1078,7 @@ async def test_a_vault_delete_and_a_sweep_take_marks_in_the_same_order():
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_an_open_vault_change_does_not_make_event_writes_wait_for_the_install(monkeypatch):
+async def test_an_open_vault_change_does_not_make_event_writes_wait_for_the_install(monkeypatch, application_schema_template):
     """While a Vault change is open, migration 133 must not hold the events lock waiting for vaults.
 
     The trigger on vaults needs a lock there that an open change of a Vault
@@ -1089,7 +1089,7 @@ async def test_an_open_vault_change_does_not_make_event_writes_wait_for_the_inst
     while the install waited for it. The vaults lock is now taken at once or
     the attempt rolls back.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         changed = await _make_vault(setup_pool, "retention-vault-change")
         other = await _make_vault(setup_pool, "retention-vault-other")
@@ -1136,9 +1136,9 @@ async def test_an_open_vault_change_does_not_make_event_writes_wait_for_the_inst
         assert await _trigger_installed(setup_pool)
 
 
-async def test_the_install_names_the_vaults_table_when_a_vault_change_keeps_it_from_its_lock(monkeypatch):
+async def test_the_install_names_the_vaults_table_when_a_vault_change_keeps_it_from_its_lock(monkeypatch, application_schema_template):
     """When the lock it cannot get is the vaults one, the error says so."""
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "retention-vault-busy")
         await _as_before_the_migration(setup_pool)
@@ -1162,7 +1162,7 @@ async def test_the_install_names_the_vaults_table_when_a_vault_change_keeps_it_f
         assert not await _trigger_installed(setup_pool)
 
 
-async def test_a_vault_delete_removes_only_the_marks_it_locked_in_order():
+async def test_a_vault_delete_removes_only_the_marks_it_locked_in_order(application_schema_template):
     """A mark created while a Vault delete waits must not join that delete out of order.
 
     The Vault delete trigger locked the marks in Vault id order and then
@@ -1177,7 +1177,7 @@ async def test_a_vault_delete_removes_only_the_marks_it_locked_in_order():
     vault_a = uuid.UUID("00000000-0000-4000-8000-00000000000a")
     vault_b = uuid.UUID("00000000-0000-4000-8000-00000000000b")
     vault_c = uuid.UUID("00000000-0000-4000-8000-00000000000c")
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         events: dict[uuid.UUID, list[int]] = {}
         for vault_id, name in (

@@ -24,7 +24,7 @@ from app.services.event_tail_service import EventCursorCodec
 from tests.test_event_tail_postgres import _database_dsn, _fresh_database, _insert_event, _listening_hub, _make_vault
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _MIGRATION = "131_events_notify_vault.py"
 
@@ -55,8 +55,8 @@ async def _settled(read_count: Callable[[], int], busy: Callable[[], bool], *, q
     await asyncio.wait_for(poll(), 10.0)
 
 
-async def test_an_insert_notifies_once_with_its_vault_and_id():
-    async with _fresh_database() as pool:
+async def test_an_insert_notifies_once_with_its_vault_and_id(application_schema_template):
+    async with _fresh_database(application_schema_template) as pool:
         database = await pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(pool, "event-route-notify")
         listener = await asyncpg.connect(_database_dsn(database))
@@ -96,9 +96,9 @@ async def test_an_insert_notifies_once_with_its_vault_and_id():
         )
 
 
-async def test_an_event_wakes_only_the_streams_of_its_vault(monkeypatch):
+async def test_an_event_wakes_only_the_streams_of_its_vault(monkeypatch, application_schema_template):
     names = ["event-route-a", "event-route-b", "event-route-c"]
-    async with _fresh_database() as pool:
+    async with _fresh_database(application_schema_template) as pool:
         vault_ids = [await _make_vault(pool, name) for name in names]
         hub = await _listening_hub(pool)
         reads: Counter[str] = Counter()

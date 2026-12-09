@@ -10,7 +10,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 
 import { requireSupportedNode } from "../lib/node-runtime.mjs";
 
-export const INSPECTOR_VERSION = "2.4.0";
+export const INSPECTOR_VERSION = "2.18.0";
 export const MODERN_PROTOCOL_VERSION = "2026-07-28";
 export const SERVER_NAME = "akb";
 
@@ -86,10 +86,10 @@ export async function inspectInstallation({ packageRoot = PACKAGE_ROOT, nodeVers
     error("exact MCP Inspector is not installed; run npm ci in packages/akb-mcp-client");
   }
   if (manifest.name !== "@modelcontextprotocol/inspector" || manifest.version !== INSPECTOR_VERSION) {
-    error("installed MCP Inspector is not exactly version 2.4.0");
+    error(`installed MCP Inspector is not exactly version ${INSPECTOR_VERSION}`);
   }
   // Validate the published Inspector metadata separately from our security floor.
-  if (manifest.engines?.node !== ">=22.19.0") error("MCP Inspector Node.js engine contract is unexpected");
+  if (manifest.engines?.node !== "^22.23.4 || ^24.22.1 || >=26.12.1") error("MCP Inspector Node.js engine contract is unexpected");
   const declaredBin = manifest.bin?.["mcp-inspector"];
   if (String(declaredBin).replace(/^\.\//, "") !== INSPECTOR_BIN) error("MCP Inspector public bin is unexpected");
   const entry = resolve(inspectorRoot, declaredBin);
