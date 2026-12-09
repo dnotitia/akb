@@ -48,3 +48,20 @@ of streams already open.
 - A 4xx refusal still ends the channel. 429 `event_tail_user_quota` rejects
   `subscribe()`, or `closed` once a stream has run, with an `AkbError` that
   carries its `code`, `status` and `retryAfterMs`.
+
+
+### Graph connection strength
+
+0.2.0 also includes these graph changes.
+
+- `graph.link` takes an optional `edge_type`, `"strong"` or `"weak"` (type
+  `AkbEdgeType`). A new link is strong. Linking an edge that already exists
+  without `edge_type` keeps the strength it has.
+- `graph.neighbors` takes `edgeType`, which walks and returns only edges of
+  that strength, and `direction` (type `AkbGraphDirection`): `"both"`, the
+  default, or `"outward"`, which follows outgoing edges plus incoming
+  `derived_from` and `depends_on` edges. A neighbourhood response says whether
+  `limit` cut it short in `truncated`.
+- Relation rows, graph edges and overview edges carry `edge_type`. Graph nodes
+  and relation rows carry `title`, `doc_type`, `tags`, `path` and `updated_at`
+  when the server knows them. A server that predates these fields omits them.
