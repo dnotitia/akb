@@ -23,7 +23,7 @@ from tests.test_event_tail_retention_postgres import _publish_long_ago, _waterma
 from tests.test_events_sweeper_postgres import _age, _blocked_by, _remaining, _sweep_pass, _use
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 
 async def _set_mark(pool: asyncpg.Pool, vault_id: uuid.UUID, deleted_through: int) -> None:
@@ -35,14 +35,14 @@ async def _set_mark(pool: asyncpg.Pool, vault_id: uuid.UUID, deleted_through: in
 
 
 @pytest.mark.parametrize("redis_url", ["", "redis://marks-test"], ids=["without-redis", "with-redis"])
-async def test_the_sweeper_removes_the_mark_of_a_vault_that_is_gone_once_its_events_are(monkeypatch, redis_url):
+async def test_the_sweeper_removes_the_mark_of_a_vault_that_is_gone_once_its_events_are(monkeypatch, redis_url, application_schema_template):
     """The pass that sweeps a deleted Vault's leftover events removes the mark they write.
 
     A Vault that still exists keeps its mark, whether or not it has events
     left, and so does the Vault the pass did not empty. Events of a Vault id
     that never existed are treated as a deleted Vault's.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         doomed = await _make_vault(setup_pool, "marks-doomed")
         kept = await _make_vault(setup_pool, "marks-kept")
         emptied = await _make_vault(setup_pool, "marks-emptied")
@@ -72,9 +72,9 @@ async def test_the_sweeper_removes_the_mark_of_a_vault_that_is_gone_once_its_eve
         assert await _watermarks(setup_pool) == {kept: kept_events[0], emptied: emptied_event}
 
 
-async def test_the_mark_of_a_vault_that_is_gone_stays_while_an_event_of_it_is_left(monkeypatch):
+async def test_the_mark_of_a_vault_that_is_gone_stays_while_an_event_of_it_is_left(monkeypatch, application_schema_template):
     """While an event of the Vault id is left, its mark is what that event's 410 would be judged by."""
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         doomed = await _make_vault(setup_pool, "marks-partly-swept")
         first = await _insert_event(setup_pool, doomed, "document.put", "alice")
         second = await _insert_event(setup_pool, doomed, "document.update", "alice")
@@ -90,13 +90,13 @@ async def test_the_mark_of_a_vault_that_is_gone_stays_while_an_event_of_it_is_le
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_the_cleanup_leaves_a_mark_another_statement_holds_and_waits_for_nothing(monkeypatch):
+async def test_the_cleanup_leaves_a_mark_another_statement_holds_and_waits_for_nothing(monkeypatch, application_schema_template):
     """A mark another statement holds, as a sweep's trigger does while it raises it, is skipped.
 
     The cleanup locks marks with SKIP LOCKED, so it never waits for one, and
     a later pass removes the mark once it is free.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         held, free = uuid.uuid4(), uuid.uuid4()
         await _set_mark(setup_pool, held, 10)
@@ -118,12 +118,12 @@ async def test_the_cleanup_leaves_a_mark_another_statement_holds_and_waits_for_n
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_the_cleanup_takes_the_marks_in_vault_id_order(monkeypatch):
+async def test_the_cleanup_takes_the_marks_in_vault_id_order(monkeypatch, application_schema_template):
     """Marks are locked in Vault id order, as every writer of marks takes them, whatever order they are stored in."""
     vault_a = uuid.UUID("00000000-0000-4000-8000-00000000000a")
     vault_b = uuid.UUID("00000000-0000-4000-8000-00000000000b")
     vault_c = uuid.UUID("00000000-0000-4000-8000-00000000000c")
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         for vault_id, deleted_through in ((vault_c, 3), (vault_a, 1), (vault_b, 2)):
             await _set_mark(setup_pool, vault_id, deleted_through)
         sweeper = _use(monkeypatch, setup_pool)
@@ -136,13 +136,13 @@ async def test_the_cleanup_takes_the_marks_in_vault_id_order(monkeypatch):
             assert await sweeper._delete_orphaned_marks(conn) == 0
 
 
-async def test_a_vault_delete_beside_the_cleanup_keeps_its_own_mark_and_waits_for_nothing(monkeypatch):
+async def test_a_vault_delete_beside_the_cleanup_keeps_its_own_mark_and_waits_for_nothing(monkeypatch, application_schema_template):
     """A Vault whose delete has not committed still exists for the cleanup, and its mark is held.
 
     The cleanup leaves that mark to the Vault's delete, which removes it, and
     removes the marks of Vaults already gone, without waiting for the delete.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "marks-being-deleted")
         only = await _insert_event(setup_pool, vault_id, "document.put", "alice")
@@ -164,7 +164,7 @@ async def test_a_vault_delete_beside_the_cleanup_keeps_its_own_mark_and_waits_fo
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_a_sweep_waits_for_a_cleanup_that_holds_its_mark_and_writes_the_mark_again(monkeypatch):
+async def test_a_sweep_waits_for_a_cleanup_that_holds_its_mark_and_writes_the_mark_again(monkeypatch, application_schema_template):
     """A cleanup holds the marks it deletes until it commits, and waits for nothing meanwhile.
 
     An event written for the Vault after the cleanup read the events, and
@@ -174,7 +174,7 @@ async def test_a_sweep_waits_for_a_cleanup_that_holds_its_mark_and_writes_the_ma
     """
     from app.services import events_sweeper
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         ghost = uuid.uuid4()
         await _set_mark(setup_pool, ghost, 5)
@@ -206,7 +206,7 @@ async def test_a_sweep_waits_for_a_cleanup_that_holds_its_mark_and_writes_the_ma
         assert await _watermarks(setup_pool) == {}
 
 
-async def test_every_writer_of_events_and_marks_at_once_never_deadlocks(monkeypatch):
+async def test_every_writer_of_events_and_marks_at_once_never_deadlocks(monkeypatch, application_schema_template):
     """Sweeps in two processes, a sweep with Redis, the marks' cleanup, Vault deletes, cleanups and an operator at once.
 
     Every statement that deletes events takes their rows first and the marks
@@ -218,7 +218,7 @@ async def test_every_writer_of_events_and_marks_at_once_never_deadlocks(monkeypa
     """
     from app.services import events_sweeper
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         _use(monkeypatch, setup_pool)
         live = [await _make_vault(setup_pool, f"marks-stress-{index}") for index in range(8)]

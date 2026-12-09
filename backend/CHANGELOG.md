@@ -109,6 +109,11 @@ specifically; the proxy has its own log in
   beside the tail budget and `write_lane_concurrency`. The formats of frames,
   cursors and heartbeats are unchanged; only the start checkpoint is new.
 
+- Security dependency updates: `pillow==13.0.0`, `pyjwt==2.15.1`,
+  `gitpython==3.2.1`, `mcp[cli]==2.2.0` / `mcp-types==2.2.0`. Bearer routing
+  by audience now reads the token payload directly, so a token with a
+  malformed signature is still refused by the verifier its audience names
+  instead of falling through to the REST verifier.
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain
   their existing receipts and policy errors. A pending call observes a grant
@@ -161,6 +166,136 @@ specifically; the proxy has its own log in
   non-null bodies before storage access. Metadata-only/null updates, empty
   body replacements and existing revision/hash preconditions retain their
   semantics. Local file input remains proxy-only.
+
+### Relations carry a strength: `edge_type` is strong or weak
+
+- How strongly two resources are connected is now its own attribute, separate
+  from the relation name (`related_to`, `derived_from`, … say what a link means
+  and are too ambiguous to imply strength) and from `kind` (`implicit` = derived
+  from a document's frontmatter or body, `explicit` = made with `akb_link`). A
+  new explicit relation is `strong` by default; `akb_link` and `POST /relations`
+  take an optional `edge_type` of `strong` or `weak`, and any other value is
+  rejected with `invalid_argument` (REST: 422). An implicit edge is always
+  `weak`; that value is computed when the edge is served and never stored.
+- `akb_relations`, `akb_graph`, `akb_provenance` and the REST `/relations`,
+  `/graph`, `/graph/overview` and `/provenance` routes return `edge_type` on every
+  edge, next to `kind`, and the link result echoes the value it stored. The
+  OpenAPI contract and the `@akb/client` types declare it, and the SDK's
+  `graph.link` forwards it. The server always sends it; the `@akb/client` types
+  mark it optional on the edges, relation rows and link result they read,
+  because the SDK hands back a response unchanged and a server that predates
+  this change omits it.
+- No migration and no backfill. An explicit edge keeps the value in
+  `edges.metadata->>'edge_type'`; a row without the key, which is every
+  `akb_link` edge made before this change, reads as `strong`.
+- Linking an edge that already exists updates it in place. A re-link that names
+  an `edge_type` sets it, up or down. One that names none (the field left out, or
+  `null`) says nothing about strength and leaves the stored value as it is, so a
+  REST client that predates the field, an older MCP proxy, or a caller that only
+  updates `metadata` cannot promote a weak edge by omission; a new edge that
+  names none is `strong`. The link result reports the strength now stored, not
+  the one asked for. For the same reason the REST `LinkRequest` and the
+  `akb_link` tool schema advertise no default for `edge_type` and describe the
+  omission instead: a client that fills schema defaults into a call would
+  otherwise send `strong` every time. `edge_type` is nullable in the OpenAPI
+  `LinkRequest` and the `@akb/client` type, and a REST `null`, which was a 422
+  before, now means "not specified", as it always did for `akb_link`. Linking
+  over an implicit edge makes a new explicit edge, which is `strong` unless
+  named. The stored metadata object is now merged with the one sent, the new
+  keys winning, instead of being replaced; this is what keeps a REST caller's
+  `metadata` when only the strength changes. The reserved `edge_type` key in a
+  request's `metadata` is ignored in favour of the `edge_type` argument.
+- Rolling back to an earlier backend leaves the stored key unused, and that
+  backend replaces an edge's whole metadata object when it re-links the edge.
+  A weak edge re-linked there loses its key and reads as strong again once this
+  version returns.
+
+### Graph nodes and relation rows carry title, type, tags, path and time
+
+- A node of `/graph` (neighbourhood and vault overview), `/graph/overview` and
+  `akb_graph`, a row of `/relations` and `akb_relations`, and a hub in
+  `/graph/health` now carry more than a `name`: a document adds `title`,
+  `doc_type` (`note` when none is stated), `tags` and `path`, and a table or file
+  adds `title` (the same as its `name`). They come from the lookup that already
+  names the node (the current Native Head metadata, or the legacy catalog when
+  that is the authority; see the Native graph entry under Fixed), in the same
+  batched statement per resource type, so a 200-node neighbourhood is still not
+  200 lookups. All of them are optional additions to the OpenAPI contract, the
+  `@akb/client` types and the bundled web app's types; no existing field changes.
+  The overview's orphan nodes carry the same fields; `/graph/health`'s orphan
+  sample is unchanged.
+- A node and a relation row also carry `updated_at`, when their resource last
+  changed, so a client can offer a "changed in the last 1 / 7 / 30 days" view
+  without asking per node. It is ISO 8601 in UTC to the second
+  (`2026-10-20T13:08:25Z`, truncated, never rounded up), an optional addition to
+  the OpenAPI contract, the `@akb/client` types and the bundled web app's types,
+  and left out (never `null`) when the store has no time for the resource: the
+  far end of a dangling edge, a resource the vault does not hold. It rides in the
+  statements that already name the nodes, so it costs no statement, and the
+  server filters nothing by it. Whose time it is depends on the resource:
+  - a document on a native installation: the moment its head revision was
+    published by a create, edit, restore or move (`native_resources.updated_at`),
+    which is the value the native document API reports as `updated_at`. The row a
+    document kept at cutover and any `updated_at` its body states do not date it;
+  - a document on a legacy installation: `documents.updated_at` (create, update,
+    edit and move);
+  - a table: `vault_tables.updated_at`, set at creation and by every schema change
+    (columns, unique keys, indexes). Writing rows does not move it, so a table whose
+    rows change every day can read as old;
+  - a file: `vault_files.updated_at` (upload confirmation, replaced bytes, size or
+    integrity-metadata updates).
+- The overview's orphan nodes carry it too, from the rows that enumerate them.
+  `/graph/health`'s orphan sample is unchanged.
+
+### The graph neighbourhood can follow one strength
+
+- `GET /graph?uri=…` and `akb_graph(uri=…)` take an optional `edge_type` of
+  `strong` or `weak`. The walk then follows, and returns, only edges of that
+  strength, in whichever directions it follows (both, unless `direction` below
+  says otherwise): a neighbour reachable only through an edge of the other
+  strength is not visited, so the `limit` node cap is spent on the neighbours
+  that were asked for rather than on edges that would be filtered away.
+  Omitted, the walk is exactly what it was. Strength is the one `edge_type`
+  already served on every edge (an implicit edge is always weak; an explicit
+  edge is strong unless stored as weak, including every edge made before the
+  attribute existed).
+- The vault overview is not strength-aware and is unchanged. Pairing `edge_type`
+  with a `vault` and no `uri` is refused (`invalid_argument`, REST 400) rather
+  than answered with every edge. An `edge_type` outside `strong` / `weak` is
+  rejected (REST 422).
+- The neighbourhood response now carries `truncated`, true when the `limit`
+  cap cut the walk short (more nodes qualified within `hops` than were
+  returned), like the overview's. Reaching `hops`, or a result that fits `limit`
+  exactly, is not a cut.
+- No migration. The `@akb/client` `graph.neighbors` option is `edgeType`. A
+  server without this change ignores the parameter, and its response has no
+  `truncated`.
+- The same two routes also take an optional `direction`: `both` (the default, and
+  exactly the walk described above) or `outward`. An `outward` walk takes, from
+  each node it reaches, that node's outgoing edges plus what was derived from it
+  and what depends on it: its incoming `derived_from` edges (such as a postmortem
+  derived from an incident) and its incoming `depends_on` edges (the services that
+  depend on a failed service are affected by it, and so, a level per hop, are the
+  ones that depend on those: the blast radius an incident review needs two or
+  three hops out). No other incoming edge is taken. It therefore ends at shared
+  context instead of fanning out through a hub: from an incident it reaches the
+  cluster, node, service and owner it names, the postmortems derived from it and
+  whatever depends on any of them, not every other incident that merely points at
+  the same cluster (`related_to`, `references`, `links_to`, …), which with
+  `edge_type=strong` and `both` filled the 200-node cap. A node many others
+  depend on is still walked through, since those dependents are what the relation
+  is followed for; `limit` and `truncated` apply to them as to any node.
+  `direction` composes with `edge_type`, each narrowing what the other leaves.
+  The edges returned are the ones the walk followed, so an edge between two
+  returned nodes that the walk did not follow is not in the result. `truncated`
+  means what it meant: a node the walk would have taken did not fit.
+- `direction=outward` without `uri` is refused the way `edge_type` is
+  (`invalid_argument`, REST 400), because the vault overview has no direction to
+  restrict; `both` is what the overview does anyway and is accepted there. A value
+  outside `both` / `outward` is rejected (REST 422). The `@akb/client`
+  `graph.neighbors` option is `direction`; a server without this change ignores
+  the parameter and walks both ways. This `direction` is not the one `akb_relations`
+  and `GET /relations` take, whose values are `incoming` / `outgoing` / `both`.
 
 ### Breaking: retired authentication inputs
 

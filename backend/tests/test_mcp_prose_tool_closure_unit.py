@@ -70,21 +70,22 @@ def _module_tree(name: str) -> ast.AST:
 
 
 def _tool_names() -> set[str]:
-    """Names from every ``Tool(name="…", …)`` literal in tools.py."""
+    """Read literal names from plain and measured tool declarations in tools.py."""
     names: set[str] = set()
+    constructors = {"Tool", "measured_tool"}
     for node in ast.walk(_module_tree("tools.py")):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
-        is_tool = (isinstance(func, ast.Name) and func.id == "Tool") or (
-            isinstance(func, ast.Attribute) and func.attr == "Tool"
+        is_tool = (isinstance(func, ast.Name) and func.id in constructors) or (
+            isinstance(func, ast.Attribute) and func.attr in constructors
         )
         if not is_tool:
             continue
         for kw in node.keywords:
             if kw.arg == "name" and isinstance(kw.value, ast.Constant):
                 names.add(kw.value.value)
-    assert names, "no Tool(name=…) literals found in tools.py"
+    assert names, "no tool declarations with literal names found in tools.py"
     return names
 
 
@@ -227,6 +228,29 @@ def test_relation_help_matches_the_vault_boundary_and_graph_schema() -> None:
     relations = topics["akb_relations"].lower()
     assert "relations never cross vaults" in relations
     assert "explicit" in relations and "implicit" in relations
+
+    # Edge strength is documented where the edges are written and read.
+    for topic in ("relations", "akb_link", "akb_relations", "akb_graph"):
+        assert "edge_type" in topics[topic], topic
+    assert "weak" in topics["akb_link"] and "strong" in topics["akb_link"]
+    # A link that names no strength leaves an existing edge's strength alone, so
+    # the help must not promise that an omitted `edge_type` means `strong`.
+    link_help = re.sub(r"\s+", " ", topics["akb_link"])
+    assert "an omitted one leaves the stored strength as it is (a new edge is `strong`)" in link_help
+    assert "(default)" not in link_help
+    relations_help = re.sub(r"\s+", " ", topics["relations"])
+    assert "linking it again with none leaves its strength as it is" in relations_help
+
+    # The walk's direction is documented where the walk is: the parameter, what
+    # `outward` follows, that it needs `uri`, and an example.
+    graph_help = re.sub(r"\s+", " ", topics["akb_graph"])
+    assert "| direction |" in topics["akb_graph"]
+    for phrase in (
+        "`outward`", "`both`", "incoming `derived_from` and `depends_on` edges", "what depends on it",
+        "With `vault` and no `uri`, `outward` is refused",
+    ):
+        assert phrase in graph_help, phrase
+    assert 'direction="outward"' in topics["akb_graph"]
 
 
 def test_help_root_table_topics_are_real_help_topics() -> None:
