@@ -24,7 +24,7 @@ from tests.test_event_tail_postgres import _database_dsn, _fresh_database, _inse
 from tests.test_event_tail_retention_postgres import _done_or_waiting, _publish_long_ago, _waits_for, _watermarks
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _RETENTION_DAYS = 7
 
@@ -93,7 +93,7 @@ def _stub_all_but_the_events_workers(monkeypatch, lifecycle) -> None:
         monkeypatch.setattr(module, name, lambda *args, **kwargs: None)
 
 
-async def test_without_redis_the_worker_lifecycle_deletes_events_past_retention(monkeypatch, tmp_path):
+async def test_without_redis_the_worker_lifecycle_deletes_events_past_retention(monkeypatch, tmp_path, application_schema_template):
     """Without `redis_url`, the worker lifecycle started nothing that deleted an event.
 
     The sweep ran inside the Redis publisher, which does not start without
@@ -104,7 +104,7 @@ async def test_without_redis_the_worker_lifecycle_deletes_events_past_retention(
     """
     from tests.test_lifecycle_workers import _import_lifecycle, _settings
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-lifecycle")
         expired = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
         await _age(setup_pool, expired)
@@ -130,14 +130,14 @@ async def test_without_redis_the_worker_lifecycle_deletes_events_past_retention(
         assert await _watermarks(setup_pool) == {vault_id: expired[-1]}
 
 
-async def test_without_redis_a_sweep_deletes_events_that_occurred_before_the_period(monkeypatch):
+async def test_without_redis_a_sweep_deletes_events_that_occurred_before_the_period(monkeypatch, application_schema_template):
     """Without Redis nothing publishes, so the period counts from when an event occurred.
 
     Each delete raises the Vault's watermark through the trigger, so a cursor
     that never received a deleted event is refused with 410 and resumes at the
     watermark, from which the events still kept are delivered.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-unpublished")
         other_vault_id = await _make_vault(setup_pool, "sweep-unpublished-other")
         user_id = await _make_reader(setup_pool, "sweep-unpublished-reader", [vault_id])
@@ -176,14 +176,14 @@ async def test_without_redis_a_sweep_deletes_events_that_occurred_before_the_per
         assert _positions(delivered) == [recent, latest]
 
 
-async def test_without_redis_the_sweep_stops_at_the_first_event_inside_the_period(monkeypatch):
+async def test_without_redis_the_sweep_stops_at_the_first_event_inside_the_period(monkeypatch, application_schema_template):
     """A pass reads events from the oldest id and ends at the first one still inside the period.
 
     An expired event behind it waits until that one expires too, so an event
     is kept at least the period, sometimes a little longer, and a pass with
     nothing to delete reads no further than the oldest event.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-prefix")
         first = await _insert_event(setup_pool, vault_id, "document.put", "alice")
         inside = await _insert_event(setup_pool, vault_id, "document.update", "alice")
@@ -200,13 +200,13 @@ async def test_without_redis_the_sweep_stops_at_the_first_event_inside_the_perio
         assert await _watermarks(setup_pool) == {vault_id: behind}
 
 
-async def test_without_redis_a_backlog_is_deleted_a_batch_per_statement(monkeypatch):
+async def test_without_redis_a_backlog_is_deleted_a_batch_per_statement(monkeypatch, application_schema_template):
     """A large backlog is deleted in short statements, each continuing after the last.
 
     A single statement deleting every expired event would hold all of them,
     and the trigger's transition table of their rows, in one transaction.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-backlog")
         expired = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(5)]
         await _age(setup_pool, expired)
@@ -222,13 +222,13 @@ async def test_without_redis_a_backlog_is_deleted_a_batch_per_statement(monkeypa
         assert await _watermarks(setup_pool) == {vault_id: expired[-1]}
 
 
-async def test_with_redis_the_sweep_deletes_only_events_published_before_the_period(monkeypatch):
+async def test_with_redis_the_sweep_deletes_only_events_published_before_the_period(monkeypatch, application_schema_template):
     """With Redis the period counts from publication, as it did, and the setting sets it.
 
     An event that was never published is kept however old it is, and so is
     one published inside the period even when it occurred long before.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-published")
         unpublished = await _insert_event(setup_pool, vault_id, "document.put", "alice")
         published_long_ago = await _insert_event(setup_pool, vault_id, "document.put", "alice")
@@ -288,14 +288,14 @@ async def _blocked_by(pool: asyncpg.Pool, holder: asyncpg.Connection) -> None:
     await asyncio.wait_for(poll(), 5)
 
 
-async def test_a_sweep_beside_another_sweep_waits_for_no_event_row(monkeypatch):
+async def test_a_sweep_beside_another_sweep_waits_for_no_event_row(monkeypatch, application_schema_template):
     """Two processes sweep at once; neither waits for the events the other holds.
 
     The other process's statement has deleted a Vault's expired events and not
     committed. The sweep here skips those rows, deletes the rest, and ends its
     pass without waiting; the other's commit then records its own deletions.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         held_vault = await _make_vault(setup_pool, "sweep-held")
         free_vault = await _make_vault(setup_pool, "sweep-free")
@@ -319,14 +319,14 @@ async def test_a_sweep_beside_another_sweep_waits_for_no_event_row(monkeypatch):
         assert await _watermarks(setup_pool) == {held_vault: held[-1], free_vault: free[-1]}
 
 
-async def test_two_sweeps_of_one_vault_wait_only_for_its_mark_and_record_the_highest(monkeypatch):
+async def test_two_sweeps_of_one_vault_wait_only_for_its_mark_and_record_the_highest(monkeypatch, application_schema_template):
     """When both sweeps delete events of one Vault, the second waits for that Vault's mark.
 
     It holds only its own event rows while it waits, and the first holds
     nothing it waits for, so the wait ends at the first one's commit, with no
     deadlock, and the mark keeps the higher of the two.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "sweep-shared")
         expired = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(4)]
@@ -358,7 +358,7 @@ async def test_two_sweeps_of_one_vault_wait_only_for_its_mark_and_record_the_hig
         assert await _watermarks(setup_pool) == {vault_id: expired[-1]}
 
 
-async def test_a_sweep_and_a_vault_delete_take_marks_in_the_same_order(monkeypatch):
+async def test_a_sweep_and_a_vault_delete_take_marks_in_the_same_order(monkeypatch, application_schema_template):
     """The sweep's delete writes marks in Vault id order, as the Vault delete locks them.
 
     As in the earlier release's sweep (test_event_tail_retention_postgres),
@@ -370,7 +370,7 @@ async def test_a_sweep_and_a_vault_delete_take_marks_in_the_same_order(monkeypat
     """
     vault_a = uuid.UUID("00000000-0000-4000-8000-00000000000a")
     vault_b = uuid.UUID("00000000-0000-4000-8000-00000000000b")
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         for vault_id, name in ((vault_b, "sweep-order-b"), (vault_a, "sweep-order-a")):
             await setup_pool.execute(
@@ -426,7 +426,7 @@ async def test_a_sweep_and_a_vault_delete_take_marks_in_the_same_order(monkeypat
 
 
 @pytest.mark.parametrize("first", ["sweep", "cleanup"])
-async def test_a_sweep_beside_a_vault_cleanup_of_the_same_events_does_not_deadlock(monkeypatch, first: str):
+async def test_a_sweep_beside_a_vault_cleanup_of_the_same_events_does_not_deadlock(monkeypatch, first: str, application_schema_template):
     """A failed create's cleanup locks its Vault, then deletes the Vault's events, then the Vault.
 
     If the sweep deletes the events first, the cleanup waits for those rows,
@@ -434,7 +434,7 @@ async def test_a_sweep_beside_a_vault_cleanup_of_the_same_events_does_not_deadlo
     cleanup is first, the sweep skips the rows it holds and waits for nothing.
     Either way both finish, and the Vault's delete takes its mark.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "sweep-cleanup")
         bystander = await _make_vault(setup_pool, "sweep-cleanup-bystander")
@@ -492,14 +492,14 @@ async def _publish(pool: asyncpg.Pool, event_ids: list[int], days: int) -> None:
     )
 
 
-async def test_with_redis_a_backlog_is_deleted_a_batch_per_statement_past_unpublished_events(monkeypatch):
+async def test_with_redis_a_backlog_is_deleted_a_batch_per_statement_past_unpublished_events(monkeypatch, application_schema_template):
     """With Redis the sweep deleted every published event past the period in one unbounded statement.
 
     It now reads the same batches as without Redis, and each batch's statement
     deletes only the batch's events published that long ago. An old event not
     yet published is kept and does not end the pass.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-published-backlog")
         events = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(6)]
         await _age(setup_pool, events)
@@ -522,7 +522,7 @@ async def test_with_redis_a_backlog_is_deleted_a_batch_per_statement_past_unpubl
         assert await _watermarks(setup_pool) == {vault_id: events[5]}
 
 
-async def test_with_redis_a_sweep_beside_an_operator_delete_of_the_same_events_does_not_deadlock(monkeypatch):
+async def test_with_redis_a_sweep_beside_an_operator_delete_of_the_same_events_does_not_deadlock(monkeypatch, application_schema_template):
     """An operator's delete takes a Vault's events in id order; a plan can take them in publication order.
 
     A, B and C were published in the order C, B, A, and a session holds B. The
@@ -534,7 +534,7 @@ async def test_with_redis_a_sweep_beside_an_operator_delete_of_the_same_events_d
     another statement holds, so it finishes while they are held, and waits for
     neither.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "sweep-operator")
         a, b, c = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -595,11 +595,11 @@ async def test_with_redis_a_sweep_beside_an_operator_delete_of_the_same_events_d
         assert (await _watermarks(setup_pool))[vault_id] == c
 
 
-async def test_the_health_counters_count_publication_work_only_with_redis(monkeypatch):
+async def test_the_health_counters_count_publication_work_only_with_redis(monkeypatch, application_schema_template):
     """With Redis the outbox's unpublished events are work; without it they never will be published."""
     from app.services import events_publisher
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-health")
         waiting, retried, abandoned, published = [
             await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(4)
@@ -635,7 +635,7 @@ async def test_the_health_counters_count_publication_work_only_with_redis(monkey
 
 
 @pytest.mark.parametrize("redis_url", ["", "redis://sweep-test"], ids=["without-redis", "with-redis"])
-async def test_an_open_tail_behind_the_sweep_ends_rather_than_skip_the_deleted_events(monkeypatch, redis_url):
+async def test_an_open_tail_behind_the_sweep_ends_rather_than_skip_the_deleted_events(monkeypatch, redis_url, application_schema_template):
     """An open tail read on by cursor and never looked at the watermark again.
 
     A tail behind the sweep had sent the first of a Vault's expired events
@@ -647,7 +647,7 @@ async def test_an_open_tail_behind_the_sweep_ends_rather_than_skip_the_deleted_e
     """
     from app.services import event_tail_service
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-tail")
         user_id = await _make_reader(setup_pool, "sweep-tail-reader", [vault_id])
         expired = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -685,11 +685,11 @@ async def test_an_open_tail_behind_the_sweep_ends_rather_than_skip_the_deleted_e
         assert _positions(delivered) == [latest]
 
 
-async def test_an_open_tail_goes_on_when_only_events_it_sent_are_deleted(monkeypatch):
+async def test_an_open_tail_goes_on_when_only_events_it_sent_are_deleted(monkeypatch, application_schema_template):
     """A watermark at or below the stream's position claims nothing it missed."""
     from app.services import event_tail_service
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-tail-sent")
         user_id = await _make_reader(setup_pool, "sweep-tail-sent-reader", [vault_id])
         expired = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -726,7 +726,7 @@ class _CommitAfterRead:
 
 
 @pytest.mark.parametrize("redis_url", ["", "redis://sweep-test"], ids=["without-redis", "with-redis"])
-async def test_a_batch_deletes_only_the_events_it_read_when_a_lower_id_commits_in_between(monkeypatch, redis_url):
+async def test_a_batch_deletes_only_the_events_it_read_when_a_lower_id_commits_in_between(monkeypatch, redis_url, application_schema_template):
     """The read and the delete are two statements, each with a snapshot of its own.
 
     The delete took every expired event in the range of ids the batch read,
@@ -735,7 +735,7 @@ async def test_a_batch_deletes_only_the_events_it_read_when_a_lower_id_commits_i
     and one statement could delete more than a batch. The delete is now given
     the ids the batch read.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "sweep-read-ids")
         writer = await asyncpg.connect(_database_dsn(database))
@@ -768,7 +768,7 @@ async def test_a_batch_deletes_only_the_events_it_read_when_a_lower_id_commits_i
         assert await _remaining(setup_pool) == [late]
 
 
-async def test_an_open_tail_ends_on_the_watermark_alone_when_no_later_event_follows(monkeypatch):
+async def test_an_open_tail_ends_on_the_watermark_alone_when_no_later_event_follows(monkeypatch, application_schema_template):
     """The read that finds the deletion can find no row at all.
 
     Nothing follows the deleted events, so the tail's next batch is empty.
@@ -777,7 +777,7 @@ async def test_an_open_tail_ends_on_the_watermark_alone_when_no_later_event_foll
     """
     from app.services import event_tail_service
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-tail-empty")
         user_id = await _make_reader(setup_pool, "sweep-tail-empty-reader", [vault_id])
         expired = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -825,7 +825,7 @@ class _SweepAfterFirstStatement:
         return await self._then_sweep(await self._conn.fetchrow(*args, **kwargs))
 
 
-async def test_an_open_tail_reads_its_rows_and_the_watermark_from_one_snapshot(monkeypatch):
+async def test_an_open_tail_reads_its_rows_and_the_watermark_from_one_snapshot(monkeypatch, application_schema_template):
     """A sweep that commits in the middle of the tail's read cannot carry the tail past what it deletes.
 
     The tail stands after the first of three events, and the first two have
@@ -839,7 +839,7 @@ async def test_an_open_tail_reads_its_rows_and_the_watermark_from_one_snapshot(m
     """
     from app.services import event_tail_service
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "sweep-tail-snapshot")
         user_id = await _make_reader(setup_pool, "sweep-tail-snapshot-reader", [vault_id])
         first, expired, latest = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]

@@ -32,14 +32,14 @@ from app.services.event_tail_service import EventCursorCodec, format_heartbeat
 from tests.test_event_tail_postgres import _database_dsn, _fresh_database, _insert_event, _listening_hub, _make_vault
 
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _POOL_SIZE = 4
 _BUDGET = 2
 # The readiness probe's whole budget for reaching the database.
 _PROBE_BUDGET_SECONDS = 2.0
 _PROBE_INTERVAL_SECONDS = 0.1
-_CURSOR_SECRET = "cursor-secret"
+_CURSOR_SECRET = "cursor-secret"  # pragma: allowlist secret
 
 
 async def _until(predicate: Callable[[], bool], *, timeout: float = 10.0) -> None:
@@ -297,13 +297,13 @@ async def _close(tasks: list[asyncio.Task[Any]], bodies: list[Any]) -> None:
         await body.aclose()
 
 
-async def test_a_burst_across_many_streams_leaves_the_pool_to_other_requests(monkeypatch):
+async def test_a_burst_across_many_streams_leaves_the_pool_to_other_requests(monkeypatch, application_schema_template):
     active_vaults, idle_vaults, readers, streams_per_vault = 6, 2, 4, 5
     # Each wave commits one event to every active Vault, back to back; the
     # pause between waves keeps the probe sampling across the whole burst.
     waves, wave_pause = 12, 0.15
     events_per_vault = waves
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         names = [f"event-burst-{index}" for index in range(active_vaults + idle_vaults)]
         vault_ids = [await _make_vault(setup_pool, name) for name in names]
         users = [await _make_reader(setup_pool, f"burst-reader-{index}", vault_ids) for index in range(readers)]
@@ -378,7 +378,7 @@ async def test_a_burst_across_many_streams_leaves_the_pool_to_other_requests(mon
             assert idle_vaults_reads == [0] * idle_vaults
 
 
-async def test_streams_woken_while_the_database_stalls_leave_a_connection_for_requests(monkeypatch):
+async def test_streams_woken_while_the_database_stalls_leave_a_connection_for_requests(monkeypatch, application_schema_template):
     """Woken streams whose reads stall must not take the connections requests need.
 
     Each woken stream used to hold a connection for its stalled read, so as
@@ -387,7 +387,7 @@ async def test_streams_woken_while_the_database_stalls_leave_a_connection_for_re
     the probe.
     """
     streams = 12
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "event-stall")
         users = [await _make_reader(setup_pool, f"stall-reader-{index}", [vault_id]) for index in range(2)]
         async with _tail(monkeypatch, setup_pool) as tail:
@@ -445,8 +445,8 @@ async def test_streams_woken_while_the_database_stalls_leave_a_connection_for_re
             assert [_positions(frames) for frames in delivered] == [[event_id]] * streams
 
 
-async def test_access_revoked_between_the_read_and_the_check_sends_none_of_the_rows(monkeypatch):
-    async with _fresh_database() as setup_pool:
+async def test_access_revoked_between_the_read_and_the_check_sends_none_of_the_rows(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "event-revoke-read")
         user_id = await _make_reader(setup_pool, "revoke-read-reader", [vault_id])
         for kind in ("document.put", "document.update", "document.delete"):
@@ -472,8 +472,8 @@ async def test_access_revoked_between_the_read_and_the_check_sends_none_of_the_r
             assert tail.tail_pool.held == 0
 
 
-async def test_a_slow_reader_is_checked_again_before_its_next_row(monkeypatch):
-    async with _fresh_database() as setup_pool:
+async def test_a_slow_reader_is_checked_again_before_its_next_row(monkeypatch, application_schema_template):
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "event-revoke-slow")
         user_id = await _make_reader(setup_pool, "revoke-slow-reader", [vault_id])
         event_ids = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(3)]
@@ -502,9 +502,9 @@ async def test_a_slow_reader_is_checked_again_before_its_next_row(monkeypatch):
             assert event_tail_service._RECHECK_DURING_YIELD_SECONDS == 1.0
 
 
-async def test_a_stream_without_rows_closes_within_one_heartbeat_of_losing_access(monkeypatch):
+async def test_a_stream_without_rows_closes_within_one_heartbeat_of_losing_access(monkeypatch, application_schema_template):
     heartbeat = 0.4
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "event-revoke-idle")
         user_id = await _make_reader(setup_pool, "revoke-idle-reader", [vault_id])
         async with _tail(monkeypatch, setup_pool, heartbeat=heartbeat) as tail:
@@ -550,7 +550,7 @@ async def test_a_stream_without_rows_closes_within_one_heartbeat_of_losing_acces
             assert closed_after < heartbeat + 1.0
 
 
-async def test_a_borrower_cancelled_while_its_connection_returns_keeps_the_budget_slot(monkeypatch):
+async def test_a_borrower_cancelled_while_its_connection_returns_keeps_the_budget_slot(monkeypatch, application_schema_template):
     """asyncpg returns a connection to its pool in a shielded task.
 
     A borrower cancelled while it waited for that return, as a stream is again
@@ -558,7 +558,7 @@ async def test_a_borrower_cancelled_while_its_connection_returns_keeps_the_budge
     once. Another stream could then borrow a connection while the first was
     still on its way back, and tail work held more connections than its budget.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         returning = asyncio.Event()
         finish_returning = asyncio.Event()
@@ -637,7 +637,7 @@ class _Caller:
         self.user_id = user_id
 
 
-async def test_a_reconnect_storm_holds_no_more_connections_than_the_budget(monkeypatch):
+async def test_a_reconnect_storm_holds_no_more_connections_than_the_budget(monkeypatch, application_schema_template):
     """A request to open a stream used to check access on a connection of its own.
 
     That check ran in the route, before admission and outside the database
@@ -648,7 +648,7 @@ async def test_a_reconnect_storm_holds_no_more_connections_than_the_budget(monke
     from app.api.routes import events
     from app.exceptions import AKBError
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "event-storm")
         readers = [await _make_reader(setup_pool, f"storm-reader-{index}", [vault_id]) for index in range(4)]
         outsider = await _make_reader(setup_pool, "storm-outsider", [])
@@ -695,7 +695,7 @@ def _last_id(frames: list[str]) -> str | None:
     return ids[-1] if ids else None
 
 
-async def test_a_client_without_a_cursor_resumes_from_its_start_checkpoint_after_slow_checks(monkeypatch):
+async def test_a_client_without_a_cursor_resumes_from_its_start_checkpoint_after_slow_checks(monkeypatch, application_schema_template):
     """A stream whose access checks keep outlasting their window ends with no further frame.
 
     A client that brought no cursor and had received nothing then reconnected
@@ -706,7 +706,7 @@ async def test_a_client_without_a_cursor_resumes_from_its_start_checkpoint_after
     position is far below the Vault's first event, as other Vaults' events
     take ids meanwhile; nothing was deleted, so resuming there is not refused.
     """
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         vault_id = await _make_vault(setup_pool, "event-slow-checks")
         other_vault_id = await _make_vault(setup_pool, "event-slow-checks-other")
         user_id = await _make_reader(setup_pool, "slow-checks-reader", [vault_id])
@@ -749,7 +749,7 @@ async def _frames(body: Any) -> list[str]:
     return [frame async for frame in body]
 
 
-async def test_a_connection_that_never_finishes_returning_is_closed_and_frees_its_slot(monkeypatch, caplog):
+async def test_a_connection_that_never_finishes_returning_is_closed_and_frees_its_slot(monkeypatch, caplog, application_schema_template):
     """asyncpg's return can wait on the server and a half-open connection never answers.
 
     The return used to wait without end, so the connection kept its budget
@@ -758,7 +758,7 @@ async def test_a_connection_that_never_finishes_returning_is_closed_and_frees_it
     """
     import logging
 
-    async with _fresh_database() as setup_pool:
+    async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         never = asyncio.Event()
         stuck_returns = 0
