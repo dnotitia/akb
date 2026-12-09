@@ -51,7 +51,7 @@ def _exposed(response) -> set[str]:
 
 
 def test_a_cross_origin_tail_refusal_exposes_retry_after_and_date(client):
-    response = client.get("/api/v1/events/reef", headers=_ORIGIN)
+    response = client.get("/api/v1/events/notes", headers=_ORIGIN)
 
     assert response.status_code == 503
     assert response.json()["code"] == "event_tail_capacity"
@@ -70,7 +70,7 @@ def test_every_cross_origin_response_exposes_them(client):
 @pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
 def test_the_preflight_still_allows_any_method_and_header(client, method):
     response = client.options(
-        "/api/v1/events/reef",
+        "/api/v1/events/notes",
         headers={
             **_ORIGIN,
             "Access-Control-Request-Method": method,
