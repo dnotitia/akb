@@ -1781,7 +1781,25 @@ an `sr-only` summary, never the only signal.
   single flat data surface fills the remaining height and owns both horizontal
   and vertical scrolling; its header and row-index column remain sticky, while
   cell values use sans/tabular typography unless the value itself is structured
-  data. Responsive layouts preserve the grid via a focusable horizontal-scroll
+  data. Cell values never hide content behind hover alone, and reading one never
+  covers the grid: the cells share one roving tab stop, arrow keys and Home/End
+  (with Ctrl, the first or last row) move it, and Enter or Space expands the
+  focused cell in place; a press expands a cell whose value is partly hidden.
+  The cell then shows the full value (indented JSON, or text with its line
+  breaks), selectable, with Copy value and Collapse, and scrolls inside itself
+  past about half the viewport; the row grows and the column keeps its width.
+  Several cells may stay expanded; Collapse or Escape returns focus to the
+  cell. A press on a fully visible value leaves it selectable text. The
+  records bar's Wrap text toggle, remembered per browser,
+  switches cells from one truncated line to at most six wrapped, top-aligned
+  lines; wrapping alone never widens a column. Every data column's right border
+  is a resize handle along its whole height, header and body alike: hovering
+  shows a teal guide line, dragging moves the guide and applies the width on
+  release (80–960px), and a double-click restores the automatic width. Widths
+  are remembered per table and browser, and each header border is a focusable
+  separator that arrow keys resize (Enter restores). The row-number and
+  row-action columns keep fixed widths.
+  Responsive layouts preserve the grid via a focusable horizontal-scroll
   region rather than converting records into unrelated cards. Schema opens as a
   right overlay inspector and never reduces data width; it returns focus on
   Close, backdrop click, or Escape. The inspector reads as a compact data
