@@ -12,8 +12,8 @@ followed by the migration runner, and check that:
     leave the schema as it is (the duplicate does not come back);
   * a fresh installation never has the duplicate.
 
-Runs in a disposable database. Registered in the `pgvector e2e (live DB)` CI
-job, which sets `AKB_TEST_DSN`.
+Runs in a disposable database. Marked `live_services`, so the backend
+integration CI job runs it with `AKB_TEST_DSN` set.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from pathlib import Path
 import asyncpg
 import pytest
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _INIT_SQL = (_BACKEND / "app" / "db" / "init.sql").read_text()

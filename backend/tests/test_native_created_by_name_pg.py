@@ -10,8 +10,8 @@ The predicate it replaced, `id::text = $1 OR username = $1`, is planned here
 too: it stays a sequential scan even with sequential scans disabled, which is
 what makes the index assertion mean something.
 
-Runs in a disposable database. Registered in the `pgvector e2e (live DB)` CI
-job, which sets `AKB_TEST_DSN`.
+Runs in a disposable database. Marked `live_services`, so the backend
+integration CI job runs it with `AKB_TEST_DSN` set.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ import pytest
 
 from app.services.native_document_service import NativeDocumentService
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _INIT_SQL = (_BACKEND / "app" / "db" / "init.sql").read_text()
