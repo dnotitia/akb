@@ -105,10 +105,11 @@ user must be able to create and delete disposable Vaults. The second must
 lack access to those Vaults. Leave both variables unset to have the tests
 register local fixture users.
 
-The tests check replay, cursor resume, and access restrictions. The live
-check waits for the first heartbeat before writing a document, then compares
-the event to the write receipt. It checks the Vault, URI, path, and opaque
-revision and verifies that the event omits the display title in Native mode.
+The tests check replay, cursor resume, and access restrictions. Every stream
+starts with a checkpoint at its starting position. The live check waits for
+that checkpoint before writing a document, then compares the event to the
+write receipt. It checks the Vault, URI, path, and opaque revision and
+verifies that the event omits the display title in Native mode.
 
 ### Publication replica budget phase
 
