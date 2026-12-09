@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import axe from "axe-core";
 
 test.skip(process.env.AKB_FE_E2E_MODE === "mock", "Owns isolated HTTP responses.");
 
@@ -9,7 +10,7 @@ async function setup(page: Page, { dark = false, sso = false, admin = false } = 
   }, { dark });
   await page.route("**/api/**", async route => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 2, auth_mode: sso ? "sso" : "local", local_auth: { enabled: !sso }, keycloak: { enabled: sso, browser_session_ready: sso }, providers: [], mcp_oauth: { enabled: false } } });
+    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 3, auth_mode: sso ? "sso" : "local", local_auth: { enabled: !sso }, keycloak: { enabled: sso, browser_session_ready: sso }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/" } });
     if (path.endsWith("/auth/me")) return route.fulfill({ json: { user_id: "settings-reader", username: "reader", display_name: "Settings reviewer", email: "reader@example.invalid", is_admin: admin, auth_method: sso ? "browser_session" : "jwt", key_class: null } });
     if (path.endsWith("/my/vaults")) return route.fulfill({ json: { vaults: [] } });
     if (path.endsWith("/auth/tokens")) return route.fulfill({ json: { tokens: [] } });
@@ -37,6 +38,41 @@ test("settings opens over the current workspace and restores it on close", async
   await expect(trigger).toBeFocused();
 });
 
+for (const dark of [false, true]) test(`Settings Studio preserves contrast and keyboard navigation (${dark ? "dark" : "light"})`, async ({ page }, testInfo) => {
+  await setup(page, { dark, admin: true });
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/settings");
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  await expect(dialog.getByLabel("Display name")).toBeVisible();
+  const palette = await dialog.evaluate(element => ({
+    local: getComputedStyle(element).getPropertyValue("--color-primary").trim(),
+    global: getComputedStyle(document.documentElement).getPropertyValue("--color-primary").trim(),
+    localFont: getComputedStyle(element).fontFamily,
+    globalFont: getComputedStyle(document.body).fontFamily,
+  }));
+  expect(palette.local).toBe(palette.global);
+  expect(palette.localFont).toBe(palette.globalFont);
+  const profile = dialog.getByRole("tab", { name: "Profile", exact: true });
+  await profile.focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(dialog.getByRole("tab", { name: "Appearance", exact: true })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("radio", { name: dark ? "Dark" : "Light", exact: true })).toBeChecked();
+  await page.addScriptTag({ content: axe.source });
+  for (const section of ["Profile", "Appearance", "Watched documents", "Security", "Administration", "AI connections"]) {
+    await dialog.getByRole("tab", { name: section, exact: true }).click();
+    const violations = await page.evaluate(async () => {
+      const report = await (window as unknown as { axe: typeof axe }).axe.run(document.querySelector('[data-testid="account-settings-dialog"]')!, {
+        runOnly: { type: "tag", values: ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa"] },
+      });
+      return report.violations.map(issue => ({ id: issue.id, nodes: issue.nodes.map(node => node.html) }));
+    });
+    expect(violations, `${section} accessibility`).toEqual([]);
+    await page.screenshot({ path: testInfo.outputPath(`${section.toLowerCase().replaceAll(" ", "-")}.png`) });
+  }
+});
+
 test("unsaved profile changes protect Escape, dismissal and section changes", async ({ page }) => {
   await setup(page);
   await page.goto("/settings");
@@ -56,6 +92,39 @@ test("unsaved profile changes protect Escape, dismissal and section changes", as
   await expect(page).toHaveURL(/\/$/);
 });
 
+for (const scenario of [
+  { width: 375, height: 812, dark: false },
+  { width: 1440, height: 900, dark: true },
+  { width: 812, height: 375, dark: true },
+]) test(`password draft protects immediate Escape at ${scenario.width}x${scenario.height}`, async ({ page }, testInfo) => {
+  await setup(page, { dark: scenario.dark });
+  await page.setViewportSize(scenario);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto("/settings");
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  const current = dialog.getByLabel("Current password", { exact: true });
+  await expect(current).toBeEnabled();
+  await current.fill("Unsaved synthetic password");
+  await page.keyboard.press("Escape");
+  const confirm = page.getByRole("dialog", { name: "Discard unsaved changes?" });
+  await expect(confirm).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath("settings-password-discard.png"), animations: "disabled" });
+  await confirm.getByRole("button", { name: "Keep editing" }).click();
+  await expect(current).toHaveValue("Unsaved synthetic password");
+  await expect(current).toBeFocused();
+  expect(await page.evaluate(() => {
+    const event = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(event);
+    return event.defaultPrevented;
+  })).toBe(true);
+  // Reverting the only edit restores a normal, confirmation-free close.
+  await current.fill("");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(confirm).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 for (const width of [375, 1440]) for (const dark of [false, true]) test(`settings deep link and theme controls fit ${width}px ${dark ? "dark" : "light"}`, async ({ page }, testInfo) => {
   await setup(page, { dark });
   await page.setViewportSize({ width, height: 800 });
@@ -68,6 +137,7 @@ for (const width of [375, 1440]) for (const dark of [false, true]) test(`setting
   const bounds = (await dialog.boundingBox())!;
   expect(bounds.x).toBeGreaterThanOrEqual(0);
   expect(bounds.x + bounds.width).toBeLessThanOrEqual(width);
+  if (width < 768) expect(bounds.width).toBe(width);
   expect(bounds.y + bounds.height).toBeLessThanOrEqual(800);
   await page.screenshot({ path: testInfo.outputPath("settings-appearance.png") });
 });
@@ -81,20 +151,50 @@ test("managed profiles stay read-only and cannot reveal administrator settings",
   await expect(dialog.getByLabel("Current password", { exact: true })).toHaveCount(0);
 });
 
-test("agent connection deep links preserve all three setup phases", async ({ page }) => {
-  await setup(page);
-  await page.goto("/settings?tab=tokens");
+test("AI connection deep links keep setup and key management separate", async ({ page }) => {
+  await setup(page); await page.goto("/settings?tab=tokens");
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-  await expect(dialog.getByRole("heading", { name: "1. Prepare access" })).toBeVisible();
-  await expect(dialog.getByRole("heading", { name: /2. Configure/ })).toBeVisible();
-  await expect(dialog.getByRole("heading", { name: "3. Try it in your agent" })).toBeVisible();
-  await expect(dialog.getByText("No tokens yet", { exact: true })).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "1. Choose your AI tool" })).toBeVisible();
+  await expect(dialog.getByRole("heading", { name: "3. Check the connection" })).toHaveCount(0);
+  await dialog.getByRole("tab", { name: "Connection keys", exact: true }).click();
+  await expect(dialog.getByText("No connection keys yet", { exact: true })).toBeVisible();
+  await dialog.getByRole("tab", { name: "Connection setup", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "1. Choose your AI tool" })).toBeVisible();
+});
+
+for (const width of [375, 1440]) for (const dark of [false, true]) test(`guided connection preserves drafts at ${width}px ${dark ? "dark" : "light"}`, async ({ page }, testInfo) => {
+  await setup(page, { dark }); await page.setViewportSize({ width, height: 760 });
+  await page.emulateMedia({ reducedMotion: "reduce" }); await page.goto("/settings?tab=tokens");
+  const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
+  const navigation = dialog.getByRole("navigation", { name: "Connection setup steps", exact: true });
+  await dialog.getByRole("button", { name: "Continue with Claude Code" }).click();
+  const draft = dialog.getByLabel("Connection key name", { exact: true });
+  await draft.fill("Preserved setup draft");
+  await navigation.getByRole("button", { name: /Go to step 1:/ }).focus(); await page.keyboard.press("Enter");
+  await expect(dialog.getByRole("heading", { name: "1. Choose your AI tool" })).toBeFocused();
+  await dialog.getByRole("radio", { name: "Codex", exact: true }).locator("..").click();
+  await dialog.getByRole("button", { name: "Continue with Codex" }).click();
+  await expect(dialog.getByRole("heading", { name: "2. Add AKB to Codex" })).toBeFocused();
+  await expect(draft).toHaveValue("Preserved setup draft");
+  await navigation.getByRole("button", { name: /Go to step 3:/ }).click();
+  await expect(dialog.getByRole("heading", { name: "3. Check the connection" })).toBeFocused();
+  const content = dialog.locator('[data-slot="settings-content"]');
+  await content.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expect(navigation.getByRole("button", { name: /Go to step 3:/ })).toHaveAttribute("aria-current", "step");
+  await navigation.getByRole("button", { name: /Go to step 2:/ }).click();
+  await expect(draft).toHaveValue("Preserved setup draft");
+  await expect(page.getByRole("dialog", { name: "Discard unsaved changes?", exact: true })).toHaveCount(0);
+  expect(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath("connection-guided-steps.png") });
 });
 
 test("account menu opens settings in place and outside dismissal restores focus without layout shift", async ({ page }) => {
   await setup(page);
   await page.goto("/search?q=retained");
-  const account = page.getByRole("button", { name: "Account menu — Settings reviewer" });
+  const account = page.getByRole("button", {
+    name: "Account menu — Settings reviewer (@reader), reader@example.invalid",
+    exact: true,
+  });
   const before = (await account.boundingBox())!;
   await account.click();
   await page.getByRole("menuitem", { name: "Settings", exact: true }).click();
@@ -229,14 +329,15 @@ test("leaving a new one-time token requires acknowledgement", async ({ page }) =
     : route.fulfill({ json: { tokens: [] } }));
   await page.goto("/settings?tab=tokens");
   const dialog = page.getByRole("dialog", { name: "Settings", exact: true });
-  await dialog.getByLabel("Token name", { exact: true }).fill("Fixture agent");
-  await dialog.getByRole("button", { name: "Create with server defaults" }).click();
-  await expect(dialog.getByText("Token created — save it now")).toBeVisible();
+  await dialog.getByRole("button", { name: "Continue with Claude Code" }).click();
+  await dialog.getByLabel("Connection key name", { exact: true }).fill("Fixture agent");
+  await dialog.getByRole("button", { name: "Create key with server defaults" }).click();
+  await expect(dialog.getByText("Connection key created")).toBeVisible();
   await dialog.getByRole("button", { name: "Close settings" }).click();
-  const confirmation = page.getByRole("dialog", { name: "Leave agent connections?" });
+  const confirmation = page.getByRole("dialog", { name: "Leave AI connections?" });
   await expect(confirmation).toBeVisible();
   await confirmation.getByRole("button", { name: "Stay here" }).click();
-  await expect(dialog.getByText("Token created — save it now")).toBeVisible();
+  await expect(dialog.getByText("Connection key created")).toBeVisible();
   await dialog.getByRole("tab", { name: "Profile", exact: true }).click();
   await confirmation.getByRole("button", { name: "Leave section" }).click();
   await expect(dialog.getByLabel("Display name")).toBeVisible();
@@ -257,6 +358,9 @@ test("saving a profile refreshes the global identity without leaving the workspa
   await dialog.getByRole("button", { name: "Save profile" }).click();
   await expect(dialog.getByRole("status").filter({ hasText: /^Saved$/ })).toBeVisible();
   await dialog.getByRole("button", { name: "Close settings" }).click();
-  await expect(page.getByRole("button", { name: "Account menu — Updated reviewer" })).toBeVisible();
+  await expect(page.getByRole("button", {
+    name: "Account menu — Updated reviewer (@reader), reader@example.invalid",
+    exact: true,
+  })).toBeVisible();
   await expect(page).toHaveURL(/\/search\?q=retained$/);
 });

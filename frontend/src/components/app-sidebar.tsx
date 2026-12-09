@@ -6,21 +6,22 @@ import {
   Boxes,
   House,
   CircleHelp,
-  PanelLeftClose,
-  PanelLeftOpen,
+  ChevronsLeft,
+  ChevronsRight,
   Search,
   Settings,
+  Share2,
   type LucideIcon,
 } from "lucide-react";
 import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { useCurrentUser } from "@/contexts/current-user-context";
+import { useAccessVerification, useCurrentUser } from "@/contexts/current-user-context";
 import { useSettingsDialog } from "@/contexts/settings-dialog-context";
 import { readLegacyVaultFavorites, useVaultFavorites } from "@/hooks/use-vault-favorites";
 import { WorkspacePersonalSections } from "@/components/workspace-personal-sections";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { HelpDialog } from "@/components/help-dialog";
 import { listVaults } from "@/lib/api";
 import { TooltipText } from "@/components/ui/tooltip-text";
 import { Link, useLocation, useNavigate } from "react-router-dom";
@@ -57,6 +58,7 @@ const PRIMARY_ITEMS: Array<{
     icon: Boxes,
     active: (pathname) => pathname.startsWith("/vault"),
   },
+  { to: "/publications", label: "Publications", icon: Share2, active: pathname => pathname === "/publications" },
 ];
 
 export function AppSidebar({
@@ -72,6 +74,7 @@ export function AppSidebar({
   const settings = useSettingsDialog();
   const navigate = useNavigate();
   const user = useCurrentUser();
+  const { checking, revision } = useAccessVerification();
   const { favorites, toggleFavorite, importFavorites } = useVaultFavorites();
   const [importOpen, setImportOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -81,13 +84,13 @@ export function AppSidebar({
   const [showAll, setShowAll] = useState(false);
   const disclosure = useRef<HTMLButtonElement>(null);
   const vaultQuery = useQuery({
-    queryKey: ["workspace-favorite-vaults", user?.user_id, pathname],
+    queryKey: ["workspace-favorite-vaults", user?.user_id, revision, pathname],
     queryFn: () => listVaults(),
-    enabled: !!user,
+    enabled: !!user && !checking,
     retry: false,
   });
   // Resolve saved IDs against accessible Vaults; never persist display names.
-  const vaults = vaultQuery.isError ? [] : (vaultQuery.data?.vaults ?? []);
+  const vaults = checking || vaultQuery.isError ? [] : (vaultQuery.data?.vaults ?? []);
   const pinned = favorites.flatMap(id => {
     const vault = vaults.find(v => v.id === id);
     return vault ? [vault] : [];
@@ -126,7 +129,7 @@ export function AppSidebar({
           <div
             data-slot="workspace-sidebar-heading"
             className={cn(
-              "flex h-10 shrink-0 items-center border-b border-border px-2",
+              "flex h-10 shrink-0 items-center border-b border-border px-2 pointer-coarse:h-12",
               compact ? "justify-center" : "justify-between",
             )}
           >
@@ -143,9 +146,9 @@ export function AppSidebar({
                     className="flex h-8 w-8 items-center justify-center rounded-[var(--radius-sm)] text-foreground-muted transition-token hover:bg-surface-hover hover:text-foreground focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
                   >
                     {compact ? (
-                      <PanelLeftOpen className="h-4 w-4" aria-hidden />
+                      <ChevronsRight className="h-4 w-4" aria-hidden />
                     ) : (
-                      <PanelLeftClose className="h-4 w-4" aria-hidden />
+                      <ChevronsLeft className="h-4 w-4" aria-hidden />
                     )}
                   </button>
                 </TooltipTrigger>
@@ -193,10 +196,10 @@ export function AppSidebar({
                     <TooltipText className="min-w-0 truncate" tip={vault.name}>{vault.name}</TooltipText>
                   </Link>
                   <DropdownMenu.Root>
-                    <DropdownMenu.Trigger aria-label={`Options for ${vault.name}`} className="mr-1 flex h-8 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 data-[state=open]:opacity-100 hover:bg-surface-active focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <DropdownMenu.Trigger aria-label={`Options for ${vault.name}`} className="mr-1 flex h-8 w-7 shrink-0 items-center justify-center rounded-[var(--radius-sm)] opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 pointer-coarse:h-11 pointer-coarse:w-11 pointer-coarse:opacity-100 data-[state=open]:opacity-100 hover:bg-surface-active focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                       <MoreHorizontal className="h-3.5 w-3.5" aria-hidden />
                     </DropdownMenu.Trigger>
-                    <DropdownMenu.Portal><DropdownMenu.Content side="right" align="start" sideOffset={8} onCloseAutoFocus={event => { event.preventDefault(); focusFavorites(); }} className="z-[var(--z-popover)] rounded-[var(--radius-md)] border border-border bg-surface p-1 shadow-md">
+                    <DropdownMenu.Portal><DropdownMenu.Content side="right" align="start" sideOffset={8} className="z-[var(--z-popover)] rounded-[var(--radius-md)] border border-border bg-surface p-1 shadow-md">
                       <DropdownMenu.Item onSelect={() => { toggleFavorite(vault.id); requestAnimationFrame(focusFavorites); }} className="flex cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-3 py-2 text-sm text-foreground outline-none data-[highlighted]:bg-surface-hover">
                         <StarOff className="h-4 w-4" aria-hidden />Remove from favorites
                       </DropdownMenu.Item>
@@ -228,22 +231,7 @@ export function AppSidebar({
       <ConfirmDialog open={importOpen} onOpenChange={setImportOpen} title="Import saved favorites?" confirmLabel="Import favorites" returnFocusRef={importTrigger}
         description={<div className="space-y-3"><p>These favorites were saved in this browser before accounts were separated. Import them into your current account only if they are yours. Existing favorites stay unchanged.</p><ul className="max-h-48 list-disc overflow-y-auto pl-5">{importable.map(v => <li key={v.id}>{v.name}</li>)}</ul></div>}
         onConfirm={() => { importFavorites(importable.map(v => v.id)); setImportOpen(false); requestAnimationFrame(focusFavorites); }} />
-      <Dialog open={helpOpen} onOpenChange={setHelpOpen}><DialogContent onCloseAutoFocus={event => { event.preventDefault(); helpTrigger.current?.focus(); }}>
-        <DialogHeader><DialogTitle>Getting around AKB</DialogTitle><DialogDescription>Your workspace connects people, knowledge, and AI tools.</DialogDescription></DialogHeader>
-        <div className="space-y-4 text-sm">
-          <p><strong>Vaults</strong> are shared knowledge spaces. Open one to browse its Collections, documents, tables, and files.</p>
-          <p><strong>Favorites and Pinned</strong> are personal shortcuts. Star a Vault, use Pin in the document toolbar, or pin a Collection from its actions menu. They do not change sharing permissions.</p>
-          <p><strong>Recently viewed and Drafts</strong> help you return to work saved in this browser. Drafts are not published documents.</p>
-          <p><strong>Watch</strong> a document to receive changes in your Inbox. Pinning does not subscribe you to notifications.</p>
-          <p><strong>Search</strong> in the top bar for quick results, or use the Search page for advanced filters.</p>
-          <Link to="/settings?tab=tokens" onClick={event => {
-            if (settings && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
-              event.preventDefault(); setHelpOpen(false);
-              requestAnimationFrame(() => settings.openSettings("tokens", helpTrigger.current));
-            }
-          }} className="inline-flex rounded-[var(--radius-sm)] text-link underline focus-visible:ring-2 focus-visible:ring-ring">Set up an AI tool connection</Link>
-        </div>
-      </DialogContent></Dialog>
+      <HelpDialog open={helpOpen} onOpenChange={setHelpOpen} returnFocusRef={helpTrigger} />
     </TooltipProvider>
   );
 }
@@ -261,19 +249,13 @@ function AppSidebarLink({
   compact: boolean;
   selected: boolean;
 }) {
-  const link = (
-    <Link
-      to={to}
-      id={to === "/vault" ? "workspace-vaults-link" : undefined}
-      aria-label={compact ? label : undefined}
-      aria-current={selected ? "page" : undefined}
-      className={cn(
+  const className = cn(
         "relative flex h-10 w-full min-w-0 shrink-0 items-center gap-3 rounded-[var(--radius-md)] px-3 text-sm font-medium transition-token focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
         selected
           ? "bg-surface-selected text-surface-selected-foreground"
           : "text-foreground-muted hover:bg-surface-hover hover:text-foreground",
-      )}
-    >
+      );
+  const content = <>
       {selected && (
         <span
           className="absolute bottom-2 left-0 top-2 w-0.5 rounded-full bg-primary"
@@ -282,8 +264,9 @@ function AppSidebarLink({
       )}
       <Icon className="h-4 w-4 shrink-0" aria-hidden />
       {!compact && <span>{label}</span>}
-    </Link>
-  );
+    </>;
+  const link = <Link to={to} id={to === "/vault" ? "workspace-vaults-link" : undefined} aria-label={compact ? label : undefined}
+    aria-current={selected ? "page" : undefined} className={className}>{content}</Link>;
 
   if (!compact) return link;
 

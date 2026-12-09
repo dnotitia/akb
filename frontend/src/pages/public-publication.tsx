@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useLocation, useParams } from "react-router-dom";
 import { ArrowLeft, FileQuestion } from "lucide-react";
 import { MarkdownRender } from "@/components/markdown-render";
+import { ReaderToolsProvider } from "@/contexts/reader-tools-context";
+import { DocumentFindBar, DocumentReaderToolsActions } from "@/components/document-reader-tools";
 import {
   getPublication,
   publicationCapabilities,
@@ -24,19 +26,26 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 export default function PublicationPage() {
   const { slug } = useParams<{ slug: string }>();
+  const { search } = useLocation();
+  return <ReaderToolsProvider><PublicationContent key={`${slug}:${search}`} slug={slug} search={search} /></ReaderToolsProvider>;
+}
+
+function PublicationContent({ slug, search }: { slug?: string; search: string }) {
+  const requestGeneration = useRef(0);
   const [data, setData] = useState<PublicationResponse | null>(null);
   const [error, setError] = useState<PublicationError | null>(null);
   const [needsPassword, setNeedsPassword] = useState(false);
   const [caps, setCaps] = useState<PublicationCapabilities>({ can_edit: false });
 
-  async function load() {
+  const load = useCallback(async () => {
     if (!slug) return;
+    const generation = ++requestGeneration.current;
     // Reset stale state from previous param before re-fetch resolves.
     setData(null);
     setNeedsPassword(false);
     setError(null);
     try {
-      const urlParams = new URLSearchParams(window.location.search);
+      const urlParams = new URLSearchParams(search);
       const params: Record<string, string> = {};
       urlParams.forEach((v, k) => {
         // Drop our control params (incl. the view-grant) so they aren't sent as
@@ -44,9 +53,11 @@ export default function PublicationPage() {
         if (k !== "token" && k !== "password" && k !== "format" && k !== "grant") params[k] = v;
       });
       const result = await getPublication(slug, params);
+      if (generation !== requestGeneration.current) return;
       setData(result);
       setNeedsPassword(false);
     } catch (e) {
+      if (generation !== requestGeneration.current) return;
       const err = e as PublicationError;
       if (err.password_required) {
         setNeedsPassword(true);
@@ -54,12 +65,12 @@ export default function PublicationPage() {
         setError(err);
       }
     }
-  }
+  }, [slug, search]);
 
   useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [slug]);
+    void load();
+    return () => { requestGeneration.current += 1; };
+  }, [load]);
 
   // Owner affordance (F6): if the current session can edit this publication's
   // source, surface a quiet toolbar with a route back into the app. Anonymous-
@@ -92,7 +103,7 @@ export default function PublicationPage() {
   }
 
   if (error) {
-    return <ErrorPage error={error} />;
+    return <ErrorPage error={error} onRetry={() => void load()} />;
   }
 
   if (!data) {
@@ -216,31 +227,21 @@ function PublicationPageLoading() {
 
 function DocumentBody({ slug, data }: { slug: string; data: PublicationResponse }) {
   return (
-    <article className="grid grid-cols-1 lg:grid-cols-[180px_1fr] gap-8">
+    <article className="flex min-w-0 flex-col gap-4">
       {/* Left rail — metadata */}
-      <aside className="lg:sticky lg:top-8 lg:self-start">
-        <div className="space-y-5">
-          <MetaField label="Type" value={data.type || "document"} />
-          {data.domain && <MetaField label="Domain" value={data.domain} />}
+      <header className="min-w-0 border-b border-border pb-4">
+        <div className="flex items-start justify-between gap-3">
+          <h1 className="min-w-0 font-display text-2xl sm:text-3xl font-semibold text-foreground leading-tight tracking-tight break-words">{data.title}</h1>
+          <div className="reader-public-tools shrink-0"><DocumentReaderToolsActions /></div>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-foreground-muted">
           {/* Author attribution comes only from the resolved display name; the
               backend no longer sends the raw created_by identifier (F8). */}
           {data.created_by_name && (
-            <MetaField label="Author" value={data.created_by_name} />
+            <span>By {data.created_by_name}</span>
           )}
           {data.updated_at && (
-            <MetaField label="Updated" value={formatDate(data.updated_at)} tabular />
-          )}
-          {data.tags && data.tags.length > 0 && (
-            <div>
-              <div className="coord mb-2">Tags</div>
-              <div className="flex flex-wrap gap-1">
-                {data.tags.map((t) => (
-                  <Badge key={t} variant="outline">
-                    {t}
-                  </Badge>
-                ))}
-              </div>
-            </div>
+            <time dateTime={data.updated_at}>Updated {formatDate(data.updated_at)}</time>
           )}
           {data.section_filter && !data.section_not_found && (
             <div>
@@ -251,15 +252,20 @@ function DocumentBody({ slug, data }: { slug: string; data: PublicationResponse 
             </div>
           )}
         </div>
-      </aside>
+        <details className="mt-3 text-sm">
+          <summary className="w-fit cursor-pointer rounded-[var(--radius-sm)] py-1 text-foreground-muted hover:text-link focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">About this document</summary>
+          <dl className="mt-2 grid gap-3 sm:grid-cols-2">
+            <MetaField label="Type" value={data.type || "document"} />
+            {data.domain && <MetaField label="Domain" value={data.domain} />}
+            {data.tags && data.tags.length > 0 && <div><dt className="coord mb-1">Tags</dt><dd className="flex flex-wrap gap-1">{data.tags.map(tag => <Badge key={tag} variant="outline">{tag}</Badge>)}</dd></div>}
+          </dl>
+        </details>
+      </header>
 
       {/* Main column */}
       <div className="min-w-0">
-        <h1 className="font-display text-3xl lg:text-4xl font-semibold text-foreground leading-tight tracking-tight mb-6">
-          {data.title}
-        </h1>
-
-        <SummaryFold summary={data.summary} prominent className="mt-4 mb-10" />
+        <DocumentFindBar />
+        <SummaryFold summary={data.summary} className="mb-4" />
 
         {data.content_unavailable && (
           <Alert variant="destructive" title="Content unavailable" className="mb-8">
@@ -278,6 +284,7 @@ function DocumentBody({ slug, data }: { slug: string; data: PublicationResponse 
 
         <MarkdownRender
           markdown={data.content || ""}
+          searchable
           className="text-[15px]"
           assetContext={{ mode: "publication", slug }}
         />
@@ -298,15 +305,15 @@ function MetaField({
 }) {
   return (
     <div>
-      <div className="coord mb-1">{label}</div>
-      <div className={`text-sm font-medium text-foreground ${tabular ? "tabular-nums" : ""}`}>
+      <dt className="coord mb-1">{label}</dt>
+      <dd className={`text-sm font-medium text-foreground ${tabular ? "tabular-nums" : ""}`}>
         {value}
-      </div>
+      </dd>
     </div>
   );
 }
 
-function ErrorPage({ error }: { error: PublicationError }) {
+function ErrorPage({ error, onRetry }: { error: PublicationError; onRetry: () => void }) {
   let code = "Error";
   let title = "Something went wrong";
   let message = error.message;
@@ -343,6 +350,9 @@ function ErrorPage({ error }: { error: PublicationError }) {
           <p className="mt-3 text-sm text-foreground-muted leading-relaxed max-w-sm mx-auto">
             {message}
           </p>
+          {!error.expired && !error.view_limit_reached && !error.not_found && (
+            <Button variant="outline" className="mt-6 mr-2" onClick={onRetry}>Try again</Button>
+          )}
           <Button asChild variant="default" className="mt-6">
             <a href="/">
               <ArrowLeft className="h-4 w-4" aria-hidden />

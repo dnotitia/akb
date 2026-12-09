@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { VaultRefreshProvider } from "@/contexts/vault-refresh-context";
 import { CurrentUserProvider } from "@/contexts/current-user-context";
 import { ResourceLocationProvider, useResourceLocation } from "@/contexts/resource-location-context";
@@ -37,6 +37,7 @@ vi.mock("@/lib/api", () => {
 });
 
 import {
+  ApiError,
   createPublication,
   deleteVaultTableRow,
   getVaultTableRow,
@@ -60,7 +61,8 @@ const rowId = "6ab163e8-6ea4-4d20-8765-bf912716384c";
 
 function LocationProbe() {
   const location = useResourceLocation();
-  return <output data-testid="resource-location">{location ? JSON.stringify(location) : "No resource"}</output>;
+  const route = useLocation(), navigate = useNavigate();
+  return <><output data-testid="resource-location">{location ? JSON.stringify(location) : "No resource"}</output><output data-testid="table-route">{route.pathname + route.search}</output><button onClick={() => navigate(-1)}>History Back</button><button onClick={() => navigate(1)}>History Forward</button></>;
 }
 
 function renderTable(
@@ -72,7 +74,7 @@ function renderTable(
   });
   const content = (revision = 0, checking = false) => (
       <QueryClientProvider client={queryClient}>
-        <MemoryRouter initialEntries={[initialEntry]}>
+        <MemoryRouter initialEntries={["/previous", initialEntry]} initialIndex={1}>
           <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={refetchTree}>
             <CurrentUserProvider user={null} revision={revision} checking={checking}>
               <ResourceLocationProvider identity="test-account" revision={revision} checking={checking}>
@@ -89,6 +91,7 @@ function renderTable(
   const view = render(content());
   return {
     refetchTree,
+    queryClient,
     ...view,
     beginAccessCheck: () => view.rerender(content(0, true)),
     reverifyAccess: () => view.rerender(content(1)),
@@ -139,6 +142,157 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("table row management", () => {
+  it.each(["short", "x".repeat(240), { note: "json".repeat(100) }, null])("F22: Readers inspect full cell values by keyboard with one roving tab stop", async value => {
+    vaultInfoMock.mockResolvedValue({ role: "reader" });
+    listRowsMock.mockResolvedValue({ kind: "table_query", columns: ["title", "metadata"], items: [{ title: value, metadata: { ok: true } }], total: 1 });
+    const actor = userEvent.setup(); const { container } = renderTable();
+    const cell = await screen.findByRole("cell", { name: "Row 1, title. Press Enter to inspect full value." });
+    expect(container.querySelectorAll('[data-cell-row][tabindex="0"]')).toHaveLength(1);
+    cell.focus(); await actor.keyboard("{Enter}");
+    // The value opens in place, inside the cell: nothing covers the grid.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const region = screen.getByRole("region", { name: "title, row 1" });
+    expect(cell).toContainElement(region);
+    expect(region).toHaveFocus();
+    const full = value === null ? "null" : typeof value === "object" ? JSON.stringify(value, null, 2) : value;
+    expect(region.textContent).toBe(full);
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    await actor.click(within(cell).getByRole("button", { name: "Copy value" }));
+    expect(write).toHaveBeenCalledWith(full);
+    expect(within(cell).getByRole("button", { name: "Copy value: copied" })).toBeVisible();
+    await actor.keyboard("{Escape}");
+    await waitFor(() => expect(cell).toHaveFocus());
+    expect(screen.queryByRole("region", { name: "title, row 1" })).not.toBeInTheDocument();
+    await actor.keyboard("{ArrowRight}{Enter}");
+    expect(screen.getByRole("region", { name: "metadata, row 1" })).toHaveTextContent('{ "ok": true }');
+    // Reading is all a reader gets: Add row stays disabled beside the open cells.
+    expect(screen.getByRole("button", { name: "Add row" })).toBeDisabled();
+  });
+  it("F23: user filters, page and sort create history while retaining unrelated query values", async () => {
+    vaultInfoMock.mockResolvedValue({ role: "reader" });
+    listRowsMock.mockResolvedValue({ columns: ["title", "severity"], items: Array.from({ length: 51 }, () => ({ title: "An incident", severity: "high" })), total: 51 });
+    const actor = userEvent.setup(); renderTable(vi.fn(), "/vault/ops/table/incidents?external=keep");
+    await actor.click(await screen.findByRole("button", { name: "Filters" }));
+    const filter = screen.getByRole("dialog", { name: "Add a filter" });
+    await actor.type(within(filter).getByLabelText("Value"), "incident");
+    await actor.click(within(filter).getByRole("button", { name: "Apply filter" }));
+    const filtered = screen.getByTestId("table-route").textContent;
+    await actor.click(await screen.findByRole("button", { name: "Next page" }));
+    await waitFor(() => expect(listRowsMock).toHaveBeenLastCalledWith("ops", "incidents", expect.objectContaining({ offset: 50 })));
+    const paged = screen.getByTestId("table-route").textContent;
+    await actor.click(screen.getByRole("button", { name: /Sort by title/ }));
+    await waitFor(() => expect(listRowsMock).toHaveBeenLastCalledWith("ops", "incidents", expect.objectContaining({ order: "title.asc,id.asc", offset: 0 })));
+    const sorted = screen.getByTestId("table-route").textContent;
+    await actor.click(screen.getByRole("button", { name: "History Back" }));
+    expect(screen.getByTestId("table-route")).toHaveTextContent(paged!);
+    await actor.click(screen.getByRole("button", { name: "History Back" }));
+    expect(screen.getByTestId("table-route")).toHaveTextContent(filtered!);
+    await actor.click(screen.getByRole("button", { name: "History Forward" }));
+    await actor.click(screen.getByRole("button", { name: "History Forward" }));
+    expect(screen.getByTestId("table-route")).toHaveTextContent(sorted!);
+    expect(screen.getByTestId("table-route")).toHaveTextContent("external=keep");
+  });
+  it("F23: a requested count corrects a confirmed empty out-of-range page by replacing its entry", async () => {
+    vaultInfoMock.mockResolvedValue({ role: "reader" });
+    listRowsMock.mockImplementation(async (_vault, _table, options) => ({
+      columns: ["title"], items: options.countExact || options.offset ? [] : [{ title: "One" }],
+      total: options.countExact || !options.offset ? 1 : 0,
+    }));
+    const actor = userEvent.setup(); renderTable(vi.fn(), "/vault/ops/table/incidents?page=99&external=keep");
+    await actor.click(await screen.findByRole("button", { name: "Count rows" }));
+    await waitFor(() => expect(listRowsMock).toHaveBeenLastCalledWith("ops", "incidents", expect.objectContaining({ offset: 0 })));
+    expect(screen.getByTestId("table-route")).toHaveTextContent("external=keep");
+    await actor.click(screen.getByRole("button", { name: "History Back" }));
+    expect(screen.getByTestId("table-route")).toHaveTextContent("/previous");
+  });
+  it("does not count during discovery and counts the current view only on request", async () => {
+    const one = { id: rowId, title: "API outage" };
+    listRowsMock.mockImplementation(async (_vault, _table, options) => ({
+      kind: "table_query", columns: ["id", "title"],
+      items: options.countExact ? [] : Array.from({ length: 51 }, (_, i) => ({ ...one, id: `${rowId}-${i}` })),
+      total: options.countExact ? 121 : 51,
+    }));
+    const user = userEvent.setup();
+    renderTable();
+    await screen.findByRole("button", { name: "Count rows" });
+    expect(listTablesMock).toHaveBeenCalledWith("ops", { includeRowCounts: false });
+    expect(listRowsMock).toHaveBeenCalledWith("ops", "incidents", expect.objectContaining({ limit: 51, offset: 0, countExact: false }));
+    expect(screen.getAllByText("API outage")).toHaveLength(50);
+    await user.click(screen.getByRole("button", { name: "Count rows" }));
+    await screen.findByText("1–50 · 121 rows counted");
+    expect(listRowsMock).toHaveBeenCalledWith("ops", "incidents", expect.objectContaining({ limit: 0, countExact: true, filters: [] }));
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByText("51–100 · 121 rows counted");
+    expect(listRowsMock.mock.calls.filter((call) => call[2].countExact)).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Refresh records" }));
+    await screen.findByText("51–100 · total not counted");
+  });
+
+  it("keeps browsing after a count failure and allows explicit retry", async () => {
+    let counted = false;
+    listRowsMock.mockImplementation(async (_vault, _table, options) => {
+      if (options.countExact && !counted) { counted = true; throw new Error("count unavailable"); }
+      return { kind: "table_query", columns: ["id", "title"], items: options.countExact ? [] : [{ id: rowId, title: "API outage" }], total: 1 };
+    });
+    const user = userEvent.setup();
+    renderTable();
+    await user.click(await screen.findByRole("button", { name: "Count rows" }));
+    await screen.findByText(/Could not count rows/);
+    expect(screen.getByText("API outage")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Count rows" }));
+    await screen.findByText("1–1 · 1 row counted");
+  });
+
+  it.each([403, 404])("clears a denied count (%i) and does not revive it on transient retry", async status => {
+    vaultInfoMock.mockResolvedValue({ role: "reader" });
+    let counts = 0;
+    listRowsMock.mockImplementation(async (_vault, _table, options) => {
+      if (options.countExact) {
+        counts += 1;
+        if (counts === 2) throw new ApiError("Denied", status, {});
+        if (counts === 3) throw new ApiError("Unavailable", 503, {});
+      }
+      return {
+        kind: "table_query", columns: ["id", "title"],
+        items: options.countExact ? [] : [{ id: rowId, title: "API outage" }],
+        total: options.countExact ? (counts === 1 ? 121 : 122) : 1,
+      };
+    });
+    const user = userEvent.setup();
+    // Access is revoked remotely while this tab stays foreground: no revision
+    // change or navigation can clear the prior successful count for us.
+    renderTable();
+    await user.click(await screen.findByRole("button", { name: "Count rows" }));
+    await screen.findByText("1–1 · 121 rows counted");
+    expect(screen.getByRole("button", { name: "Last counted page" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Recount rows" }));
+    await screen.findByText(/Could not count rows/);
+    await screen.findByText("1–1 · total not counted");
+    expect(screen.queryByRole("button", { name: "Last counted page" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Count rows" }));
+    await waitFor(() => expect(counts).toBe(3));
+    expect(screen.getByText("1–1 · total not counted")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Last counted page" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Count rows" }));
+    await screen.findByText("1–1 · 122 rows counted");
+    expect(screen.getByRole("button", { name: "Last counted page" })).toBeInTheDocument();
+  });
+
+  it("does not bounce to an older counted page when another writer added rows", async () => {
+    listRowsMock.mockImplementation(async (_vault, _table, options) => ({
+      kind: "table_query", columns: ["id", "title"],
+      items: options.countExact ? [] : Array.from({ length: 51 }, (_, i) => ({ id: `${rowId}-${i}`, title: `Row ${i}` })),
+      total: options.countExact ? 50 : 51,
+    }));
+    const user = userEvent.setup();
+    renderTable();
+    await user.click(await screen.findByRole("button", { name: "Count rows" }));
+    await screen.findByText("1–50 · 50 rows counted");
+    await user.click(screen.getByRole("button", { name: "Next page" }));
+    await screen.findByText("51–100 · 50 rows counted");
+    expect(listRowsMock).toHaveBeenLastCalledWith("ops", "incidents", expect.objectContaining({ offset: 50, countExact: false }));
+  });
+
   it.each(["checking", "failed", "catalog failure"])("blocks an open publication draft during %s access verification", async (state) => {
     vaultInfoMock.mockResolvedValue({ role: "writer", is_archived: false, is_external_git: false });
     vi.mocked(previewTablePublicationQuery).mockResolvedValue({ kind: "table_query", columns: ["title"], items: [{ title: "API outage" }], total: 1 });
@@ -174,7 +328,7 @@ describe("table row management", () => {
     const { container } = renderTable();
     await screen.findByRole("button", { name: "Add row" });
     expect(screen.getByTestId("resource-location")).toHaveTextContent(JSON.stringify({
-      vault: "ops", title: "incidents", kind: "Table", collectionPath: "operations",
+      vault: "ops", title: "incidents", kind: "Table", collectionPath: "operations", resourceRef: "incidents",
     }));
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.getByRole("heading", { level: 1 })).toHaveClass("sr-only");
@@ -347,13 +501,13 @@ describe("table row management", () => {
     listRowsMock.mockResolvedValue({
       kind: "table_query",
       columns: ["id", "title", "severity", "created_at", "updated_at"],
-      items: [{
-        id: rowId,
-        title: "API outage",
+      items: Array.from({ length: 51 }, (_, index) => ({
+        id: `${rowId}-${index}`,
+        title: `API outage ${index}`,
         severity: "high",
         created_at: "2026-08-31T04:45:00Z",
         updated_at: "2026-09-01T04:45:00Z",
-      }],
+      })),
       total: 121,
     });
     const user = userEvent.setup();
@@ -385,7 +539,7 @@ describe("table row management", () => {
     await waitFor(() => expect(listRowsMock).toHaveBeenLastCalledWith(
       "ops",
       "incidents",
-      expect.objectContaining({ offset: 50, limit: 50 }),
+      expect.objectContaining({ offset: 50, limit: 51, countExact: false }),
     ));
   });
 
@@ -474,4 +628,40 @@ describe("table row management", () => {
       { expectedUpdatedAt: "2026-09-02T04:45:00Z" },
     ));
   });
+});
+
+it("shows records while optional schema discovery is pending", async () => {
+  vaultInfoMock.mockResolvedValue({ role: "writer" });
+  listTablesMock.mockReturnValue(new Promise(() => {}));
+  renderTable();
+  await screen.findByText("API outage");
+  expect(screen.getByRole("button", { name: "Add row" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Schema" }));
+  expect(await screen.findByRole("status", { name: "Loading table schema" })).toBeInTheDocument();
+});
+it("keeps records available and offers local schema retry after a catalog error", async () => {
+  vaultInfoMock.mockResolvedValue({ role: "writer" });
+  listTablesMock.mockRejectedValue(new Error("Catalog unavailable"));
+  renderTable();
+  await screen.findByText("API outage");
+  fireEvent.click(screen.getByRole("button", { name: "Schema" }));
+  expect(await screen.findByRole("button", { name: "Retry schema" })).toBeEnabled();
+  expect(screen.queryByText("Column metadata was not included in the table catalog response.")).not.toBeInTheDocument();
+});
+
+it("does not resurrect denied schema after a transient retry", async () => {
+  vaultInfoMock.mockResolvedValue({ role: "writer" });
+  const { queryClient } = renderTable();
+  await screen.findByText("API outage");
+  fireEvent.click(screen.getByRole("button", { name: "Schema" }));
+  await screen.findAllByText("Operational incidents");
+  listTablesMock.mockRejectedValue(new ApiError("Denied", 403, {}));
+  await queryClient.refetchQueries({ queryKey: ["vault-tables"] });
+  await waitFor(() => expect(screen.queryByText("Operational incidents")).not.toBeInTheDocument());
+  listTablesMock.mockRejectedValue(new ApiError("Unavailable", 503, {}));
+  await queryClient.refetchQueries({ queryKey: ["vault-tables"] });
+  expect(screen.queryByText("Operational incidents")).not.toBeInTheDocument();
+  listTablesMock.mockResolvedValue({ items: [{ name: "incidents", description: "Fresh schema", columns: [{ name: "title", type: "text" }] }] });
+  await queryClient.refetchQueries({ queryKey: ["vault-tables"] });
+  expect((await screen.findAllByText("Fresh schema")).length).toBeGreaterThan(0);
 });

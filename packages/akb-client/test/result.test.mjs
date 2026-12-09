@@ -284,6 +284,29 @@ test("search facade scopes search, drill-down, grep, and forwards actingAs claim
   assert.equal(grepResult.throwOnError().data.kind, "grep");
 });
 
+test("docs forwards caller retry keys with the unchanged body and original-read token", async () => {
+  const requests = [];
+  const docs = createClient("https://akb.test/api/v1/", {
+    fetch: async (_url, init) => {
+      requests.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ kind: "document_write", current_commit: "b".repeat(40) }), {
+        status: 200, headers: { "content-type": "application/json" },
+      });
+    },
+  }).vault("example").docs;
+  const input = { collection: "notes", title: "Draft", content: "body", idempotencyKey: "11111111-2222-4333-8444-555555555555" };
+  await docs.put(input);
+  await docs.put(input);
+  assert.equal(requests[0].idempotency_key, input.idempotencyKey);
+  assert.deepEqual(requests[1], requests[0]);
+  const update = { content: "replacement", expectedCommit: "a".repeat(40), idempotencyKey: "11111111-2222-4333-8444-555555555556" };
+  await docs.update("notes/draft.md", update);
+  assert.deepEqual(requests[2], {
+    content: update.content, expected_commit: update.expectedCommit, idempotency_key: update.idempotencyKey,
+  });
+  assert.equal(requests.length, 3);
+});
+
 test("docs facade scopes document operations and maps typed payloads", async () => {
   const seen = [];
   const client = createClient("https://akb.test/api/v1/", {
@@ -347,6 +370,10 @@ test("docs facade scopes document operations and maps typed payloads", async () 
     depth: 0,
     includeHashes: true,
     includeArchived: true,
+    archiveScope: "all",
+    contentType: "documents",
+    pageSize: 100,
+    cursor: "opaque+/position=",
   });
   const putResult = await client.docs.put({
     collection: "guides",
@@ -383,6 +410,10 @@ test("docs facade scopes document operations and maps typed payloads", async () 
   assert.equal(browseUrl.searchParams.get("depth"), "0");
   assert.equal(browseUrl.searchParams.get("include_hashes"), "true");
   assert.equal(browseUrl.searchParams.get("include_archived"), "true");
+  assert.equal(browseUrl.searchParams.get("archive_scope"), "all");
+  assert.equal(browseUrl.searchParams.get("content_type"), "documents");
+  assert.equal(browseUrl.searchParams.get("page_size"), "100");
+  assert.equal(browseUrl.searchParams.get("cursor"), "opaque+/position=");
   assert.equal(browseResult.throwOnError().data.kind, "document");
 
   assert.equal(seen[2].method, "POST");
@@ -1634,6 +1665,65 @@ test("graph facade maps typed methods to graph URLs and preserves auth envelopes
   assert.equal(health.throwOnError().data.orphans.count, 3);
 });
 
+test("graph neighbors sends edge_type only when the caller sets it, and serves titles and truncated", async () => {
+  const urls = [];
+  const client = createClient("https://akb.test/api/v1/", {
+    fetch: async (input) => {
+      urls.push(new URL(String(input)));
+      return new Response(JSON.stringify({
+        kind: "graph_neighbors",
+        nodes: [
+          { uri: "akb://eng/doc/a", name: "Alpha design", title: "Alpha design", doc_type: "spec", tags: ["graph"], path: "a", resource_type: "doc", depth: 0, updated_at: "2026-10-20T13:08:25Z" },
+          { uri: "akb://eng/doc/b", name: "b", doc_type: "note", tags: [], path: "b", resource_type: "doc", depth: 1 },
+        ],
+        edges: [{ source: "akb://eng/doc/a", target: "akb://eng/doc/b", relation: "related_to", kind: "explicit", edge_type: "strong" }],
+        truncated: true,
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+
+  const all = await client.graph.neighbors("akb://eng/doc/a", { hops: 2 });
+  const strong = await client.graph.neighbors("akb://eng/doc/a", { hops: 2, limit: 50, edgeType: "strong" });
+  const weak = await client.graph.neighbors("akb://eng/doc/a", { edgeType: "weak" });
+
+  assert.equal(urls[0].searchParams.has("edge_type"), false);
+  assert.equal(urls[1].search, "?uri=akb%3A%2F%2Feng%2Fdoc%2Fa&hops=2&limit=50&edge_type=strong");
+  assert.equal(urls[2].searchParams.get("edge_type"), "weak");
+  const data = strong.throwOnError().data;
+  assert.equal(data.truncated, true);
+  assert.equal(data.nodes[0].title, "Alpha design");
+  assert.deepEqual(data.nodes[0].tags, ["graph"]);
+  assert.equal(data.nodes[1].title, undefined);
+  // The time passes through as the server wrote it, and a node without one has none.
+  assert.equal(data.nodes[0].updated_at, "2026-10-20T13:08:25Z");
+  assert.equal(data.nodes[1].updated_at, undefined);
+  assert.equal(all.throwOnError().data.nodes[1].path, "b");
+  assert.equal(weak.throwOnError().data.kind, "graph_neighbors");
+});
+
+test("graph neighbors sends direction only when the caller sets it, and composes with edgeType", async () => {
+  const urls = [];
+  const client = createClient("https://akb.test/api/v1/", {
+    fetch: async (input) => {
+      urls.push(new URL(String(input)));
+      return new Response(JSON.stringify({ kind: "graph_neighbors", nodes: [], edges: [], truncated: false }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+
+  await client.graph.neighbors("akb://eng/doc/a", { hops: 2 });
+  await client.graph.neighbors("akb://eng/doc/a", { direction: "both" });
+  await client.graph.neighbors("akb://eng/doc/a", { direction: "outward" });
+  await client.graph.neighbors("akb://eng/doc/a", { hops: 3, limit: 40, edgeType: "strong", direction: "outward" });
+
+  assert.equal(urls[0].searchParams.has("direction"), false);
+  assert.equal(urls[1].searchParams.get("direction"), "both");
+  assert.equal(urls[2].search, "?uri=akb%3A%2F%2Feng%2Fdoc%2Fa&direction=outward");
+  assert.equal(urls[3].search, "?uri=akb%3A%2F%2Feng%2Fdoc%2Fa&hops=3&limit=40&edge_type=strong&direction=outward");
+});
+
 test("graph facade omits defaults, preflights vault, preserves 4xx, and keeps raw request", async () => {
   const calls = [];
   const responses = [
@@ -1788,6 +1878,71 @@ test("graph relation and provenance facade preserves backend 4xx result behavior
   assert.equal(denied.error.status, 403);
   assert.equal(denied.error.code, "permission_denied");
   assert.throws(() => denied.throwOnError(), AkbError);
+});
+
+test("graph link facade sends edge_type only when the caller sets it", async () => {
+  const bodies = [];
+  const client = createClient("https://akb.test/api/v1/", {
+    fetch: async (_input, init) => {
+      bodies.push(JSON.parse(init.body));
+      return responseJson({ kind: "relation_link", linked: true, edge_type: bodies.at(-1).edge_type ?? "strong" });
+    },
+  });
+  const input = { source: "akb://eng/doc/a", target: "akb://eng/doc/b", relation: "related_to" };
+
+  const omitted = await client.graph.link(input);
+  const weak = await client.graph.link({ ...input, edge_type: "weak" });
+  const strong = await client.graph.link({ ...input, edge_type: "strong" });
+
+  assert.deepEqual(bodies[0], input);
+  assert.deepEqual(bodies[1], { ...input, edge_type: "weak" });
+  assert.deepEqual(bodies[2], { ...input, edge_type: "strong" });
+  assert.equal(omitted.throwOnError().data.edge_type, "strong");
+  assert.equal(weak.throwOnError().data.edge_type, "weak");
+  assert.equal(strong.throwOnError().data.edge_type, "strong");
+});
+
+test("graph, relations and link responses from a server that predates edge_type, labels and truncated reach the caller as they are", async () => {
+  // None of these fields exists in what an older server sends, and the SDK adds
+  // nothing. The types therefore must not promise them (see the
+  // `older*` values in graph-consumer-types.ts and relations-provenance-consumer-types.ts).
+  const older = {
+    neighbors: {
+      kind: "graph_neighbors",
+      nodes: [{ uri: "akb://eng/doc/a", name: "a", resource_type: "doc", depth: 0 }],
+      edges: [{ source: "akb://eng/doc/a", target: "akb://eng/doc/b", relation: "related_to", kind: "explicit" }],
+    },
+    relations: {
+      kind: "relations",
+      uri: "akb://eng/doc/a",
+      relations: [{ direction: "outgoing", relation: "related_to", uri: "akb://eng/doc/b", resource_type: "doc", kind: "explicit", name: "b" }],
+    },
+    link: { kind: "relation_link", linked: true, source: "akb://eng/doc/a", target: "akb://eng/doc/b", relation: "related_to" },
+  };
+  const client = createClient("https://akb.test/api/v1/", {
+    fetch: async (input, init) => {
+      const { pathname } = new URL(String(input));
+      if (!pathname.endsWith("/relations")) return responseJson(older.neighbors);
+      return responseJson(init?.method === "POST" ? older.link : older.relations);
+    },
+  });
+
+  const neighbors = (await client.graph.neighbors("akb://eng/doc/a")).throwOnError().data;
+  const relations = (await client.graph.relations("akb://eng/doc/a")).throwOnError().data;
+  const link = (await client.graph.link({
+    source: "akb://eng/doc/a", target: "akb://eng/doc/b", relation: "related_to",
+  })).throwOnError().data;
+
+  assert.deepEqual(neighbors, older.neighbors);
+  assert.deepEqual(relations, older.relations);
+  assert.deepEqual(link, older.link);
+  assert.equal(neighbors.edges[0].edge_type, undefined);
+  assert.equal(neighbors.truncated, undefined);
+  assert.equal(neighbors.nodes[0].title, undefined);
+  assert.equal(neighbors.nodes[0].updated_at, undefined);
+  assert.equal(relations.relations[0].edge_type, undefined);
+  assert.equal(relations.relations[0].path, undefined);
+  assert.equal(link.edge_type, undefined);
 });
 
 test("storage upload sends contentHash to presign so the same bytes are not stored twice", async () => {

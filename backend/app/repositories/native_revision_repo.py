@@ -708,6 +708,12 @@ class NativeRevisionRepository:
         surface: str,
         path_like: str | None = None,
         max_slashes: int | None = None,
+        resource_ids: list[uuid.UUID] | None = None,
+        paths: list[str] | None = None,
+        excluded_paths: list[str] | None = None,
+        before: tuple[datetime, uuid.UUID] | None = None,
+        limit: int | None = None,
+        conn: asyncpg.Connection | None = None,
     ) -> list[dict]:
         """Read every live Head with its manifest and stored body in one query.
 
@@ -719,6 +725,9 @@ class NativeRevisionRepository:
         """
         params: list[object] = [namespace_id, surface]
         clauses = ["rs.namespace_id = $1", "rs.surface = $2", "rs.lifecycle = 'live'"]
+        if resource_ids is not None:
+            params.append(resource_ids)
+            clauses.append(f"rs.resource_id = ANY(${len(params)}::uuid[])")
         if path_like is not None:
             params.append(path_like)
             clauses.append(f"rs.current_path LIKE ${len(params)} ESCAPE '\\'")
@@ -728,6 +737,15 @@ class NativeRevisionRepository:
                 "(length(rs.current_path) - "
                 f"length(replace(rs.current_path, '/', ''))) <= ${len(params)}"
             )
+        if paths is not None:
+            params.append(paths)
+            clauses.append(f"rs.current_path = ANY(${len(params)}::text[])")
+        if excluded_paths:
+            params.append(excluded_paths)
+            clauses.append(f"rs.current_path != ALL(${len(params)}::text[])")
+        if before is not None:
+            params.extend(before)
+            clauses.append(f"(rs.updated_at, rs.resource_id) < (${len(params) - 1}, ${len(params)})")
         sql = f"""
             SELECT rv.*, rs.resource_id AS head_resource_id,
                    rs.head_revision_id, rs.surface, rs.content_profile,
@@ -756,8 +774,14 @@ class NativeRevisionRepository:
              WHERE {" AND ".join(clauses)}
              ORDER BY rs.updated_at DESC, rs.resource_id DESC
         """
-        async with self.pool.acquire() as conn:
+        if limit is not None:
+            params.append(limit)
+            sql += f" LIMIT ${len(params)}"
+        if conn is not None:
             rows = await conn.fetch(sql, *params)
+        else:
+            async with self.pool.acquire() as acquired:
+                rows = await acquired.fetch(sql, *params)
         return [dict(row) for row in rows]
 
     async def list_history(
@@ -827,6 +851,9 @@ class NativeRevisionRepository:
         limit: int,
         since: datetime | None = None,
         path: str | None = None,
+        until: datetime | None = None,
+        author: str | None = None,
+        exclude_imported: bool = False,
     ) -> list[dict]:
         """List activity events, scoped to one Resource ``surface``.
 
@@ -843,9 +870,19 @@ class NativeRevisionRepository:
         the activity row) reads the one immutable fact recorded at Resource
         creation, which never drifts even across a move/replace lineage.
         """
+        # A completed mapping is represented by the frozen Git event. Keep its
+        # synthetic import activity out of the page using the mapping index.
+        # Native-only core schemas need no migration tables.
+        import_filter = """AND NOT EXISTS (
+            SELECT 1 FROM legacy_revision_mappings m
+            JOIN native_revision_migration_runs run
+              ON run.run_id = m.run_id AND run.namespace_id = m.namespace_id
+            WHERE m.namespace_id = a.namespace_id AND m.resource_id = a.resource_id
+              AND m.native_revision_id = a.revision_id AND run.status = 'complete'
+        )""" if exclude_imported else ""
         async with self.pool.acquire() as conn:
             rows = await conn.fetch(
-                """
+                f"""
                 SELECT a.resource_id, a.revision_id, a.action, a.actor,
                        a.subject, a.summary, a.changed_path_from,
                        a.changed_path_to, a.occurred_at,
@@ -862,12 +899,15 @@ class NativeRevisionRepository:
                    AND (
                         $4::text IS NULL
                         OR r.path_at_revision = $4
-                        OR r.path_at_revision LIKE $4 || '/%'
+                        OR starts_with(r.path_at_revision, $4 || '/')
                         OR a.changed_path_from = $4
-                        OR a.changed_path_from LIKE $4 || '/%'
+                        OR starts_with(a.changed_path_from, $4 || '/')
                         OR a.changed_path_to = $4
-                        OR a.changed_path_to LIKE $4 || '/%'
+                        OR starts_with(a.changed_path_to, $4 || '/')
                    )
+                   AND ($6::timestamptz IS NULL OR a.occurred_at < $6)
+                   AND ($7::text IS NULL OR strpos(lower(a.actor), lower($7)) > 0)
+                   {import_filter}
                  ORDER BY a.occurred_at DESC, a.revision_id DESC
                  LIMIT $5
                 """,
@@ -875,7 +915,7 @@ class NativeRevisionRepository:
                 surface,
                 since,
                 path,
-                limit,
+                limit, until, author,
             )
         return [dict(row) for row in rows]
 

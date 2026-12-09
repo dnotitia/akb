@@ -13,16 +13,18 @@ Two auto-extraction sources for documents:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import uuid
+from datetime import UTC, datetime
 from itertools import zip_longest
-from typing import Literal, NamedTuple, get_args
+from typing import Literal, NamedTuple, cast, get_args
 
 from markdown_it import MarkdownIt
 
-from app.exceptions import ValidationError
+from app.exceptions import NotFoundError, ValidationError
 from app.db.postgres import get_pool
 from app.repositories.vault_files_repo import confirmed_file_predicate
 from app.services.asset_service import ASSET_URL_PREFIX
@@ -67,6 +69,133 @@ LinkRelationType = Literal[
     "derived_from",
 ]
 LINK_RELATION_TYPES: tuple[str, ...] = get_args(LinkRelationType)
+
+# ── Edge strength — single source of truth ───────────────────
+#
+# How strongly two resources are connected is its own attribute. It is neither
+# the relation name (`related_to`, `derived_from`, … say what a link MEANS and
+# are too ambiguous to imply strength) nor the provenance in `edges.kind`
+# (`implicit` = computed from a document's frontmatter / body, `explicit` =
+# made with `akb_link`).
+#
+#   - an explicit edge is `strong` unless its creator said `weak`;
+#   - an implicit edge is ALWAYS `weak`. It is derived, so the value is
+#     computed when an edge is served and never stored.
+#
+# Only explicit edges keep a value, under the `edge_type` key of
+# `edges.metadata` — no column, no migration. A row without the key, which is
+# every `akb_link` edge made before this attribute existed, therefore reads as
+# `strong` with no backfill.
+#
+# `resolve_edge_type` is the one place that turns stored state into the served
+# value. The REST models, the OpenAPI contract and the MCP `akb_link` schema
+# derive their vocabulary from `EdgeType`, like `LinkRelationType` above.
+EdgeType = Literal["strong", "weak"]
+EDGE_TYPES: tuple[str, ...] = get_args(EdgeType)
+DEFAULT_EDGE_TYPE: EdgeType = "strong"  # what an explicit edge reads as unless said otherwise
+IMPLICIT_EDGE_TYPE: EdgeType = "weak"  # what an implicit edge is, always
+EDGE_TYPE_METADATA_KEY = "edge_type"
+# Selected next to `kind` by every query that serves an edge. The raw value is
+# only an input to `resolve_edge_type`; it is never served as it is.
+_STORED_EDGE_TYPE_COLUMN = f"metadata->>'{EDGE_TYPE_METADATA_KEY}' AS stored_edge_type"
+
+
+def resolve_edge_type(kind: str | None, stored: str | None) -> EdgeType:
+    """The ``edge_type`` served for an edge row.
+
+    ``kind`` is ``edges.kind`` and ``stored`` is ``edges.metadata->>'edge_type'``
+    (NULL when the key is absent). Anything but an explicit edge is weak
+    whatever its metadata says, so a stray key on an implicit row can never
+    promote it. An explicit edge reads its stored value; a missing or
+    unrecognised one reads as the default, so no row is served outside the
+    vocabulary.
+    """
+    if kind != "explicit":
+        return IMPLICIT_EDGE_TYPE
+    if stored in EDGE_TYPES:
+        return cast(EdgeType, stored)
+    return DEFAULT_EDGE_TYPE
+
+
+def edge_strength_sql(edge_type: str | None, *, alias: str = "") -> str:
+    """SQL predicate for the edges whose served ``edge_type`` is ``edge_type``.
+
+    The SQL twin of :func:`resolve_edge_type`, for a query that has to *choose*
+    edges by strength rather than label the ones it fetched — the strength-aware
+    neighbourhood walk. It is the same rule written once more, so a test pins
+    the two together over every kind / stored-value shape:
+
+    * weak   — an implicit edge, or an explicit one that stored ``weak``;
+    * strong — an explicit edge that did not store ``weak`` (no key, a
+      non-object ``metadata``, an unrecognised value: all the cases
+      :func:`resolve_edge_type` serves as the default).
+
+    ``None`` means "no restriction" and yields an empty string; any other value
+    outside the vocabulary raises, because the fragment is interpolated into
+    SQL and must only ever be built from the constants above.
+    """
+    if edge_type is None:
+        return ""
+    if edge_type not in EDGE_TYPES:
+        raise ValueError(f"edge_type must be one of {list(EDGE_TYPES)}, got {edge_type!r}")
+    col = f"{alias}." if alias else ""
+    stored = f"{col}metadata->>'{EDGE_TYPE_METADATA_KEY}'"
+    if edge_type == "weak":
+        return f"({col}kind <> 'explicit' OR {stored} = 'weak')"
+    return f"({col}kind = 'explicit' AND {stored} IS DISTINCT FROM 'weak')"
+
+
+# ── Neighbourhood walk direction — single source of truth ────
+#
+# The BFS behind `GET /graph?uri=…` and `akb_graph(uri=…)` can take the edges of
+# a node it has reached in two ways:
+#
+#   - `both` (the default): every edge touching the node, whichever way it
+#     points. Through a hub — a cluster forty incidents point at — the walk fans
+#     out to everything that points at the hub.
+#   - `outward`: the node's own context, which is its OUTGOING edges (the
+#     cluster, node, service and owner it names), plus two kinds of INCOMING
+#     edge, which say what hangs off the node rather than what it names:
+#     `derived_from` (what was derived from it: a postmortem derived_from the
+#     incident) and `depends_on` (what depends on it, and so is affected by
+#     it: a service that depends_on the failed one, then the services that
+#     depend on that one, a dependency level per hop). Any other incoming
+#     edge (`related_to`, `references`, `links_to`, …) is some other
+#     resource's context, so the walk stops there instead of fanning out
+#     through it. A node many others depend on is therefore still walked
+#     through: those dependents are what the relation is followed for.
+#
+# The vocabulary and the relations `outward` still follows against the arrow
+# are defined here; the REST route, the MCP `akb_graph` schema and the tests
+# derive from them, like `EdgeType` above.
+GraphDirection = Literal["both", "outward"]
+GRAPH_DIRECTIONS: tuple[str, ...] = get_args(GraphDirection)
+DEFAULT_GRAPH_DIRECTION: GraphDirection = "both"
+# A tuple, not a set: the SQL fragment below is built from it, and its text must
+# not depend on hash order. Every member is a relation `akb_link` can write.
+OUTWARD_INCOMING_RELATIONS: tuple[LinkRelationType, ...] = ("derived_from", "depends_on")
+
+
+def incoming_walk_sql(direction: str | None) -> str:
+    """SQL predicate narrowing the walk's *incoming* edge fetch for ``direction``.
+
+    ``both`` (and ``None``, an omitted parameter) adds nothing: the walk takes
+    every incoming edge. ``outward`` keeps the incoming edges whose relation is
+    one of :data:`OUTWARD_INCOMING_RELATIONS` and no others. Only the incoming
+    fetch is ever narrowed — an outgoing edge is followed in every direction
+    mode.
+
+    Like :func:`edge_strength_sql`, the fragment is interpolated into SQL, so
+    it is built only from the constants above (a constant ``IN`` list, so the
+    fetch binds the same arguments in every mode) and any value outside the
+    vocabulary raises.
+    """
+    if direction is None or direction == "both":
+        return ""
+    if direction not in GRAPH_DIRECTIONS:
+        raise ValueError(f"direction must be one of {list(GRAPH_DIRECTIONS)}, got {direction!r}")
+    relations = ", ".join(f"'{relation}'" for relation in OUTWARD_INCOMING_RELATIONS)
+    return f"relation_type IN ({relations})"
 
 
 def validate_new_structured_relation_refs(
@@ -529,6 +658,50 @@ def canonicalize_resource_uri(parsed) -> str | None:
     return None
 
 
+# The write behind `link_resources`: one atomic upsert, so two links of the same
+# edge cannot interleave a read of its strength with a write of it.
+#
+# `$12` is the strength the caller named, or NULL when it named none. NULL is not
+# "strong"; it is "said nothing about it", and what that means depends on the row:
+#
+#   - a new edge is strong;
+#   - an existing explicit edge keeps the strength it holds (a value outside the
+#     vocabulary, a missing key or a non-object `metadata` reads as strong, as
+#     `resolve_edge_type` serves it, and is written out as strong);
+#   - an existing implicit edge has no stored strength to keep: it is derived,
+#     always weak, and whatever its `metadata` says means nothing. Linking over it
+#     makes a new explicit edge, which is strong.
+#
+# A strength that was named always wins, up or down. The reserved key is written
+# last, so neither the caller's `metadata` (`$8`) nor the stored object can
+# override it. `RETURNING` hands back the strength now stored, which is what the
+# link answers with. Every fragment spliced in below is a module constant.
+_EDGE_TYPE_VOCABULARY_SQL = ", ".join(f"'{value}'" for value in EDGE_TYPES)
+_LINK_UPSERT_SQL = f"""
+    INSERT INTO edges (id, vault_id, source_uri, target_uri, relation_type,
+                       source_type, target_type, metadata, created_by, kind,
+                       source_resource_id, target_resource_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7,
+            $8::jsonb || jsonb_build_object(
+                '{EDGE_TYPE_METADATA_KEY}', COALESCE($12::text, '{DEFAULT_EDGE_TYPE}')),
+            $9, 'explicit', $10, $11)
+    ON CONFLICT (source_uri, target_uri, relation_type) DO UPDATE
+    SET metadata = (CASE WHEN jsonb_typeof(edges.metadata) = 'object'
+                         THEN edges.metadata ELSE '{{}}'::jsonb END)
+                   || $8::jsonb
+                   || jsonb_build_object('{EDGE_TYPE_METADATA_KEY}', COALESCE($12::text,
+                          CASE WHEN edges.kind = 'explicit'
+                                AND edges.metadata->>'{EDGE_TYPE_METADATA_KEY}'
+                                    IN ({_EDGE_TYPE_VOCABULARY_SQL})
+                               THEN edges.metadata->>'{EDGE_TYPE_METADATA_KEY}'
+                               ELSE '{DEFAULT_EDGE_TYPE}' END)),
+        created_by = $9, kind = 'explicit',
+        source_resource_id = EXCLUDED.source_resource_id,
+        target_resource_id = EXCLUDED.target_resource_id
+    RETURNING {_STORED_EDGE_TYPE_COLUMN}
+"""
+
+
 async def link_resources(
     vault_name: str,
     source_uri: str,
@@ -536,6 +709,7 @@ async def link_resources(
     relation_type: str,
     created_by: str | None = None,
     metadata: dict | None = None,
+    edge_type: str | None = None,
 ) -> dict:
     """Create an explicit edge between any two resources.
 
@@ -544,7 +718,24 @@ async def link_resources(
     The ``edges.target_type`` CHECK constraint enforces the same
     invariant at the DB layer; this surface-level reject gives the
     caller a clear error instead of a Postgres failure.
+
+    ``edge_type`` ("strong" or "weak") is the connection's strength. It is
+    stored in ``edges.metadata`` under the reserved ``edge_type`` key, merged
+    with the caller's ``metadata`` so neither replaces the other; a same-named
+    key inside ``metadata`` is ignored in favour of this argument.
+
+    ``None`` (the default) names no strength. A new edge is then strong, and
+    linking an edge that already exists leaves its strength as it is: a caller
+    that predates the attribute, or one that only updates ``metadata``, cannot
+    promote a weak edge by leaving the field out. A value that is given sets the
+    strength, up or down. The result's ``edge_type`` is the strength now stored.
     """
+    if edge_type is not None and edge_type not in EDGE_TYPES:
+        return err(
+            f"edge_type must be one of {list(EDGE_TYPES)}, got {edge_type!r}",
+            code=INVALID_ARGUMENT,
+        )
+
     source_parsed = parse_uri(source_uri)
     target_parsed = parse_uri(target_uri)
     if not source_parsed:
@@ -643,24 +834,34 @@ async def link_resources(
             elif not await _resource_exists(conn, vault_id, target_type, target_id):
                 return err(f"Target resource not found: {target_uri}", code=NOT_FOUND)
 
-            await conn.execute(
-                """
-                INSERT INTO edges (id, vault_id, source_uri, target_uri, relation_type,
-                                   source_type, target_type, metadata, created_by, kind,
-                                   source_resource_id, target_resource_id)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'explicit', $10, $11)
-                ON CONFLICT (source_uri, target_uri, relation_type) DO UPDATE
-                SET metadata = $8, created_by = $9, kind = 'explicit',
-                    source_resource_id = EXCLUDED.source_resource_id,
-                    target_resource_id = EXCLUDED.target_resource_id
-                """,
+            # The strength travels beside the caller's `metadata`, not inside
+            # it: the statement merges the stored object with this call's keys
+            # (this call winning a collision), so changing `edge_type` keeps the
+            # caller's other keys and the caller's keys cannot drop or set the
+            # strength. The reserved key is dropped from what the caller sent;
+            # the statement would override it anyway.
+            caller_metadata = {
+                key: value for key, value in (metadata or {}).items()
+                if key != EDGE_TYPE_METADATA_KEY
+            }
+            written = await conn.fetchrow(
+                _LINK_UPSERT_SQL,
                 uuid.uuid4(), vault_id, source_uri, target_uri, relation_type,
-                source_type, target_type, json.dumps(metadata or {}), created_by,
-                source_resource_id, target_resource_id,
+                source_type, target_type, json.dumps(caller_metadata), created_by,
+                source_resource_id, target_resource_id, edge_type,
             )
 
-    logger.info("Linked %s → %s (%s)", source_uri, target_uri, relation_type)
-    return {"linked": True, "source": source_uri, "target": target_uri, "relation": relation_type}
+    # What the edge holds now, which is the strength asked for or, when none was
+    # asked for, the one it already had (strong for a new edge).
+    stored_edge_type = resolve_edge_type("explicit", written["stored_edge_type"])
+    logger.info("Linked %s → %s (%s, %s)", source_uri, target_uri, relation_type, stored_edge_type)
+    return {
+        "linked": True,
+        "source": source_uri,
+        "target": target_uri,
+        "relation": relation_type,
+        "edge_type": stored_edge_type,
+    }
 
 
 async def unlink_resources(
@@ -769,6 +970,16 @@ async def get_resource_relations(
     ``vault_id`` and both endpoint URI authorities must identify ``vault``.
     Legacy cross-vault rows are omitted completely: neither their raw URI nor
     their contribution to a count is part of the reader-visible graph.
+
+    Every row carries ``kind`` (provenance: implicit | explicit) and
+    ``edge_type`` (strength: strong | weak — see :func:`resolve_edge_type`).
+
+    A row also names the resource at its other end: ``name`` is its title, a
+    document additionally carries ``title`` / ``doc_type`` / ``tags`` /
+    ``path``, and a table or file ``title`` (see :func:`_batch_resolve_names`,
+    one batch for the whole result — never a lookup per row). Any resolved
+    resource also carries ``updated_at``, when it last changed (UTC); a row
+    whose resource has no time to give states none.
     """
     if not uri_is_in_vault(resource_uri, vault):
         return []
@@ -785,7 +996,8 @@ async def get_resource_relations(
             if relation_type:
                 rows = await conn.fetch(
                     f"""
-                    SELECT e.relation_type, e.target_uri, e.target_type, e.kind
+                    SELECT e.relation_type, e.target_uri, e.target_type, e.kind,
+                           e.{_STORED_EDGE_TYPE_COLUMN}
                     FROM edges e
                     WHERE e.source_uri = $1 AND {scoped} AND e.relation_type = $4
                     """,
@@ -794,7 +1006,8 @@ async def get_resource_relations(
             else:
                 rows = await conn.fetch(
                     f"""
-                    SELECT e.relation_type, e.target_uri, e.target_type, e.kind
+                    SELECT e.relation_type, e.target_uri, e.target_type, e.kind,
+                           e.{_STORED_EDGE_TYPE_COLUMN}
                     FROM edges e
                     WHERE e.source_uri = $1 AND {scoped}
                     """,
@@ -809,6 +1022,7 @@ async def get_resource_relations(
                     "uri": r["target_uri"],
                     "resource_type": r["target_type"],
                     "kind": r["kind"],
+                    "edge_type": resolve_edge_type(r["kind"], r["stored_edge_type"]),
                 })
                 uris_to_resolve.append((r["target_uri"], r["target_type"]))
 
@@ -817,7 +1031,8 @@ async def get_resource_relations(
             if relation_type:
                 rows = await conn.fetch(
                     f"""
-                    SELECT e.relation_type, e.source_uri, e.source_type, e.kind
+                    SELECT e.relation_type, e.source_uri, e.source_type, e.kind,
+                           e.{_STORED_EDGE_TYPE_COLUMN}
                     FROM edges e
                     WHERE e.target_uri = $1 AND {scoped} AND e.relation_type = $4
                     """,
@@ -826,7 +1041,8 @@ async def get_resource_relations(
             else:
                 rows = await conn.fetch(
                     f"""
-                    SELECT e.relation_type, e.source_uri, e.source_type, e.kind
+                    SELECT e.relation_type, e.source_uri, e.source_type, e.kind,
+                           e.{_STORED_EDGE_TYPE_COLUMN}
                     FROM edges e
                     WHERE e.target_uri = $1 AND {scoped}
                     """,
@@ -841,16 +1057,15 @@ async def get_resource_relations(
                     "uri": r["source_uri"],
                     "resource_type": r["source_type"],
                     "kind": r["kind"],
+                    "edge_type": resolve_edge_type(r["kind"], r["stored_edge_type"]),
                 })
                 uris_to_resolve.append((r["source_uri"], r["source_type"]))
 
-        names = await _batch_resolve_names(
+        labels = await _batch_resolve_names(
             conn, uris_to_resolve, vault_id=vault_id, vault_name=vault,
         )
         for entry in results:
-            name = names.get(entry["uri"])
-            if name:
-                entry["name"] = name
+            entry.update(labels.get(entry["uri"], {}))
 
     return results
 
@@ -862,16 +1077,44 @@ async def get_graph(
     limit: int = 50,
     *,
     vault_id: uuid.UUID | None = None,
+    edge_type: str | None = None,
+    direction: str | None = None,
 ) -> dict:
     """Get a subgraph centered on a resource, or the full vault graph.
 
     Returns { nodes: [...], edges: [...] } suitable for visualization.
-    Nodes include all resource types (doc, table, file).
+    Nodes include all resource types (doc, table, file). Every edge carries
+    ``kind`` (implicit | explicit) and ``edge_type`` (strong | weak). Every
+    node is named by its title (``name``); a document also carries ``title`` /
+    ``doc_type`` / ``tags`` / ``path`` — see :func:`_batch_resolve_names`. A
+    node also carries ``updated_at``, when its resource last changed (UTC), and
+    states none when that is unknown.
 
     ``hops`` is the BFS traversal radius in edge hops — distinct from
     ``akb_browse.depth`` which counts collection-tree levels. 0.3.0
     renamed the parameter to make the difference visible at every
     call site.
+
+    ``edge_type`` ("strong" or "weak"; ``None`` = every edge, the default)
+    restricts the walk to edges of that strength, in whichever directions
+    ``direction`` follows. The restriction is part of the *traversal*, not a
+    filter on its result: a neighbour reachable only through an excluded edge
+    is never visited, so the ``limit`` node cap is spent on the neighbours the
+    caller asked for. It belongs to the neighbourhood walk, so it needs
+    ``resource_uri``; the whole-vault overview is not strength-aware and a
+    request that pairs it with ``edge_type`` is refused instead of silently
+    returning every edge. A neighbourhood result also says whether ``limit``
+    cut it short (``truncated``).
+
+    ``direction`` ("both", the default and what ``None`` means, or "outward")
+    chooses which edges of a reached node the walk follows. ``both`` takes
+    every edge touching it; ``outward`` takes its outgoing edges plus what was
+    derived from it and what depends on it (its incoming ``derived_from`` and
+    ``depends_on`` edges), so the walk ends at shared context instead of
+    fanning out through a hub. It composes with ``edge_type`` (each narrows
+    what the other leaves) and, like it, belongs to the neighbourhood walk:
+    ``outward`` without ``resource_uri`` is refused. ``both`` is what the
+    overview already does, so it is accepted there as the no-op it is.
 
     `vault_id` scopes the graph to one vault: both the BFS edge fetch
     and the name resolution refuse to look outside it. Caller must
@@ -887,10 +1130,39 @@ async def get_graph(
     the overview's node ``top_k`` (a node cap is a cleaner visualization
     safety net than an edge cap).
     """
+    if edge_type is not None:
+        # Checked before anything else, so a bad value never reaches SQL and a
+        # request the overview cannot honour is refused rather than ignored.
+        if edge_type not in EDGE_TYPES:
+            return err(
+                f"edge_type must be one of {list(EDGE_TYPES)}, got {edge_type!r}",
+                code=INVALID_ARGUMENT,
+            )
+        if not resource_uri:
+            return err(
+                "edge_type restricts the neighbourhood walk, so it needs `uri`; "
+                "the vault overview always returns every edge",
+                code=INVALID_ARGUMENT,
+                hint="Pass `uri` for a strength-aware subgraph, or drop `edge_type` for the vault overview.",
+            )
+    if direction is not None:
+        # Same order as `edge_type`: the value is checked before the pairing.
+        if direction not in GRAPH_DIRECTIONS:
+            return err(
+                f"direction must be one of {list(GRAPH_DIRECTIONS)}, got {direction!r}",
+                code=INVALID_ARGUMENT,
+            )
+        if direction != DEFAULT_GRAPH_DIRECTION and not resource_uri:
+            return err(
+                f"direction={direction} restricts the neighbourhood walk, so it needs `uri`; "
+                "the vault overview always returns every edge",
+                code=INVALID_ARGUMENT,
+                hint="Pass `uri` for a directional subgraph, or drop `direction` for the vault overview.",
+            )
     if not resource_uri:
         return await get_overview(vault, vault_id=vault_id, top_k=limit)
     if not uri_is_in_vault(resource_uri, vault):
-        return {"nodes": [], "edges": []}
+        return {"nodes": [], "edges": [], "truncated": False}
 
     pool = await get_pool()
     nodes: dict[str, dict] = {}
@@ -900,15 +1172,107 @@ async def get_graph(
         if vault_id is None:
             vault_row = await conn.fetchrow("SELECT id FROM vaults WHERE name = $1", vault)
             if not vault_row:
-                return {"nodes": [], "edges": []}
+                return {"nodes": [], "edges": [], "truncated": False}
             vault_id = vault_row["id"]
 
-        await _bfs_collect(conn, vault_id, vault, resource_uri, hops, limit, nodes, edge_list)
+        truncated = await _bfs_collect(
+            conn, vault_id, vault, resource_uri, hops, limit, nodes, edge_list,
+            edge_type=edge_type, direction=direction,
+        )
 
     return {
         "nodes": list(nodes.values()),
         "edges": edge_list,
+        "truncated": truncated,
     }
+
+
+async def _graph_document_rows(
+    conn, vault_id, *, paths: list[str] | None = None,
+    excluded_paths: list[str] | None = None, limit: int | None = None,
+    include_archived: bool = False, label_fields: bool = False,
+) -> list[dict]:
+    """Graph metadata from the selected authority, not a frozen mirror.
+
+    Native metadata lives in verified Head payloads. Read bounded pages on
+    the caller's connection and snapshot, retaining only metadata afterwards.
+    This also keeps the exact health count coherent under concurrent edits.
+
+    Each row is ``{"path", "title"}``. With ``label_fields`` a row also
+    carries what a graph label shows besides the name: ``doc_type``, ``tags``
+    and ``updated_at``. On a Native installation they come from the same Head
+    frontmatter as the title, with the same retained-row fill, and
+    ``updated_at`` is the resource's own time (``native_resources.updated_at``,
+    what the Native document API serves); otherwise from the catalog row.
+    """
+    from app.services.document_counters import native_documents_are_authoritative
+
+    if paths == [] or limit == 0:
+        return []
+    if not native_documents_are_authoritative():
+        clauses = ["vault_id = $1"]
+        params: list = [vault_id]
+        if not include_archived:
+            clauses.append("status != 'archived'")
+        if paths is not None:
+            params.append(paths)
+            clauses.append(f"path = ANY(${len(params)}::text[])")
+        if excluded_paths:
+            params.append(excluded_paths)
+            clauses.append(f"path != ALL(${len(params)}::text[])")
+        columns = "path, title, doc_type, tags, updated_at" if label_fields else "path, title"
+        sql = f"SELECT {columns} FROM documents WHERE " + " AND ".join(clauses) + " ORDER BY created_at DESC"
+        if limit is not None:
+            params.append(limit)
+            sql += f" LIMIT ${len(params)}"
+        return [dict(row) for row in await conn.fetch(sql, *params)]
+
+    from app.services.document_service import _parse_markdown
+    from app.services.native_document_service import NativeDocumentService, _fill_from_legacy
+    from app.services.native_revision_service import NativeRevisionService
+
+    native = NativeRevisionService(await get_pool())
+    result: list[dict] = []
+    cursor = None
+    # Never hold the whole Vault's body bytes, nor a second pool connection.
+    async with conn.transaction(isolation="repeatable_read", readonly=True):
+        while True:
+            page = await native.list_live_head_snapshots(
+                namespace_id=vault_id, surface="document", paths=paths,
+                excluded_paths=excluded_paths, before=cursor, limit=256, conn=conn,
+            )
+            if not page:
+                break
+            parsed = await asyncio.to_thread(lambda: [_parse_markdown(s.text)[0] for s in page])
+            incomplete = [s.resource_id for s, fm in zip(page, parsed, strict=True)
+                          if not NativeDocumentService._has_complete_native_frontmatter(fm)]
+            legacy = {}
+            if incomplete:
+                rows = await conn.fetch(
+                    "SELECT id, title, doc_type, status, summary, domain, created_by, "
+                    "created_at, updated_at, tags FROM documents "
+                    "WHERE vault_id = $1 AND id = ANY($2::uuid[])", vault_id, incomplete,
+                )
+                legacy = {row["id"]: dict(row) for row in rows}
+            for snapshot, fm in zip(page, parsed, strict=True):
+                if snapshot.resource_id in legacy:
+                    _fill_from_legacy(fm, legacy[snapshot.resource_id])
+                if not include_archived and fm.get("status") == "archived":
+                    continue
+                row = {"path": snapshot.path,
+                       "title": fm.get("title") or snapshot.path.rsplit("/", 1)[-1]}
+                if label_fields:
+                    row.update(doc_type=fm.get("type"), tags=fm.get("tags"),
+                               updated_at=snapshot.resource_updated_at)
+                result.append(row)
+                if limit is not None and len(result) >= limit:
+                    return result
+            # Advance even if every item was archived. Updated-at is stable
+            # for this scan because every page shares the snapshot above.
+            cursor = (page[-1].resource_updated_at, page[-1].resource_id)
+            if len(page) < 256:
+                break
+    return result
 
 
 async def _fetch_orphan_nodes(
@@ -936,21 +1300,18 @@ async def _fetch_orphan_nodes(
     orphan docs never starves orphan tables/files (the motivating case).
     """
     per = max(0, limit)
-    doc_rows = await conn.fetch(
-        "SELECT path, title FROM documents "
-        "WHERE vault_id = $1 AND status != 'archived' AND path != ALL($2::text[]) "
-        "ORDER BY created_at DESC LIMIT $3",
-        vault_id, list(doc_paths), per,
+    doc_rows = await _graph_document_rows(
+        conn, vault_id, excluded_paths=list(doc_paths), limit=per, label_fields=True,
     )
     tbl_rows = await conn.fetch(
-        "SELECT t.name, t.description, c.path AS coll "
+        "SELECT t.name, t.description, t.updated_at, c.path AS coll "
         "FROM vault_tables t LEFT JOIN collections c ON t.collection_id = c.id "
         "WHERE t.vault_id = $1 AND t.name != ALL($2::text[]) "
         "ORDER BY t.created_at DESC LIMIT $3",
         vault_id, list(table_names), per,
     )
     file_rows = await conn.fetch(
-        "SELECT f.id::text AS id, f.name, c.path AS coll "
+        "SELECT f.id::text AS id, f.name, f.updated_at, c.path AS coll "
         "FROM vault_files f LEFT JOIN collections c ON f.collection_id = c.id "
         "WHERE f.vault_id = $1 AND " + confirmed_file_predicate("f") + " "
         "AND f.id::text != ALL($2::text[]) "
@@ -958,12 +1319,16 @@ async def _fetch_orphan_nodes(
         vault_id, list(file_ids), per,
     )
 
+    # Labelled like a connected node (`_batch_resolve_names`), from the rows
+    # already in hand — an orphan costs no extra query. A document without a
+    # title keeps its URI as its name.
     docs = [{"uri": doc_uri(vault, r["path"]), "resource_type": "doc",
-             "name": r["title"] or doc_uri(vault, r["path"]), "degree": 0} for r in doc_rows]
-    tables = [{"uri": table_uri(vault, r["name"], r["coll"]), "resource_type": "table",
-               "name": r["description"] or r["name"], "degree": 0} for r in tbl_rows]
-    files = [{"uri": file_uri(vault, r["id"], r["coll"]), "resource_type": "file",
-              "name": r["name"] or file_uri(vault, r["id"], r["coll"]), "degree": 0} for r in file_rows]
+             "name": doc_uri(vault, r["path"]), "degree": 0, **_doc_label(r)}
+            for r in doc_rows]
+    tables = [{"uri": table_uri(vault, r["name"], r["coll"]), "resource_type": "table", "degree": 0,
+               **_table_label(r["name"], r["description"], r.get("updated_at"))} for r in tbl_rows]
+    files = [{"uri": file_uri(vault, r["id"], r["coll"]), "resource_type": "file", "degree": 0,
+              **_file_label(r["id"], r["name"], r.get("updated_at"))} for r in file_rows]
 
     # Round-robin interleave, then cap at `limit` so each type is represented.
     merged = [n for trio in zip_longest(docs, tables, files) for n in trio if n is not None]
@@ -1093,7 +1458,8 @@ async def get_overview(
             # node it didn't include.
             edge_rows = await conn.fetch(
                 f"""
-                SELECT source_uri, target_uri, relation_type, kind
+                SELECT source_uri, target_uri, relation_type, kind,
+                       {_STORED_EDGE_TYPE_COLUMN}
                 FROM edges
                 WHERE {scoped}
                   AND source_uri = ANY($3::text[])
@@ -1107,14 +1473,15 @@ async def get_overview(
                     "target": r["target_uri"],
                     "relation": r["relation_type"],
                     "kind": r["kind"],
+                    "edge_type": resolve_edge_type(r["kind"], r["stored_edge_type"]),
                 })
 
-        names = await _batch_resolve_names(
+        labels = await _batch_resolve_names(
             conn, [(u, n["resource_type"]) for u, n in nodes.items()],
             vault_id=vault_id, vault_name=vault,
         )
         for uri, node in nodes.items():
-            node["name"] = names.get(uri) or uri
+            node.update(labels.get(uri, {}))
 
         connected_count = len(nodes)
 
@@ -1247,10 +1614,7 @@ async def get_health(
         connected = {r["uri"] for r in connected_rows}
 
         # Orphans: non-archived docs whose URI is in no edge.
-        doc_rows = await conn.fetch(
-            "SELECT path, title FROM documents WHERE vault_id = $1 AND status != 'archived'",
-            vault_id,
-        )
+        doc_rows = await _graph_document_rows(conn, vault_id)
         orphan_count = 0
         orphan_sample: list[dict] = []
         for r in doc_rows:
@@ -1267,16 +1631,17 @@ async def get_health(
 
         hubs: list[dict] = []
         if hub_rows:
-            hub_names = await _batch_resolve_names(
+            hub_labels = await _batch_resolve_names(
                 conn, [(r["uri"], r["rtype"]) for r in hub_rows],
                 vault_id=vault_id, vault_name=vault,
             )
             hubs = [
                 {
                     "uri": r["uri"],
-                    "name": hub_names.get(r["uri"]) or r["uri"],
+                    "name": r["uri"],
                     "resource_type": r["rtype"],
                     "degree": r["degree"],
+                    **hub_labels.get(r["uri"], {}),
                 }
                 for r in hub_rows
             ]
@@ -1295,47 +1660,181 @@ async def get_provenance(doc_id: str, *, vault_id: uuid.UUID) -> dict:
     the scope a doc_id alone would let anyone read another vault's
     document title/path/author/commit metadata.
     """
+    from app.repositories.document_repo import DocumentRepository
+    from app.repositories.native_revision_repo import NativeRevisionRepository
+    from app.services.document_counters import native_documents_are_authoritative
+    from app.services.native_document_service import NativeDocumentService
+
     pool = await get_pool()
+    native = native_documents_are_authoritative()
     async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT d.id, d.title, d.path, d.created_by, d.created_at, d.updated_at,
-                   d.current_commit, d.metadata, v.name as vault_name
-            FROM documents d
-            JOIN vaults v ON d.vault_id = v.id
-            WHERE d.id::text = $1 AND d.vault_id = $2
-            """,
-            doc_id, vault_id,
-        )
-        if not row:
+        vault = await conn.fetchval("SELECT name FROM vaults WHERE id = $1", vault_id)
+        if not vault:
             return err("Document not found", code=NOT_FOUND)
+        if native:
+            resource = await NativeRevisionRepository(pool).resolve_live_reference(
+                namespace_id=vault_id, surface="document", reference=doc_id, conn=conn,
+            )
+            row = None
+        else:
+            resource = None
+            row = await DocumentRepository(pool).find_by_ref_with_conn(conn, vault_id, doc_id)
 
-        uri = doc_uri(row["vault_name"], row["path"])
-        relations = await get_resource_relations(row["vault_name"], uri, vault_id=vault_id)
-
-        return {
-            "doc_id": str(row["id"]),
-            "title": row["title"],
-            "path": row["path"],
-            "vault": row["vault_name"],
-            "uri": uri,
+    # Resolve once to a stable identity. A delete/recreate at the path between
+    # these reads must not disclose the replacement document's provenance.
+    if native:
+        if resource is None:
+            return err("Document not found", code=NOT_FOUND)
+        try:
+            document = await NativeDocumentService(pool=pool).get_by_resource_id(vault, resource["resource_id"])
+        except NotFoundError:
+            return err("Document not found", code=NOT_FOUND)
+        result = {
+            "doc_id": str(resource["resource_id"]), "title": document.title,
+            "path": document.path, "vault": vault, "uri": document.uri,
+            "created_by": document.created_by,
+            "created_at": document.created_at.isoformat() if document.created_at else None,
+            "updated_at": document.updated_at.isoformat() if document.updated_at else None,
+            "current_commit": document.current_commit,
+        }
+    else:
+        if row is None:
+            return err("Document not found", code=NOT_FOUND)
+        result = {
+            "doc_id": str(row["id"]), "title": row["title"], "path": row["path"],
+            "vault": vault, "uri": doc_uri(vault, row["path"]),
             "created_by": row["created_by"],
             "created_at": row["created_at"].isoformat() if row["created_at"] else None,
             "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
             "current_commit": row["current_commit"],
-            "relations": relations,
         }
+    # The lookup connection is released before relation/name hydration.
+    result["relations"] = await get_resource_relations(vault, result["uri"], vault_id=vault_id)
+    return result
 
 
 # ── Batch name resolution ────────────────────────────────────
+#
+# A graph node and a relation row both name the resource at an endpoint, looked
+# up once per call in a batch of at most one query per resource type. Besides
+# the name, a resolved resource carries the fields a client needs to draw it
+# without a second request:
+#
+#   document    name, title  its title, as `_graph_document_rows` reads it from
+#                            the selected authority (the Native Head frontmatter
+#                            with the retained-row fill, or the catalog row)
+#               doc_type     `note` when none is stated
+#               tags, path
+#   table/file  name, title  a table's description (else its name), a file's name
+#
+# Every resolved resource may also carry ``updated_at``: when it last changed,
+# as UTC to the second (``YYYY-MM-DDTHH:MM:SSZ``), from the store that owns the
+# resource, and left out when that store has no time for it:
+#
+#   document  on a Native installation `native_resources.updated_at`, the moment
+#             the Head was published, which is what the Native document API
+#             serves as `updated_at`; otherwise `documents.updated_at`.
+#   table     `vault_tables.updated_at`: set at creation and by every schema
+#             change. Writing rows does not touch it.
+#   file      `vault_files.updated_at`: set when the upload is confirmed and by
+#             every later replacement or size / integrity-metadata update.
+#
+# A resource the vault does not hold gets its identifier as ``name`` (and, for a
+# document, as ``path``) and nothing a catalog would have told. A URI from
+# another vault gets no label at all.
+
+
+def _non_blank(value: object) -> str | None:
+    """``value`` as text when it says something; None for null, blank or a container."""
+    if value is None or isinstance(value, (dict, list, tuple, set)):
+        return None
+    text = str(value)
+    return text if text.strip() else None
+
+
+def _tag_list(value: object) -> list[str]:
+    """Tags as a list of non-blank strings (a lone string is one tag)."""
+    if isinstance(value, str):
+        items: list | tuple = [value]
+    elif isinstance(value, (list, tuple)):
+        items = value
+    else:
+        return []
+    return [tag for tag in map(_non_blank, items) if tag is not None]
+
+
+# What asyncpg decodes a timestamptz of `infinity` / `-infinity` as. Neither names
+# a moment, so neither dates anything.
+_PG_INFINITIES = (datetime.max, datetime.min)
+
+
+def _utc_stamp(value: object) -> str | None:
+    """A catalog time as ``YYYY-MM-DDTHH:MM:SSZ`` (UTC, to the second).
+
+    None when there is no usable time, so the label states none: absent means
+    unknown, never "long ago". Truncated rather than rounded, so a stamp is never
+    later than the change it dates. A naive value is read as UTC (a TIMESTAMPTZ
+    column never yields one; this only keeps a stray value from being read as
+    local time).
+    """
+    if not isinstance(value, datetime) or value.replace(tzinfo=None) in _PG_INFINITIES:
+        return None
+    try:
+        moment = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+        return moment.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    except (OverflowError, ValueError):
+        # An offset can push a value near either end of the range out of it.
+        return None
+
+
+def _doc_label(row: dict) -> dict:
+    """The label of a document from a :func:`_graph_document_rows` row.
+
+    ``name`` and ``title`` are the row's title; a document whose title is empty
+    gets neither, so each caller keeps the fallback it always used.
+    """
+    label: dict = {}
+    if row["title"]:
+        label["name"] = label["title"] = row["title"]
+    label["doc_type"] = _non_blank(row.get("doc_type")) or "note"
+    label["tags"] = _tag_list(row.get("tags"))
+    label["path"] = row["path"]
+    _stamp_label(label, row.get("updated_at"))
+    return label
+
+
+def _table_label(name: str, description: str | None, updated_at: object = None) -> dict:
+    shown = description or name
+    label = {"name": shown, "title": shown}
+    _stamp_label(label, updated_at)
+    return label
+
+
+def _file_label(file_id: str, name: str | None, updated_at: object = None) -> dict:
+    shown = name or file_id
+    label = {"name": shown, "title": shown}
+    _stamp_label(label, updated_at)
+    return label
+
+
+def _stamp_label(label: dict, updated_at: object) -> None:
+    """Add ``updated_at`` to a label when the catalog row had a time to give."""
+    stamp = _utc_stamp(updated_at)
+    if stamp is not None:
+        label["updated_at"] = stamp
+
 
 async def _batch_resolve_names(
     conn, uris: list[tuple[str, str]],
     *,
     vault_id: uuid.UUID,
     vault_name: str,
-) -> dict[str, str]:
-    """Resolve multiple URIs to display names in batch (3 queries max, not N).
+) -> dict[str, dict]:
+    """Resolve multiple URIs to display labels in batch (3 queries max, not N).
+
+    Returns ``{uri: label}``; see the block comment above for what a label
+    holds. A caller merges a label into a node or row that already has its own
+    fallback ``name``: a document whose title is empty brings no ``name``.
 
     Scoped to both ``vault_id`` and ``vault_name``. A URI from another vault is
     ignored rather than receiving an identifier fallback; callers must not be
@@ -1344,13 +1843,10 @@ async def _batch_resolve_names(
     if not uris:
         return {}
 
-    doc_uris: dict[str, str] = {}
-    table_uris: dict[str, str] = {}
-    file_uris: dict[str, str] = {}
-
-    doc_paths: list[str] = []
-    table_names: list[str] = []
-    file_ids: list[str] = []
+    # identifier -> every URI spelling that names it
+    doc_uris: dict[str, list[str]] = {}
+    table_uris: dict[str, list[str]] = {}
+    file_uris: dict[str, list[str]] = {}
 
     for uri, rtype in uris:
         parsed = parse_uri(uri)
@@ -1360,63 +1856,51 @@ async def _batch_resolve_names(
         if identifier is None:
             continue
         if rtype == "doc":
-            doc_paths.append(identifier)
-            doc_uris[identifier] = uri
+            doc_uris.setdefault(identifier, []).append(uri)
         elif rtype == "table":
-            table_names.append(identifier)
-            table_uris[identifier] = uri
+            table_uris.setdefault(identifier, []).append(uri)
         elif rtype == "file":
-            file_ids.append(identifier)
-            file_uris[identifier] = uri
+            file_uris.setdefault(identifier, []).append(uri)
 
-    names: dict[str, str] = {}
+    labels: dict[str, dict] = {}
 
-    if doc_paths:
-        rows = await conn.fetch(
-            "SELECT path, title FROM documents "
-            "WHERE path = ANY($1::text[]) AND vault_id = $2",
-            doc_paths, vault_id,
+    if doc_uris:
+        rows = await _graph_document_rows(
+            conn, vault_id, paths=list(doc_uris), include_archived=True, label_fields=True,
         )
-        for r in rows:
-            doc_uri_opt = doc_uris.get(r["path"])
-            if doc_uri_opt:
-                names[doc_uri_opt] = r["title"]
+        found = {r["path"]: _doc_label(r) for r in rows}
         # Fallback for unresolved (cross-vault or genuinely missing): use
         # the path/identifier so the visualization still renders something.
-        for path, uri in doc_uris.items():
-            if uri not in names:
-                names[uri] = path
+        for path, spellings in doc_uris.items():
+            for uri in spellings:
+                labels[uri] = found.get(path) or {"name": path, "path": path}
 
-    if table_names:
+    if table_uris:
         rows = await conn.fetch(
-            "SELECT name, description FROM vault_tables "
+            "SELECT name, description, updated_at FROM vault_tables "
             "WHERE name = ANY($1::text[]) AND vault_id = $2",
-            table_names, vault_id,
+            list(table_uris), vault_id,
         )
-        for r in rows:
-            tbl_uri_opt = table_uris.get(r["name"])
-            if tbl_uri_opt:
-                names[tbl_uri_opt] = r["description"] if r["description"] else r["name"]
-        for tname, uri in table_uris.items():
-            if uri not in names:
-                names[uri] = tname
+        tables = {
+            r["name"]: _table_label(r["name"], r["description"], r.get("updated_at")) for r in rows
+        }
+        for tname, spellings in table_uris.items():
+            for uri in spellings:
+                labels[uri] = tables.get(tname) or {"name": tname}
 
-    if file_ids:
+    if file_uris:
         rows = await conn.fetch(
-            "SELECT id::text, name FROM vault_files f "
+            "SELECT id::text, name, updated_at FROM vault_files f "
             "WHERE id::text = ANY($1::text[]) AND vault_id = $2 "
             "AND " + confirmed_file_predicate("f"),
-            file_ids, vault_id,
+            list(file_uris), vault_id,
         )
-        for r in rows:
-            file_uri_opt = file_uris.get(r["id"])
-            if file_uri_opt:
-                names[file_uri_opt] = r["name"]
-        for fid, uri in file_uris.items():
-            if uri not in names:
-                names[uri] = fid
+        files = {r["id"]: _file_label(r["id"], r["name"], r.get("updated_at")) for r in rows}
+        for fid, spellings in file_uris.items():
+            for uri in spellings:
+                labels[uri] = files.get(fid) or {"name": fid}
 
-    return names
+    return labels
 
 
 # ── Helpers ───────────────────────────────────────────────────
@@ -1713,39 +2197,80 @@ async def _bfs_collect(
     conn, vault_id: uuid.UUID, vault_name: str, start_uri: str,
     depth: int, limit: int,
     nodes: dict[str, dict], edges: list[dict],
-) -> None:
+    *, edge_type: str | None = None, direction: str | None = None,
+) -> bool:
     """BFS traversal from a starting resource URI, scoped to one vault.
 
     Edge ownership and both endpoint URI authorities must match the requested
     vault. A legacy cross-vault edge therefore contributes no node, row, or
     traversal seed.
+
+    ``edge_type`` ("strong" / "weak", ``None`` = every edge) is applied in the
+    edge fetch itself, to the outgoing and the incoming query alike, so the walk
+    never crosses an edge of the other strength: a neighbour reachable only
+    through one is not visited, and the ``limit`` node cap is spent on the
+    neighbours that qualify.
+
+    ``direction`` ("both" or ``None`` = every edge of a node; "outward" = its
+    outgoing edges plus the incoming ``derived_from`` and ``depends_on`` ones,
+    :data:`OUTWARD_INCOMING_RELATIONS`) narrows the *incoming* fetch the same
+    way, so a node that is only pointed at by other relations — a hub — is
+    never walked through and never spends the cap. Edges are emitted as the
+    walk follows them: with ``outward`` they are the outgoing edges and the
+    incoming ``derived_from`` / ``depends_on`` edges of the nodes it expanded,
+    and an edge it did not follow is absent even when both its ends were
+    visited.
+
+    Returns whether ``limit`` cut the walk short — True when a node that
+    qualified and lies within ``depth`` hops could not be added because the cap
+    was already spent. Reaching ``depth`` is not truncation, and neither is a
+    result that fits ``limit`` exactly.
     """
     queue = [start_uri]
     visited: set[str] = set()
+    truncated = False
     # Track emitted edges so an edge A→B doesn't appear twice when both
     # A and B are processed in the same BFS wave.
     emitted: set[tuple[str, str, str]] = set()
     prefix = vault_uri_prefix(vault_name)
     scoped = edge_scope_sql(vault_param=2, prefix_param=3)
+    strength = edge_strength_sql(edge_type)
+    if strength:
+        scoped = f"{scoped} AND {strength}"
+    # The direction narrows only the incoming fetch; an outgoing edge is
+    # followed in every mode. Built after the strength so a bad `direction`
+    # raises before the first query, like a bad `edge_type`.
+    scoped_incoming = scoped
+    inward = incoming_walk_sql(direction)
+    if inward:
+        scoped_incoming = f"{scoped} AND {inward}"
 
     for current_depth in range(depth + 1):
-        if not queue or len(nodes) >= limit:
+        if not queue:
             break
 
         next_queue: list[str] = []
 
-        unvisited = [u for u in queue if u not in visited]
+        # `dict.fromkeys` keeps discovery order and drops repeats: a node
+        # reached from two parents in one wave is queued once per parent.
+        unvisited = [u for u in dict.fromkeys(queue) if u not in visited]
         if not unvisited:
+            break
+        if len(nodes) >= limit:
+            # The cap is spent and these are still waiting to be added.
+            truncated = True
             break
 
         outgoing = await conn.fetch(
-            "SELECT source_uri, target_uri, target_type, relation_type, kind "
+            "SELECT source_uri, target_uri, target_type, relation_type, kind, "
+            f"{_STORED_EDGE_TYPE_COLUMN} "
             f"FROM edges WHERE source_uri = ANY($1::text[]) AND {scoped}",
             unvisited, vault_id, prefix,
         )
         incoming = await conn.fetch(
-            "SELECT source_uri, source_type, target_uri, relation_type, kind "
-            f"FROM edges WHERE target_uri = ANY($1::text[]) AND {scoped}",
+            "SELECT source_uri, source_type, target_uri, relation_type, kind, "
+            f"{_STORED_EDGE_TYPE_COLUMN} "
+            f"FROM edges WHERE target_uri = ANY($1::text[]) AND {scoped_incoming}",
             unvisited, vault_id, prefix,
         )
         outgoing = [
@@ -1768,8 +2293,9 @@ async def _bfs_collect(
             in_by_uri.setdefault(r["target_uri"], []).append(r)
 
         for uri in unvisited:
-            if uri in visited or len(nodes) >= limit:
-                continue
+            if len(nodes) >= limit:
+                truncated = True
+                break
             visited.add(uri)
 
             parsed = parse_uri(uri)
@@ -1797,6 +2323,7 @@ async def _bfs_collect(
                         "target": r["target_uri"],
                         "relation": r["relation_type"],
                         "kind": r["kind"],
+                        "edge_type": resolve_edge_type(r["kind"], r["stored_edge_type"]),
                     })
                 if r["target_uri"] not in visited:
                     next_queue.append(r["target_uri"])
@@ -1810,6 +2337,7 @@ async def _bfs_collect(
                         "target": uri,
                         "relation": r["relation_type"],
                         "kind": r["kind"],
+                        "edge_type": resolve_edge_type(r["kind"], r["stored_edge_type"]),
                     })
                 if r["source_uri"] not in visited:
                     next_queue.append(r["source_uri"])
@@ -1823,11 +2351,12 @@ async def _bfs_collect(
     edges[:] = [e for e in edges if e["source"] in nodes and e["target"] in nodes]
 
     uris_to_resolve = [(uri, n["resource_type"]) for uri, n in nodes.items()]
-    names = await _batch_resolve_names(
+    labels = await _batch_resolve_names(
         conn, uris_to_resolve, vault_id=vault_id, vault_name=vault_name,
     )
     for uri, node in nodes.items():
-        node["name"] = names.get(uri) or uri
+        node.update(labels.get(uri, {}))
+    return truncated
 
 
 # ── URI builder helpers for callers ──────────────────────────

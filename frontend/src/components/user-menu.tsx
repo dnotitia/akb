@@ -1,30 +1,29 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { useEffect, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
+  CircleHelp,
   LogOut,
   Settings as SettingsIcon,
+  ShieldCheck,
 } from "lucide-react";
-import { getMe, logoutOrdinarySession, type CurrentUser } from "@/lib/api";
+import { authSessionSnapshot, getMe, isCurrentAuthSession, logoutOrdinarySession, type CurrentUser } from "@/lib/api";
 import { useTheme, type Theme } from "@/hooks/use-theme";
 import { TooltipText } from "@/components/ui/tooltip-text";
 import { useSettingsDialog } from "@/contexts/settings-dialog-context";
+import { useResourceNavigation } from "@/contexts/resource-navigation-context";
+import { useCurrentUser, useAccessVerification } from "@/contexts/current-user-context";
+import { clearReadingSessions } from "@/lib/reading-session";
+import { HelpDialog } from "@/components/help-dialog";
+import { UserAvatar } from "@/components/user-avatar";
 
 const THEME_LABELS: Record<Theme, string> = {
   light: "Light",
   dark: "Dark",
   system: "System",
 };
-
-function initialsFor(label: string): string {
-  const words = label.trim().split(/\s+/).filter(Boolean);
-  if (words.length > 1) {
-    return `${Array.from(words[0])[0] ?? ""}${Array.from(words[words.length - 1])[0] ?? ""}`;
-  }
-  return Array.from(words[0] ?? "?").slice(0, 2).join("");
-}
 
 /**
  * Unified user menu — avatar trigger, dropdown with identity + account actions.
@@ -35,38 +34,45 @@ function initialsFor(label: string): string {
  */
 export function UserMenu({ initialUser }: { initialUser?: CurrentUser | null }) {
   const navigate = useNavigate();
+  const { completeSessionNavigation } = useResourceNavigation();
   const settings = useSettingsDialog();
   const settingsRequested = useRef(false);
+  const helpRequested = useRef(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const queryClient = useQueryClient();
   const { theme, setTheme } = useTheme();
-  const [user, setUser] = useState<CurrentUser | null>(initialUser ?? null);
+  const currentUser = useCurrentUser();
+  const verification = useAccessVerification();
+  const [fallbackUser, setFallbackUser] = useState<CurrentUser | null>(initialUser ?? null);
+  const user = currentUser ?? initialUser ?? fallbackUser;
   const [signOutError, setSignOutError] = useState("");
   const [signingOut, setSigningOut] = useState(false);
   const [open, setOpen] = useState(false);
 
   useEffect(() => {
-    if (initialUser) {
-      setUser(initialUser);
-      return;
-    }
+    if (currentUser || initialUser) return;
+    let cancelled = false;
+    const session = authSessionSnapshot();
     getMe()
-      .then(setUser)
-      .catch(() => setUser(null));
-  }, [initialUser]);
+      .then(value => { if (!cancelled && isCurrentAuthSession(session)) setFallbackUser(value); })
+      .catch(() => { if (!cancelled && isCurrentAuthSession(session)) setFallbackUser(null); });
+    return () => { cancelled = true; };
+  }, [initialUser, currentUser]);
 
   async function signOut() {
     setSignOutError("");
     setSigningOut(true);
     try {
       const result = await logoutOrdinarySession();
+      clearReadingSessions();
       queryClient.clear();
       if (result.mode === "sso") {
         window.location.assign(result.logout_url);
         return;
       }
       setOpen(false);
-      navigate(result.logout_url, { replace: true });
+      completeSessionNavigation(() => navigate(result.logout_url, { replace: true }));
     } catch (caught) {
       setSignOutError(caught instanceof Error ? caught.message : "Sign-out failed");
     } finally {
@@ -74,12 +80,13 @@ export function UserMenu({ initialUser }: { initialUser?: CurrentUser | null }) 
     }
   }
 
-  const label = user?.display_name || user?.username || "Account";
-  // Glyph casing is CSS-only (`uppercase` on the avatar), not a JS transform of
-  // the user-supplied display name (§8).
-  const initials = initialsFor(label);
+  const label = user?.display_name?.trim() || user?.username || "Account";
+  const identityLabel = user?.username
+    ? `${label} (@${user.username})${user.email ? `, ${user.email}` : ""}`
+    : label;
 
   return (
+    <>
     <DropdownMenu.Root
       // The account menu is a lightweight popover, not a modal task. Radix's
       // modal default locks document scrolling, removing the viewport scrollbar
@@ -93,24 +100,24 @@ export function UserMenu({ initialUser }: { initialUser?: CurrentUser | null }) 
       <DropdownMenu.Trigger
         ref={trigger}
         id="account-menu-trigger"
-        aria-label={`Account menu — ${label}`}
-        title={label}
+        aria-label={`Account menu — ${identityLabel}`}
+        title={identityLabel}
         className="group inline-flex h-9 min-w-9 shrink-0 cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] bg-transparent p-1 transition-token hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background data-[state=open]:bg-surface-selected sm:max-w-52 sm:pr-1.5"
       >
-        <span
-          className="inline-grid h-7 w-7 shrink-0 place-items-center rounded-full bg-surface-selected font-display text-xs font-semibold uppercase text-surface-selected-foreground"
-          aria-hidden
-        >
-          {initials}
-        </span>
-        <span className="hidden min-w-0 truncate text-sm font-medium normal-case text-foreground sm:block">
+        <UserAvatar user={verification.checking ? null : user} size="sm" />
+        <span data-slot="account-name" className="hidden min-w-0 truncate text-sm font-medium normal-case text-foreground sm:block">
           {label}
         </span>
-        <ChevronDown className="hidden h-3.5 w-3.5 shrink-0 text-foreground-muted transition-token group-data-[state=open]:rotate-180 sm:block" aria-hidden />
+        <ChevronDown data-slot="account-chevron" className="hidden h-3.5 w-3.5 shrink-0 text-foreground-muted transition-token group-data-[state=open]:rotate-180 sm:block" aria-hidden />
       </DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           onCloseAutoFocus={event => {
+            if (helpRequested.current) {
+              event.preventDefault(); helpRequested.current = false;
+              requestAnimationFrame(() => setHelpOpen(true));
+              return;
+            }
             if (!settingsRequested.current) return;
             event.preventDefault(); settingsRequested.current = false;
             requestAnimationFrame(() => settings ? settings.openSettings("profile", trigger.current) : navigate("/settings"));
@@ -122,16 +129,16 @@ export function UserMenu({ initialUser }: { initialUser?: CurrentUser | null }) 
           {/* Identity card: the compact header trigger expands into the full
               account context here, where there is enough room to read it. */}
           <div className="mb-1 flex items-center gap-3 border-b border-border px-3 py-3">
-            <span
-              className="inline-grid h-10 w-10 shrink-0 place-items-center rounded-[var(--radius-md)] border border-border-strong bg-surface-selected font-display text-xs font-bold uppercase text-surface-selected-foreground"
-              aria-hidden
-            >
-              {initials}
-            </span>
+            <UserAvatar user={verification.checking ? null : user} size="md" />
             <div className="min-w-0 flex-1">
               <TooltipText as="div" className="truncate text-sm font-semibold text-foreground">
                 {label}
               </TooltipText>
+              {user?.username && (
+                <TooltipText as="div" className="truncate text-xs text-foreground-muted">
+                  @{user.username}
+                </TooltipText>
+              )}
               {user?.email && (
                 <TooltipText as="div" className="truncate text-xs text-foreground-muted">
                   {user.email}
@@ -176,8 +183,19 @@ export function UserMenu({ initialUser }: { initialUser?: CurrentUser | null }) 
             <SettingsIcon className="h-4 w-4 text-foreground-muted" aria-hidden />
             <span>Settings</span>
           </DropdownMenu.Item>
+          {!verification.checking && user?.is_admin && <DropdownMenu.Item asChild>
+            <Link to="/admin" className="flex min-h-11 cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-3 py-2 text-sm text-foreground outline-none data-[highlighted]:bg-surface-hover">
+              <ShieldCheck className="h-4 w-4 text-foreground-muted" aria-hidden />
+              Product administration
+            </Link>
+          </DropdownMenu.Item>}
 
           <DropdownMenu.Separator className="h-px bg-border my-1" />
+
+          <DropdownMenu.Item onSelect={() => { helpRequested.current = true; }}
+            className="flex min-h-11 cursor-pointer items-center gap-2 rounded-[var(--radius-sm)] px-3 py-2 text-sm text-foreground outline-none data-[highlighted]:bg-surface-hover">
+            <CircleHelp className="h-4 w-4 text-foreground-muted" aria-hidden /><span>Help</span>
+          </DropdownMenu.Item>
 
           {signOutError && (
             <div className="px-3 py-2 text-xs text-destructive" role="alert">
@@ -199,5 +217,7 @@ export function UserMenu({ initialUser }: { initialUser?: CurrentUser | null }) 
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
+    <HelpDialog open={helpOpen} onOpenChange={setHelpOpen} returnFocusRef={trigger} />
+    </>
   );
 }

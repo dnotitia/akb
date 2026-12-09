@@ -4,7 +4,6 @@ import { ArrowRight, Database, Boxes, Eye, EyeOff, GitBranch } from "lucide-reac
 import {
   authLogin,
   authRegister,
-  clearLegacySsoSession,
   getAuthConfig,
   getMe,
   getToken,
@@ -49,7 +48,7 @@ export default function AuthPage() {
   // becomes a sentence. Unknown values fall through to the generic line rather
   // than being echoed, so the query string cannot put text on the screen.
   const lifecycleReason = new URLSearchParams(window.location.search).get("reason");
-  const lifecycleNotice = lifecycleReason === "sso-sessions-revoked" ? "Your AKB browser sessions have been signed out. Your identity provider session and personal access tokens remain active. You can sign in again with SSO; your account and Vault data are preserved." : lifecycleReason === "sessions-revoked" ? "Your local login sessions have been signed out. Personal access tokens remain active." : lifecycleReason === "account-deleted" ? "Your account deletion request completed." : lifecycleReason === "session-unverified" ? "Sign in again to verify your account. The previous action could not be confirmed." : null;
+  const lifecycleNotice = lifecycleReason === "password-changed" ? "Your password was changed. Local sign-ins, including the previous session, have ended. Sign in with your new password. Your personal access tokens are retained." : lifecycleReason === "sso-sessions-revoked" ? "Your AKB browser sessions have been signed out. Your identity provider session remains active. Your personal access tokens are retained. You can sign in again with SSO; your account and Vault data are preserved." : lifecycleReason === "sessions-revoked" ? "Your local login sessions have been signed out. Your personal access tokens are retained." : lifecycleReason === "account-deleted" ? "Your account deletion request completed." : lifecycleReason === "session-unverified" ? "Sign in again to verify your account. The previous action could not be confirmed." : null;
   const ssoError = new URLSearchParams(window.location.search).get("sso_error") ?? "";
   const [loading, setLoading] = useState(false);
   // Unknown until the versioned public policy is validated. No UI capability
@@ -60,16 +59,15 @@ export default function AuthPage() {
   const next = safeNext(new URLSearchParams(window.location.search).get("next"));
   const localAuthEnabled =
     authConfig?.available === true &&
-    (authConfig.auth_mode === "local" || authConfig.auth_mode === "hybrid") &&
+    authConfig.auth_mode === "local" &&
     authConfig.local_auth.enabled;
   const ssoConfigEnabled =
     authConfig?.available === true &&
-    (authConfig.auth_mode === "sso" || authConfig.auth_mode === "hybrid") &&
+    authConfig.auth_mode === "sso" &&
     authConfig.keycloak.enabled;
   const ssoProviders = ssoConfigEnabled ? authConfig.providers : [];
   const usableSsoProviders =
-    ssoConfigEnabled &&
-    (authConfig.schema_version === 1 || authConfig.keycloak.browser_session_ready)
+    ssoConfigEnabled && authConfig.keycloak.browser_session_ready
       ? ssoProviders.filter((provider) => provider.login_url !== null)
       : [];
 
@@ -147,15 +145,24 @@ export default function AuthPage() {
       focusField(FIELD_IDS[firstInvalid]);
       return;
     }
-    const username = (mode === "login" ? login.username : register.username).trim();
+    let username = (mode === "login" ? login.username : register.username).trim();
     const password = mode === "login" ? login.password : register.password;
     setLoading(true);
     try {
       if (mode === "register") {
-        const reg = await authRegister(username, register.email.trim(), password, register.displayName || undefined);
+        const displayName = register.displayName.trim();
+        const reg = await authRegister(
+          username,
+          register.email.trim(),
+          password,
+          displayName || undefined,
+        );
         if (reg.error) {
           setMessage({ kind: "error", text: reg.error });
           return;
+        }
+        if (typeof reg.username === "string" && reg.username) {
+          username = reg.username;
         }
       }
       const r = await authLogin(username, password);
@@ -176,7 +183,6 @@ export default function AuthPage() {
         return;
       }
       setToken(r.token);
-      clearLegacySsoSession();
       try {
         if ("PasswordCredential" in window) {
           const cred = new PasswordCredential({ id: username, password });
@@ -222,7 +228,7 @@ export default function AuthPage() {
             {[
               [Database, "knowledge", "Hybrid semantic + keyword search"],
               [Boxes, "memory", "Documents · tables · files in one vault"],
-              [GitBranch, "agent", "Git-versioned, MCP-native, multi-agent"],
+              [GitBranch, "agent", "Version history and connected agents"],
             ].map(([Icon, eyebrow, text], i) => (
               <li key={i} className="flex items-center gap-3">
                 <span className={cn("feature-tile", `feat-${eyebrow as string}`)} style={{ width: 34, height: 34 }}>
@@ -369,14 +375,23 @@ function confirmError(draft: RegisterDraft): string | undefined {
 
 function validateLogin(draft: LoginDraft): FieldErrors {
   return {
-    username: draft.username.trim() ? undefined : "Enter your username.",
+    username: draft.username.trim() ? undefined : "Enter your username or email.",
     password: draft.password ? undefined : "Enter your password.",
   };
 }
 
 function validateRegister(draft: RegisterDraft): FieldErrors {
+  const username = draft.username.trim();
+  const usernameLength = Array.from(username).length;
+  const validUsername = /^[\p{L}\p{N}](?:[\p{L}\p{N}._-]*[\p{L}\p{N}])?$/u;
   return {
-    username: draft.username.trim() ? undefined : "Enter a username.",
+    username: !username
+      ? "Enter a username."
+      : usernameLength < 3 || usernameLength > 32
+        ? "Use 3–32 characters."
+        : validUsername.test(username)
+          ? undefined
+          : "Use letters, numbers, periods, underscores, or hyphens; start and end with a letter or number.",
     email: !draft.email.trim()
       ? "Enter your email address."
       : /^[^\s@]+@[^\s@]+$/.test(draft.email.trim()) ? undefined : "Enter a valid email address.",
@@ -418,12 +433,30 @@ function AuthForm({ mode, focusId, onFocused, values, onChange, onBlurConfirm, f
     <form ref={formRef} onSubmit={onSubmit} noValidate className="space-y-4">
       {message?.kind === "info" && <Alert variant="info" id="auth-message">{message.text}</Alert>}
 
-      <Field label="Username" {...field("username")} autoComplete="username" name="username" autoFocus />
+      <Field
+        label={register ? "Username" : "Username or email"}
+        {...field("username")}
+        autoComplete="username"
+        name="username"
+        autoFocus
+        hint={
+          register
+            ? "Used to sign in and identify you when sharing Vaults. Use 3–32 letters, numbers, periods, underscores, or hyphens."
+            : undefined
+        }
+      />
 
       {register && (
         <>
           <Field label="Email" {...field("email")} type="email" autoComplete="email" name="email" />
-          <Field label="Display name" {...field("displayName")} autoComplete="name" name="display_name" optional />
+          <Field
+            label="Display name"
+            {...field("displayName")}
+            autoComplete="name"
+            name="display_name"
+            optional
+            hint="Shown to collaborators. It does not need to be unique and can be changed later."
+          />
         </>
       )}
 

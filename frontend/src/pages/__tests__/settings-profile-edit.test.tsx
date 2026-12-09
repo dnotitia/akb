@@ -1,14 +1,18 @@
 import { act, cleanup, render, screen, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
 import SettingsDialog from "../settings/settings-dialog";
 import * as api from "@/lib/api";
 import { ProfileSection } from "../settings/profile-section";
+import { CurrentUserProvider } from "@/contexts/current-user-context";
+import { ResourceNavigationProvider } from "@/contexts/resource-navigation-context";
+import { Profiler } from "react";
 
 // Mock the entire api module so the test doesn't touch network. Only
 // the call surface used by the Profile tab matters here; other tabs
 // (PATs, admin, memory) get harmless stubs.
-vi.mock("@/lib/api", () => ({
+vi.mock("@/lib/api", async importOriginal => ({
+  ...await importOriginal<typeof import("@/lib/api")>(),
   getMe: vi.fn(),
   getToken: vi.fn(() => "fake-jwt"),
   setToken: vi.fn(),
@@ -18,6 +22,10 @@ vi.mock("@/lib/api", () => ({
   adminListUsers: vi.fn().mockResolvedValue({ users: [] }),
   adminDeleteUser: vi.fn(),
   changePassword: vi.fn(),
+  authSessionSnapshot: vi.fn(() => ({ generation: 0, token: "fake-jwt" })),
+  isCurrentAuthSession: vi.fn(() => true),
+  clearCompletedAccountSession: vi.fn(() => false),
+  beginAccountLifecycle: vi.fn(() => vi.fn()),
   updateProfile: vi.fn(),
   getAuthConfig: vi.fn(),
 }));
@@ -45,7 +53,7 @@ const USER = {
 
 const LOCAL_AUTH_CONFIG = {
   available: true,
-  schema_version: 2,
+  schema_version: 3,
   auth_mode: "local",
   local_auth: { enabled: true },
   keycloak: {
@@ -54,11 +62,13 @@ const LOCAL_AUTH_CONFIG = {
   },
   providers: [],
   mcp_oauth: { enabled: false },
+  personal_access_tokens: { enabled: true },
+  mcp_endpoint_url: "https://akb.example.test/mcp/",
 };
 
 const SSO_AUTH_CONFIG = {
   available: true,
-  schema_version: 2,
+  schema_version: 3,
   auth_mode: "sso",
   local_auth: { enabled: false },
   keycloak: {
@@ -72,7 +82,14 @@ const SSO_AUTH_CONFIG = {
     login_url: null,
   }],
   mcp_oauth: { enabled: true },
+  personal_access_tokens: { enabled: true },
+  mcp_endpoint_url: "https://akb.example.test/mcp/",
 };
+
+function InternalNavigation() {
+  const navigate = useNavigate();
+  return <><button onClick={() => navigate("/vault")}>Navigate internally</button><output aria-label="Current route">{useLocation().pathname}</output></>;
+}
 
 describe("settings — profile edit", () => {
   beforeEach(() => {
@@ -88,6 +105,104 @@ describe("settings — profile edit", () => {
   });
 
   afterEach(() => cleanup());
+
+  it.each(["Display name", "Current password"])("publishes the %s dirty guard in the edited commit, before passive effects", label => {
+    const onDirtyChange = vi.fn();
+    const committed: boolean[] = [];
+    render(<Profiler id="profile-guard" onRender={() => {
+      // Profiler observes committed DOM after child layout effects and before
+      // passive effects. Do not inject a second event into an unfinished render.
+      const input = document.getElementById(label === "Display name" ? "profile-display-name" : "pw-current") as HTMLInputElement | null;
+      if (input?.value === "Immediate draft") committed.push(onDirtyChange.mock.lastCall?.[0] === true);
+    }}><ProfileSection user={USER} localPasswordEnabled localProfileEditingEnabled onUserUpdate={vi.fn()} onDirtyChange={onDirtyChange} /></Profiler>);
+    fireEvent.change(screen.getByLabelText(label), { target: { value: "Immediate draft" } });
+    expect(committed.length).toBeGreaterThan(0);
+    expect(committed.every(Boolean)).toBe(true);
+  });
+
+  it("publishes the busy guard in the saving commit, before passive effects", async () => {
+    let finish!: (value: Awaited<ReturnType<typeof api.updateProfile>>) => void;
+    vi.mocked(api.updateProfile).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const onBusyChange = vi.fn();
+    const committed: boolean[] = [];
+    render(<Profiler id="profile-busy-guard" onRender={() => {
+      if (document.querySelector('form[aria-busy="true"]')) committed.push(onBusyChange.mock.lastCall?.[0] === true);
+    }}><ProfileSection user={USER} localPasswordEnabled localProfileEditingEnabled onUserUpdate={vi.fn()} onBusyChange={onBusyChange} /></Profiler>);
+    fireEvent.change(screen.getByLabelText("Display name"), { target: { value: "Alice Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+    expect(committed.length).toBeGreaterThan(0);
+    expect(committed.every(Boolean)).toBe(true);
+    await act(async () => finish({ updated: true, username: USER.username, display_name: "Alice Renamed", email: USER.email }));
+  });
+
+  it("shows typed wrong-current-password feedback on that field without clearing any draft", async () => {
+    vi.mocked(api.changePassword).mockRejectedValue(Object.assign(new Error("Current password is incorrect"), { detail: { code: "current_password_incorrect" } }));
+    renderSettings();
+    await screen.findByLabelText("Current password");
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "wrong" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new-password" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "new-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    await screen.findByText("Current password is incorrect");
+    expect(screen.getByLabelText("Current password")).toHaveAttribute("aria-invalid", "true");
+    expect(screen.getByLabelText("Current password")).toHaveFocus();
+    expect(screen.getByLabelText("New password")).toHaveValue("new-password");
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "corrected" } });
+    expect(screen.getByLabelText("Current password")).not.toHaveAttribute("aria-invalid");
+    expect(screen.queryByText("Current password is incorrect")).not.toBeInTheDocument();
+  });
+
+  it("ends only the submitted login generation after a verified password change", async () => {
+    vi.mocked(api.changePassword).mockResolvedValue({ ok: true });
+    vi.mocked(api.clearCompletedAccountSession).mockReturnValueOnce(true);
+    const completed = vi.fn();
+    render(<ProfileSection user={USER} localPasswordEnabled localProfileEditingEnabled onUserUpdate={vi.fn()} onPasswordChanged={completed} />);
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new-password" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "new-password" } });
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    await waitFor(() => expect(completed).toHaveBeenCalledOnce());
+    expect(api.clearCompletedAccountSession).toHaveBeenCalledWith({ generation: 0, token: "fake-jwt" });
+    expect(screen.queryByText("Current session stays active")).not.toBeInTheDocument();
+  });
+
+  it("masks same-account profile/password drafts during proof and preserves them after refresh", async () => {
+    const view = (checking: boolean, revision: number) => <MemoryRouter><CurrentUserProvider user={{ ...USER, auth_method: "local", key_class: null }} checking={checking} revision={revision}><SettingsDialog onClose={vi.fn()} /></CurrentUserProvider></MemoryRouter>;
+    const { rerender } = render(view(false, 0));
+    const name = await screen.findByLabelText("Display name");
+    fireEvent.change(name, { target: { value: "Active draft" } });
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "private draft" } });
+    rerender(view(true, 0));
+    expect(name).not.toBeVisible();
+    expect(screen.getByLabelText("Current password")).not.toBeVisible();
+    rerender(view(false, 1));
+    await waitFor(() => expect(name).toBeVisible());
+    expect(name).toHaveValue("Active draft");
+    expect(screen.getByLabelText("Current password")).toHaveValue("private draft");
+  });
+
+  it("keeps a hidden write guarded until its success is accepted", async () => {
+    let resolve!: (value: Awaited<ReturnType<typeof api.updateProfile>>) => void;
+    vi.mocked(api.updateProfile).mockReturnValueOnce(new Promise(r => { resolve = r; }));
+    const close = vi.fn();
+    const view = (checking: boolean, revision: number) => <MemoryRouter initialEntries={["/search"]}><CurrentUserProvider user={{ ...USER, auth_method: "local", key_class: null }} checking={checking} revision={revision}><ResourceNavigationProvider><InternalNavigation /><SettingsDialog onClose={close} /></ResourceNavigationProvider></CurrentUserProvider></MemoryRouter>;
+    const { rerender } = render(view(false, 0));
+    fireEvent.change(await screen.findByLabelText("Display name"), { target: { value: "Submitted name" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save profile" }));
+    await waitFor(() => expect(api.updateProfile).toHaveBeenCalled());
+    rerender(view(true, 0));
+    fireEvent.click(screen.getByText("Navigate internally"));
+    expect(screen.getByLabelText("Current route")).toHaveTextContent("/search");
+    expect(close).not.toHaveBeenCalled();
+    vi.mocked(api.getMe).mockResolvedValue({ ...USER, display_name: "Submitted name", auth_method: "local", key_class: null });
+    await act(async () => resolve({ updated: true, username: USER.username, display_name: "Submitted name", email: USER.email }));
+    rerender(view(false, 1));
+    await waitFor(() => expect(screen.getByLabelText("Display name")).toBeVisible());
+    expect(screen.getByLabelText("Display name")).toHaveValue("Submitted name");
+    fireEvent.click(screen.getByText("Navigate internally"));
+    expect(screen.getByLabelText("Current route")).toHaveTextContent("/vault");
+    expect(screen.queryByRole("dialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+  });
 
   it("hydrates the form with the current user payload", async () => {
     renderSettings();
@@ -120,6 +235,34 @@ describe("settings — profile edit", () => {
     // surfaces a "nothing to save" notice), so it never submits.
     expect(screen.getByRole("button", { name: /save profile/i })).toBeDisabled();
     expect(api.updateProfile as any).not.toHaveBeenCalled();
+  });
+
+  it("does not mark formatting-only surrounding whitespace as unsaved", async () => {
+    const onDirtyChange = vi.fn();
+    render(<ProfileSection user={USER} localPasswordEnabled localProfileEditingEnabled onUserUpdate={vi.fn()} onDirtyChange={onDirtyChange} />);
+    const name = await screen.findByDisplayValue("Alice Original");
+
+    fireEvent.change(name, { target: { value: "  Alice Original  " } });
+
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+    expect(screen.getByRole("button", { name: /save profile/i })).toBeDisabled();
+    expect(api.updateProfile as any).not.toHaveBeenCalled();
+  });
+
+  it("does not mark legacy stored whitespace as an edit when settings opens", async () => {
+    const onDirtyChange = vi.fn();
+    const legacyUser = {
+      ...USER,
+      display_name: "  Alice Original  ",
+      email: "  alice@example.com  ",
+    };
+
+    render(<ProfileSection user={legacyUser} localPasswordEnabled localProfileEditingEnabled onUserUpdate={vi.fn()} onDirtyChange={onDirtyChange} />);
+
+    expect(await screen.findByDisplayValue("Alice Original")).toBeInTheDocument();
+    expect(screen.getByDisplayValue("alice@example.com")).toBeInTheDocument();
+    await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(false));
+    expect(screen.getByRole("button", { name: /save profile/i })).toBeDisabled();
   });
 
   it("sends only the changed fields and refreshes local state on success", async () => {
@@ -178,7 +321,7 @@ describe("settings — profile edit", () => {
     fireEvent.change(screen.getByLabelText("New password"), { target: { value: "newpassword" } });
     fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "newpassword" } });
     fireEvent.click(screen.getByRole("button", { name: "Change password" }));
-    await screen.findByText("Password changed");
+    await screen.findByText("Password changed. Sign in again with your new password.");
     expect(api.changePassword).toHaveBeenCalledWith("oldpassword", "newpassword");
     // The flash render does not guarantee the dirty-effect propagation has
     // settled (#553): wait for the final state instead of reading a
@@ -196,7 +339,7 @@ describe("settings — profile edit", () => {
       fireEvent.change(screen.getByLabelText(label), { target: { value: "password123" } });
     }
     fireEvent.click(screen.getByRole("button", { name: "Change password" }));
-    await screen.findByText("Password changed");
+    await screen.findByText("Password changed. Sign in again with your new password.");
     await waitFor(() => expect(onDirtyChange).toHaveBeenLastCalledWith(true));
   });
 
@@ -255,7 +398,7 @@ describe("settings — profile edit", () => {
   it("keeps the compact profile identity once and omits outer cards", () => {
     const { container } = render(<ProfileSection user={USER} localPasswordEnabled localProfileEditingEnabled onUserUpdate={vi.fn()} />);
     expect(screen.getAllByText("@alice")).toHaveLength(1);
-    expect(screen.getByRole("region", { name: "Public profile" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Profile" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Change password" })).toBeInTheDocument();
     expect(container.querySelector('[data-slot="panel"]')).toBeNull();
     expect(screen.getByLabelText("New password")).toHaveAccessibleDescription("Use at least 8 characters.");

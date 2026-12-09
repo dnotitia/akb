@@ -114,6 +114,7 @@ def _safe_remote_host(url: str) -> str:
 import frontmatter
 
 from app.db.postgres import get_pool
+from app.models.document_preconditions import validate_token, validate_update_preconditions
 from app.exceptions import (
     AKBError,
     ConflictError,
@@ -144,6 +145,7 @@ from app.repositories.vault_files_repo import DocumentAssetOwner
 from app.repositories.vault_external_git_repo import VaultExternalGitRepository
 from app.repositories.vault_repo import VaultRepository, lock_vault_for_child_write
 from app.services.git_service import GitService
+from app.services.access_service import checked_vault_id
 from app.services import asset_service
 from app.services import skill_policy
 from app.services.index_service import (
@@ -612,7 +614,11 @@ class DocumentService:
         *,
         allow_unavailable_asset_refs: bool = False,
         skill_internal: bool = False,
+        idempotency_actor: uuid.UUID | None = None,
     ) -> DocumentPutResponse:
+        if req.idempotency_key is not None:
+            from app.services.document_idempotency import DocumentIdempotencyUnsupportedError
+            raise DocumentIdempotencyUnsupportedError()
         if req.status not in DOC_STATUSES:
             raise ValidationError(
                 f"status must be one of {list(DOC_STATUSES)}, got {req.status!r}"
@@ -622,9 +628,7 @@ class DocumentService:
         )
         vault_repo, doc_repo, coll_repo = await self._repos()
 
-        vault_id = await vault_repo.get_id_by_name(req.vault)
-        if not vault_id:
-            raise NotFoundError("Vault", req.vault)
+        vault_id = checked_vault_id(req.vault, await vault_repo.get_id_by_name(req.vault))
 
         now = datetime.now(timezone.utc)
         # Generate the doc id up front so a collision can disambiguate the path
@@ -833,17 +837,14 @@ class DocumentService:
 
     # ── Get ───────────────────────────────────────────────────
 
-    async def get(self, vault: str, doc_ref: str) -> DocumentResponse:
+    async def _find_current_git_document(
+        self, vault: str, doc_ref: str,
+    ) -> tuple[DocumentRepository, dict | None]:
         vault_repo, doc_repo, _ = await self._repos()
+        vault_id = checked_vault_id(vault, await vault_repo.get_id_by_name(vault))
+        return doc_repo, await doc_repo.find_by_ref(vault_id, doc_ref)
 
-        vault_id = await vault_repo.get_id_by_name(vault)
-        if not vault_id:
-            raise NotFoundError("Vault", vault)
-
-        row = await doc_repo.find_by_ref(vault_id, doc_ref)
-        if not row:
-            raise NotFoundError("Document", doc_ref)
-
+    async def _read_git_body(self, vault: str, doc_ref: str, row: dict) -> str:
         # Read the body at the row's recorded commit, NOT the floating vault
         # HEAD. This GET assembles `content` (from git) and `current_commit`
         # (from the DB row) in two separate reads; reading the body at HEAD
@@ -855,10 +856,21 @@ class DocumentService:
         content = await asyncio.to_thread(
             self.git.read_file, vault, row["path"], row["current_commit"]
         )
-        body = ""
         if content is None:
             raise NotFoundError("Document", doc_ref)
         _, body = _parse_markdown(content)
+        return body
+
+    async def read_current_body(self, vault: str, doc_ref: str) -> str | None:
+        """Read the pinned body without backfilling its hash. None means no catalog row."""
+        _, row = await self._find_current_git_document(vault, doc_ref)
+        return await self._read_git_body(vault, doc_ref, row) if row else None
+
+    async def get(self, vault: str, doc_ref: str) -> DocumentResponse:
+        doc_repo, row = await self._find_current_git_document(vault, doc_ref)
+        if not row:
+            raise NotFoundError("Document", doc_ref)
+        body = await self._read_git_body(vault, doc_ref, row)
         content_hash, hash_algorithm = await self._ensure_document_hash(doc_repo, row, body)
 
         # Derive published state from the publications table, keyed on this
@@ -1031,16 +1043,22 @@ class DocumentService:
     async def update(
         self, vault: str, doc_ref: str, req: DocumentUpdateRequest,
         agent_id: str | None = None, *, skill_internal: bool = False,
+        idempotency_actor: uuid.UUID | None = None,
     ) -> DocumentPutResponse:
+        if req.idempotency_key is not None:
+            from app.services.document_idempotency import DocumentIdempotencyUnsupportedError
+            raise DocumentIdempotencyUnsupportedError()
+        validate_update_preconditions(
+            content=req.content, expected_commit=req.expected_commit,
+            expected_content_hash=req.expected_content_hash,
+        )
         if req.status is not None and req.status not in DOC_STATUSES:
             raise ValidationError(
                 f"status must be one of {list(DOC_STATUSES)}, got {req.status!r}"
             )
         vault_repo, doc_repo, _ = await self._repos()
 
-        vault_id = await vault_repo.get_id_by_name(vault)
-        if not vault_id:
-            raise NotFoundError("Vault", vault)
+        vault_id = checked_vault_id(vault, await vault_repo.get_id_by_name(vault))
 
         # Resolve once to learn the path, then acquire the lock and re-read.
         row = await doc_repo.find_by_ref(vault_id, doc_ref)
@@ -1062,7 +1080,7 @@ class DocumentService:
             # Optimistic concurrency: if caller pinned expected_commit, refuse
             # the write when the row has moved on. Caller should re-read and
             # retry against the new HEAD.
-            if req.expected_commit and row["current_commit"] != req.expected_commit:
+            if req.expected_commit is not None and row["current_commit"] != req.expected_commit:
                 raise ConflictError(
                     f"current_commit moved: expected {req.expected_commit}, "
                     f"actual {row['current_commit']}"
@@ -1116,7 +1134,7 @@ class DocumentService:
             fallback_metadata=_document_row_frontmatter(row),
         )
         current_hash, _ = await self._ensure_document_hash(doc_repo, row, current_body, conn=conn)
-        if req.expected_content_hash and req.expected_content_hash != current_hash:
+        if req.expected_content_hash is not None and req.expected_content_hash != current_hash:
             raise ConflictError(
                 f"content_hash moved: expected {req.expected_content_hash}, "
                 f"actual {current_hash}"
@@ -1147,6 +1165,7 @@ class DocumentService:
             current_fm["status"] = req.status
         if req.tags is not None:
             current_fm["tags"] = req.tags
+        # Legacy null/omission are no-ops; an explicit empty string clears.
         if req.domain is not None:
             current_fm["domain"] = req.domain
         if req.summary is not None:
@@ -1279,9 +1298,7 @@ class DocumentService:
         )
 
         vault_repo, doc_repo, coll_repo = await self._repos()
-        vault_id = await vault_repo.get_id_by_name(vault)
-        if not vault_id:
-            raise NotFoundError("Vault", vault)
+        vault_id = checked_vault_id(vault, await vault_repo.get_id_by_name(vault))
 
         if collection is None and slug is None:
             raise ValidationError("move requires at least one of collection or slug")
@@ -1541,6 +1558,7 @@ class DocumentService:
         Raises:
             EditError: If old_string is empty, not found, or not unique (and replace_all=False).
         """
+        validate_token(base_commit, name="base_commit")
         vault_repo, doc_repo, _ = await self._repos()
 
         vault_id = await vault_repo.get_id_by_name(vault)
@@ -1559,7 +1577,7 @@ class DocumentService:
             )
             if not row:
                 raise NotFoundError("Document", doc_ref)
-            if base_commit and row["current_commit"] != base_commit:
+            if base_commit is not None and row["current_commit"] != base_commit:
                 raise ConflictError(
                     f"current_commit moved: expected {base_commit}, "
                     f"actual {row['current_commit']}"
@@ -1828,6 +1846,9 @@ class DocumentService:
         include_hashes: bool = False,
         include_archived: bool = False,
         archive_scope: ArchiveScope | None = None,
+        page_size: int | None = None,
+        cursor: str | None = None,
+        name_query: str | None = None,
     ) -> BrowseResponse:
         """Unified vault browse.
 
@@ -1852,6 +1873,16 @@ class DocumentService:
         are the ones gated by depth.
         """
         from app.services.search_filters import resolve_archive_scope, status_matches
+
+        if page_size is not None or cursor is not None or name_query is not None or content_type in ("collections", "resources"):
+            from app.services.browse_pages import browse_page
+
+            return await browse_page(
+                self, await get_pool(), vault, native=False, collection=collection, depth=depth,
+                content_type=content_type, include_hashes=include_hashes,
+                include_archived=include_archived, archive_scope=archive_scope,
+                page_size=page_size if page_size is not None else 100, cursor=cursor, name_query=name_query,
+            )
 
         scope = resolve_archive_scope(archive_scope, include_archived)
         include_archived = scope != "unarchived"

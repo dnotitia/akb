@@ -24,11 +24,15 @@ Any agent client that speaks **MCP (Streamable HTTP or stdio)**:
   [`akb-mcp`](https://www.npmjs.com/package/akb-mcp) stdio proxy
 - Custom agents — direct HTTP `POST /mcp/` with a Bearer token
 
-The default flow uses a Personal Access Token. Deployments with the
-optional **MCP OAuth Resource Server** path turned on (via Keycloak as
-the AS — see [`docs/mcp-clients/web-connectors.md`](./docs/mcp-clients/web-connectors.md))
-also accept Claude Code's `mcp add --transport http` + `mcp login` flow
-end-to-end, without a PAT.
+The stdio proxy accepts an explicit Personal Access Token (PAT). On an
+OAuth-enabled installation, run `npx akb-mcp login --url <mcp-url>` once
+before starting the host with a URL-only configuration. One credential covers
+MCP and the proxy's local file tools. [Configure the stdio proxy](packages/akb-mcp-client/README.md).
+
+For direct HTTP OAuth, configure the client and authorization server.
+[Configure direct HTTP OAuth](docs/mcp-clients/web-connectors.md).
+
+Product administrators can view server-observed calls by user, PAT and tool. [MCP monitoring](docs/operations/mcp-monitoring.md)
 
 ## MCP protocol compatibility
 
@@ -36,12 +40,13 @@ AKB keeps one tool and authorization core behind two protocol adapters:
 
 | Surface | Modern | Legacy |
 |---|---|---|
-| Direct HTTP `/mcp/` | `2026-07-28` stateless `server/discover` and per-request `_meta` with `Mcp-Protocol-Version` / `Mcp-Method` (and `Mcp-Name` for named calls) | `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` initialize + `Mcp-Session-Id` lifecycle |
+| Direct HTTP `/mcp/` | `2026-07-28` stateless `server/discover` and per-request `_meta` with `Mcp-Protocol-Version` / `Mcp-Method` (and `Mcp-Name` for named calls) | `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` initialize, stateless requests (no `Mcp-Session-Id` lifecycle) |
 | `akb-mcp` stdio proxy | `2026-07-28` discovery and per-request metadata | `2025-06-18` initialize |
 
 The proxy answers either handshake locally and normalizes backend calls to the
-modern stateless contract when available. Legacy backend sessions are used
-only during a rolling upgrade when modern discovery is unavailable. A process
+modern stateless contract when available. For older backends without modern discovery, the proxy can fall back to
+legacy initialization and retain a session ID if that older server returns one.
+The current backend runs both adapters statelessly. A process
 cannot mix generations, and unsupported revisions or conflicting protocol
 evidence fail closed before a tool or local-file operation runs.
 
@@ -240,11 +245,16 @@ root. Walking up a URI to its parent collection is a pure string
 operation — paste the parent into `akb_browse(uri=...)` to list
 siblings without an extra lookup.
 
+For large Vaults, start with `akb_browse(uri=..., depth=0, page_size=100)`
+and follow `next_cursor` until `complete=true`, or drill into a Collection.
+See [bounded navigation and literal-search scope limits](docs/operations/large-vault-navigation.md)
+for paging, partial results and protective grep errors.
+
 ```yaml
 ---
 title: "Payment API v2 migration plan"
 type: plan              # note | report | decision | spec | plan | session | task | reference
-status: active          # draft | active | archived | superseded
+status: active          # draft | active | archived
 tags: [payments, api]
 domain: engineering
 summary: "REST → gRPC transition plan."
@@ -263,19 +273,58 @@ With the explicit Bare Git backend, a vault is stored as a git tree of
 identity is the path — the same model as Google Cloud's
 [Open Knowledge Format](https://github.com/GoogleCloudPlatform/knowledge-catalog)
 (OKF v0.1), which AKB independently arrived at before the spec existed.
-AKB-authored bundles satisfy all three OKF MUST rules. The Git-tree exporter
-below exports Bare Git vaults as a conformant OKF bundle (documents, plus tables/files as concept docs)
-and validates bundles. It is not a Native vault exporter:
+AKB-authored bundles satisfy all three OKF MUST rules. Server-side
+`akb_export({"vault": "<vault>", "format": "okf"})` and authenticated
+`GET /api/v1/vaults/{vault}/export?format=okf` support both PostgreSQL Native
+and Bare Git through the document service. Bundles contain documents plus
+tables/files represented as concept documents.
+
+The offline CLI below reads an existing Bare Git worktree; it does not read
+Native storage. Run it from `backend/`:
 
 ```bash
-python -m app.cli okf-export --from-git /data/vaults/_worktrees/<vault> \
+cd backend
+uv run python -m app.cli okf-export --from-git /data/vaults/_worktrees/<vault> \
     --vault <vault> --out ./okf-out/
-python -m app.cli okf-validate ./okf-out/
+uv run python -m app.cli okf-validate ./okf-out/
 ```
 
 OKF and AKB are complementary — OKF standardizes *how knowledge is written
 down*; AKB stores, versions, searches, governs, and serves it to agents. See
 [`okf/`](okf/) for the mapping and a sample bundle.
+
+## Guides
+
+Task-oriented guides for teams evaluating or adopting an agent knowledge layer:
+
+- [Sharing one agent memory across Claude Code, Cursor, and other MCP clients](docs/guides/shared-agent-memory-across-mcp-clients.md)
+- [Evaluating retrieval claims for an agent knowledge layer](docs/guides/evaluating-retrieval-claims.md)
+- [Keeping document structure in retrieval: heading-aware chunks and section reads](docs/guides/structure-aware-chunking-and-section-reads.md)
+- [Self-hosting AKB: license terms, seat counting, and checks before you commit](docs/guides/self-hosting-license-and-seats.md)
+- [Applying permissions at query time when agents search shared knowledge](docs/guides/query-time-permissions-for-agent-search.md)
+- [Keeping a record of what coding agents decided](docs/guides/recording-coding-agent-decisions.md)
+- [Keeping search current when documents and embedding models change](docs/guides/keeping-embeddings-current.md)
+- [Adding a knowledge layer to an existing agent stack](docs/guides/adding-a-knowledge-layer-to-an-existing-agent-stack.md)
+- [Adding a new department without rebuilding the setup](docs/guides/adding-a-new-department-without-a-rebuild.md)
+- [Exporting a vault to the Open Knowledge Format](docs/guides/exporting-a-vault-to-open-knowledge-format.md)
+- [Keeping model calls inside your network](docs/guides/keeping-model-calls-inside-your-network.md)
+- [Moving agent memory from one laptop to a team-wide store](docs/guides/moving-agent-memory-to-a-team-store.md)
+- [Moving Markdown notes into a searchable store](docs/guides/moving-markdown-notes-into-a-searchable-store.md)
+- [Why a vector store alone is a weak agent memory](docs/guides/why-a-vector-store-alone-is-a-weak-agent-memory.md)
+- [Choosing what to ingest into a knowledge base](docs/guides/choosing-what-to-ingest.md)
+- [Combining search, grep, relations and SQL for agent lookups](docs/guides/combining-search-grep-relations-and-sql.md)
+- [Connectors or your own ingestion](docs/guides/connectors-or-your-own-ingestion.md)
+- [Keeping ingested copies linked to their source](docs/guides/keeping-ingested-copies-linked-to-their-source.md)
+- [Reaching people in the tools they already use](docs/guides/reaching-people-in-the-tools-they-already-use.md)
+- [Running agent knowledge alongside a wiki](docs/guides/running-agent-knowledge-alongside-a-wiki.md)
+- [Separating teams and agents with vault permissions](docs/guides/separating-teams-and-agents-with-vault-permissions.md)
+- [Building curation on change events](docs/guides/building-curation-on-change-events.md)
+- [Citing the exact source behind an answer](docs/guides/citing-the-exact-source-behind-an-answer.md)
+- [Finding duplicate and outdated documents](docs/guides/finding-duplicate-and-outdated-documents.md)
+- [Reconciling conflicting names across systems](docs/guides/reconciling-conflicting-names-across-systems.md)
+- [Reviewing agent writes before they go live](docs/guides/reviewing-agent-writes-before-they-go-live.md)
+- [Rolling back a document to an earlier version](docs/guides/rolling-back-a-document-to-an-earlier-version.md)
+- [Running a shared vocabulary as living documents](docs/guides/running-a-shared-vocabulary-as-living-documents.md)
 
 ## Quick Start
 
@@ -465,6 +514,8 @@ names. Generate the key as 32 random bytes encoded with unpadded base64url and
 keep it stable across restarts. See the [Keycloak boundary](./docs/designs/keycloak-oidc/00-overview.md)
 for refresh, logout, and back-channel revocation details.
 
+### Local JWT migration and rotation
+
 Local login issues only the versioned `local-session-rs256-v2` profile:
 RS256 with an installation-owned RSA-3072 key, an RFC 7638 `kid`, exact
 deployment issuer/audience, `jti`, and a public-only JWKS at
@@ -473,9 +524,12 @@ deployment issuer/audience, `jti`, and a public-only JWKS at
 boundary: generate and persist the v2 keyset before rollout, set
 `jwt_algorithm: RS256`, and restart all backends together. Existing HS256 user
 sessions then receive 401 and must sign in again; PATs and service keys are not
-revoked. The old `jwt_secret` may be retained for one release only as migration
-input for short-lived internal HMAC capabilities, or renamed unchanged to
-`system_hmac_secret`; it is never accepted as human-session signing material.
+revoked. Internal HMAC capabilities use `system_hmac_secret`. An old
+`jwt_secret` key now fails startup. If `system_hmac_secret` is already set,
+delete `jwt_secret` and keep `system_hmac_secret` as it is; otherwise rename
+`jwt_secret` to `system_hmac_secret` with the value unchanged. Either way the
+secret in effect stays the same, so links and cursors signed with it keep
+working.
 
 For routine v2 key rotation, generate a new directory while retaining the
 current public JWKS, publish the new immutable Secret/config revision, and

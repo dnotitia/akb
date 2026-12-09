@@ -26,10 +26,8 @@ import asyncpg
 
 from app.services.role_authority import role_authority_transaction
 from app.db.postgres import get_pool
-from app.exceptions import AKBError, ConflictError, NotFoundError, ValidationError
-from app.models.vault_scope import current_token_uuid, current_vault_scope
+from app.exceptions import AKBError, ConflictError, NotFoundError, TransientDependencyError, ValidationError
 from app.repositories import table_data_repo, table_registry_repo
-from app.repositories import vault_write_policy_repo as write_policy_repo
 from app.repositories.document_repo import CollectionRepository
 from app.repositories.events_repo import emit_event
 from app.services.index_service import (
@@ -58,8 +56,6 @@ from app.util.errors import (
     UNDEFINED_COLUMN,
     UNDEFINED_TABLE,
     UNIQUE_VIOLATION,
-    VAULT_ARCHIVED,
-    VAULT_WRITE_MANAGED,
 )
 from app.util.text import fuzzy_hint
 
@@ -1173,7 +1169,12 @@ from app.util.text import normalize_collection_path as _normalize_collection_pat
 _TABLE_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
-async def list_tables(vault_id: uuid.UUID) -> list[dict]:
+async def list_tables(vault_id: uuid.UUID, *, include_row_counts: bool = True) -> list[dict]:
+    """Return the catalog, optionally avoiding a full scan of every table.
+
+    Counts stay exact and enabled by default. Schema-only consumers opt out;
+    an omitted row_count means unmeasured, never zero or a planner estimate.
+    """
     pool = await get_pool()
     async with pool.acquire() as conn:
         vault = await conn.fetchrow("SELECT name FROM vaults WHERE id = $1", vault_id)
@@ -1185,7 +1186,6 @@ async def list_tables(vault_id: uuid.UUID) -> list[dict]:
         results: list[dict] = []
         for r in rows:
             pg_name = table_data_repo.pg_table_name(vault["name"], r["name"])
-            count = await table_data_repo.count_rows(conn, pg_name)
             results.append({
                 "kind": "table",
                 "uri": table_uri(vault["name"], r["name"], collection=r["collection"]),
@@ -1200,7 +1200,8 @@ async def list_tables(vault_id: uuid.UUID) -> list[dict]:
                 "columns": table_registry_repo.parse_columns(r["columns"]),
                 "unique_keys": table_registry_repo.parse_json_list(r.get("unique_keys")),
                 "indexes": table_registry_repo.parse_json_list(r.get("indexes")),
-                "row_count": count,
+                **({"row_count": await table_data_repo.count_rows(conn, pg_name)}
+                   if include_row_counts else {}),
                 "created_at": r["created_at"].isoformat(),
             })
     return results
@@ -1920,6 +1921,7 @@ async def execute_sql(
     sql: str,
     params: list[Any] | None = None,
     is_admin: bool = False,
+    read_only: bool = False,
 ) -> dict:
     """Execute raw SQL scoped to vault tables.
 
@@ -1933,9 +1935,10 @@ async def execute_sql(
       - Single vault: 'pipeline' → 'vt_sales__pipeline'
       - Cross-vault: 'sales__pipeline' → 'vt_sales__pipeline'
 
-    System admins (``users.is_admin = TRUE``) bypass the per-user PG
+    Human system admins (``users.is_admin = TRUE``) bypass the per-user PG
     role and run as the backend service role — matching the existing
-    system-admin trust model. For everyone else, PG is the authority.
+    human system-admin trust model. For service accounts and other users, PG
+    is the authority.
     """
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -1979,70 +1982,6 @@ async def execute_sql(
                 "request.jwt.claims is reserved for service-key claim injection.",
                 code=METHOD_NOT_ALLOWED,
             )
-        # Archived vaults are READ-ONLY. PG ACL has no archive concept
-        # (write grants are intentionally preserved so unarchive is
-        # instant), so the write block lives here: a non-read statement
-        # (anything but SELECT/WITH) against ANY archived referenced
-        # vault is refused before it touches PG.
-        if not upper.startswith(("SELECT", "WITH")):
-            archived = await conn.fetch(
-                "SELECT name FROM vaults WHERE name = ANY($1::text[]) "
-                "AND status = 'archived'",
-                vault_names,
-            )
-            if archived:
-                names = ", ".join(sorted(r["name"] for r in archived))
-                return err(
-                    f"Vault '{names}' is archived (read-only); writes via "
-                    f"akb_sql are not allowed. Unarchive the vault first.",
-                    code=VAULT_ARCHIVED,
-                )
-
-            # Vault write-policy dual enforcement (P0 S3): mirrors the
-            # archived-vault block just above. `access_service.
-            # check_vault_access`'s own write-policy guard never fires for
-            # akb_sql — the REST route (tables.py) only ever asks it for
-            # required_role="reader" per referenced vault (read access;
-            # akb_sql's own DML-vs-DDL gate lives here, not there) — so a
-            # MARKED vault has to be re-checked directly against the SQL
-            # about to run. Same allow-conditions as that guard: a granted
-            # token passes, an *unscoped* system admin bypasses (+ the same
-            # loud audit event), everyone else is blocked before the
-            # statement ever reaches PG. `is_admin` is the caller-supplied
-            # flag (already sourced from `users.is_admin` by the REST
-            # route) — reused as-is rather than re-queried, unlike the
-            # access_service guard which has no such flag in scope yet.
-            for vrow in await conn.fetch(
-                "SELECT id, name FROM vaults WHERE name = ANY($1::text[])",
-                vault_names,
-            ):
-                policy = await write_policy_repo.get_policy(vrow["id"], conn=conn)
-                if policy is None:
-                    continue
-                token_id = current_token_uuid()
-                if token_id is not None and await write_policy_repo.is_granted(
-                    vrow["id"], token_id, conn=conn,
-                ):
-                    continue
-                if is_admin and current_vault_scope.get() is None:
-                    # A3: bypass, but LOUDLY — same event as the guard.
-                    await emit_event(
-                        conn, "vault.write_policy_admin_bypass",
-                        vault_id=vrow["id"],
-                        actor_id=user_id,
-                        payload={
-                            "managed_by": policy["managed_by"],
-                            "required_role": "writer",
-                            "vault": vrow["name"],
-                        },
-                    )
-                    continue
-                return err(
-                    f"Vault '{vrow['name']}' is write-managed by "
-                    f"{policy['managed_by']}; writes require a granted "
-                    f"service token",
-                    code=VAULT_WRITE_MANAGED,
-                )
 
     try:
         return await get_user_sql_executor().execute(
@@ -2052,6 +1991,8 @@ async def execute_sql(
             params=params,
             is_admin=is_admin,
             vault_names=vault_names,
+            read_only=read_only,
+            enforce_vault_write_policy=True,
         )
     except PermissionDeniedError as e:
         # PG ACL denied — the boundary working as designed. Surface
@@ -2074,6 +2015,10 @@ async def execute_sql(
             code=UNIQUE_VIOLATION,
             pg_sqlstate=e.pg_sqlstate,
         )
+    except (NotFoundError, TransientDependencyError):
+        # Preserve a Vault disappearing after name resolution and dependency
+        # failures without acquiring another connection for SQL hints.
+        raise
     except Exception as e:  # noqa: BLE001 — fall through to enrichment
         msg = str(e)
         # Try to enrich column/table-not-exist errors with fuzzy-match

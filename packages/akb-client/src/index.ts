@@ -38,7 +38,9 @@ export type {
   AkbDocumentHistoryEnvelope,
   AkbDocumentHistoryEntry,
   AkbDrillDownEnvelope,
+  AkbEdgeType,
   AkbGrepEnvelope,
+  AkbGraphDirection,
   AkbGraphEdge,
   AkbGraphEnvelope,
   AkbGraphHealthEnvelope,
@@ -358,9 +360,16 @@ export interface AkbDocumentBrowseOptions extends AkbDocumentVaultOptions {
   depth?: number;
   includeHashes?: boolean;
   includeArchived?: boolean;
+  archiveScope?: "unarchived" | "archived" | "all";
+  contentType?: "all" | "collections" | "documents" | "tables" | "files";
+  /** Opt into bounded identity pages; follow the returned next_cursor. */
+  pageSize?: number;
+  cursor?: string;
 }
 
 export interface AkbDocumentPutInput extends AkbDocumentVaultOptions {
+  /** Native only. Keep this UUID and the complete request for a retry. */
+  idempotencyKey?: string | null;
   collection: string;
   title: string;
   content: string;
@@ -374,8 +383,9 @@ export interface AkbDocumentPutInput extends AkbDocumentVaultOptions {
   slug?: string | null;
 }
 
-export interface AkbDocumentUpdateInput {
-  content?: string | null;
+interface AkbDocumentUpdateFields {
+  /** Native only. Reuse with the unchanged request and original-read tokens. */
+  idempotencyKey?: string | null;
   title?: string | null;
   type?: string | null;
   status?: AkbDocumentStatus | null;
@@ -388,6 +398,18 @@ export interface AkbDocumentUpdateInput {
   expectedCommit?: string | null;
   expectedContentHash?: string | null;
 }
+
+/** Whole-body replacements require a condition from the original read.
+ * A hash protects body equality only; use a revision for metadata context.
+ * Never fetch a newer token just to submit a body derived from an older read.
+ */
+export type AkbDocumentUpdateInput = AkbDocumentUpdateFields & (
+  | { content?: null }
+  | ({ content: string } & (
+      | { expectedCommit: string }
+      | { expectedContentHash: string }
+    ))
+);
 
 export interface AkbStorageVaultOptions {
   vault?: string | null;
@@ -461,6 +483,22 @@ export interface AkbSearchFacade extends AkbNamespaceStub {
 export interface AkbGraphNeighborsOptions {
   hops?: 1 | 2 | 3 | 4 | 5;
   limit?: number;
+  /**
+   * Follow, and return, only edges of this strength — in the directions
+   * `direction` allows, so `limit` is spent on matching neighbours. Omit for
+   * every edge. A server that predates the option ignores it; such a response
+   * has no `truncated`.
+   */
+  edgeType?: import("./core/schema.gen.js").AkbEdgeType;
+  /**
+   * Which edges of a reached node the walk takes. `"both"` (the default) takes
+   * every edge touching it; `"outward"` takes its outgoing edges plus incoming
+   * `derived_from` edges (what was derived from it) and incoming `depends_on`
+   * edges (what depends on it), so the walk stops at shared context instead of
+   * fanning out through hubs. Composes with `edgeType`. A server that predates
+   * the option ignores it and walks both ways.
+   */
+  direction?: import("./core/schema.gen.js").AkbGraphDirection;
 }
 
 export interface AkbGraphOverviewOptions {
@@ -482,6 +520,13 @@ export interface AkbGraphLinkInput {
   target: string;
   relation: import("./core/schema.gen.js").AkbWritableRelationType;
   metadata?: Record<string, AkbJsonValue>;
+  /**
+   * Connection strength. Name it to set it, up or down. Leave it out to say
+   * nothing about it: a new link is "strong", and linking an edge that already
+   * exists keeps the strength it has. A server that predates the option ignores
+   * it, and its result has no `edge_type`.
+   */
+  edge_type?: import("./core/schema.gen.js").AkbEdgeType;
 }
 
 export interface AkbGraphUnlinkInput {
@@ -1091,6 +1136,8 @@ function makeGraphFacade(
       const params = new URLSearchParams({ uri });
       appendOptional(params, "hops", options.hops);
       appendOptional(params, "limit", options.limit);
+      appendOptional(params, "edge_type", options.edgeType);
+      appendOptional(params, "direction", options.direction);
       return request<import("./core/schema.gen.js").AkbGraphNeighborsEnvelope>(`/graph?${params}`);
     },
     overview(options: AkbGraphOverviewOptions = {}) {
@@ -1118,6 +1165,7 @@ function makeGraphFacade(
         target: input.target,
         relation: input.relation,
         ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+        ...(input.edge_type === undefined ? {} : { edge_type: input.edge_type }),
       };
       return request<import("./core/schema.gen.js").AkbRelationLinkEnvelope>("/relations", {
         method: "POST",
@@ -1294,6 +1342,10 @@ function makeDocsFacade(
       appendOptional(params, "depth", options.depth);
       appendOptional(params, "include_hashes", options.includeHashes);
       appendOptional(params, "include_archived", options.includeArchived);
+      appendOptional(params, "archive_scope", options.archiveScope);
+      appendOptional(params, "content_type", options.contentType);
+      appendOptional(params, "page_size", options.pageSize);
+      appendOptional(params, "cursor", options.cursor);
       const query = params.size > 0 ? `?${params}` : "";
       return request<import("./core/schema.gen.js").AkbDocumentEnvelope>(
         `/browse/${encodePathSegment(vault)}${query}`,
@@ -1685,6 +1737,7 @@ function documentPutPayload(
 ): Record<string, unknown> {
   const vault = resolveDocumentVault(input.vault ?? defaultVault);
   return omitUndefined({
+    idempotency_key: input.idempotencyKey,
     vault,
     collection: input.collection,
     title: input.title,
@@ -1702,6 +1755,7 @@ function documentPutPayload(
 
 function documentUpdatePayload(input: AkbDocumentUpdateInput): Record<string, unknown> {
   return omitUndefined({
+    idempotency_key: input.idempotencyKey,
     content: input.content,
     title: input.title,
     type: input.type,

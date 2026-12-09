@@ -19,7 +19,8 @@ const PAGE_IDENTITY: Record<string, [string, LucideIcon]> = {
   TablePage: ["Table", Table2],
   FilePage: ["File", File],
   GraphPage: ["Graph", GitGraph],
-  PublicationsPage: ["Public links", Share2],
+  PublicationsPage: ["Publications", Share2],
+  PublicLinksPage: ["Publications", Share2],
   VaultMembersPage: ["Members", Users],
   VaultSettingsPage: ["Settings", Settings],
   VaultActivityPage: ["Activity", GitCommitHorizontal],
@@ -27,7 +28,7 @@ const PAGE_IDENTITY: Record<string, [string, LucideIcon]> = {
 };
 
 /** Location chrome, not a second page heading or a resource filename. */
-export function AppPageLocation({ isAdmin = false, mobile = false }: { isAdmin?: boolean; mobile?: boolean }) {
+export function AppPageLocation({ isAdmin = false, mobile = false, parentBack = false }: { isAdmin?: boolean; mobile?: boolean; parentBack?: boolean }) {
   const { pathname, search } = useLocation();
   const resource = useResourceLocation();
   const match = matchRoutes([...appRouteContract], pathname)?.at(-1);
@@ -40,9 +41,10 @@ export function AppPageLocation({ isAdmin = false, mobile = false }: { isAdmin?:
   </div>;
   if (vault) {
     const isResource = ["DocumentPage", "FilePage", "TablePage"].includes(match?.route.component ?? "");
+    const backToVault = ["GraphPage", "PublicationsPage", "VaultMembersPage", "VaultSettingsPage"].includes(match?.route.component ?? "");
     return <div data-slot="app-page-location" className={className}>
-      <VaultBreadcrumb vault={vault} title={label} className="flex-1"
-        icon={isResource ? Icon : undefined} kind={isResource ? label : undefined} />
+      <VaultBreadcrumb vault={vault} title={match?.route.component === "VaultPage" ? undefined : label} className="flex-1"
+        icon={isResource ? Icon : undefined} kind={isResource ? label : undefined} backToVault={backToVault} parentBackPresent={parentBack} />
     </div>;
   }
 

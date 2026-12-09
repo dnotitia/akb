@@ -1,10 +1,10 @@
 """Authenticated MCP Streamable HTTP application.
 
 The MCP SDK owns the protocol transport and its two protocol eras.  This
-module owns only the AKB authentication boundary and the small adapter that
-lets the SDK bind stateful legacy sessions to the authenticated AKB principal.
-Modern 2026-07-28 requests are handled as stateless exchanges by the SDK;
-legacy initialize/session requests retain the SDK's stateful transport.
+module owns the AKB authentication boundary and compatibility adapter.
+Both modern 2026-07-28 requests and legacy initialize requests use stateless
+transport: legacy negotiation remains supported without issuing a session ID
+or retaining replica-local session state.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from mcp_types import HEADER_MISMATCH, INVALID_REQUEST, UNSUPPORTED_PROTOCOL_VER
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 
 from app.config import settings
+from app.services.tool_resource_policy import ADMITTED_SCOPES
 from app.api.bounded_body import read_bounded_body
 from app.exceptions import AKBError
 from app.services.auth_service import (
@@ -44,11 +45,7 @@ def _www_authenticate_header() -> str:
 
     base = 'Bearer realm="akb-mcp"'
     if settings.mcp_oauth_enabled and settings.public_base_url:
-        meta_url = (
-            f"{settings.public_base_url.rstrip('/')}"
-            "/.well-known/oauth-protected-resource"
-        )
-        return f'{base}, resource_metadata="{meta_url}"'
+        return f'{base}, resource_metadata="{settings.mcp_oauth_metadata_url}"'
     return base
 
 
@@ -133,20 +130,27 @@ async def _protocol_error(
     )(scope, receive, send)
 
 
-def _replay_body(body: bytes) -> Receive:
-    """Give the SDK the one body already consumed by the protocol router."""
+def _replay_body(body: bytes, client_receive: Receive) -> Receive:
+    """Give the SDK the one body already consumed by the protocol router.
+
+    Every later read goes to the client's own connection. This used to answer
+    ``http.disconnect`` instead, on the assumption that no transport reads
+    again after the body. One does: the SDK serves ``subscriptions/listen`` on
+    its streaming branch even in JSON-response mode, and that branch watches
+    receive for the client leaving. An invented disconnect made it cancel the
+    request before answering, so the ASGI server sent a bare 500. A connected
+    client's receive blocks until something happens, and only a client that
+    has really gone reports a disconnect; the replay must not decide that.
+    """
 
     delivered = False
 
-    async def receive() -> dict:
+    async def receive() -> Message:
         nonlocal delivered
         if not delivered:
             delivered = True
             return {"type": "http.request", "body": body, "more_body": False}
-        # The SDK's JSON-response path does not need another frame. Returning
-        # disconnect is safe if a transport asks after consuming the body and
-        # prevents an accidental wait on a caller-owned receive channel.
-        return {"type": "http.disconnect"}
+        return await client_receive()
 
     return receive
 
@@ -261,6 +265,15 @@ class MCPApp:
                 {"error": "Invalid or expired token"},
                 status_code=401,
                 headers={"WWW-Authenticate": www_auth},
+            )
+            await response(scope, receive, send)
+            return
+
+        if user.oauth_scopes is not None and ADMITTED_SCOPES.isdisjoint(user.oauth_scopes):
+            response = JSONResponse(
+                {"error": "OAuth token requires at least one AKB scope", "code": "insufficient_scope"},
+                status_code=403,
+                headers={"WWW-Authenticate": 'Bearer error="insufficient_scope"'},
             )
             await response(scope, receive, send)
             return
@@ -397,7 +410,7 @@ class MCPApp:
             # from this request's own Authorization header rather than from
             # whichever replica happened to serve `initialize`.
 
-            routed_receive = _replay_body(body)
+            routed_receive = _replay_body(body, receive)
 
         manager_send = send
         if (

@@ -17,9 +17,9 @@ export interface AppRouteDefinition {
  */
 export const appRouteContract = [
   { path: "/admin", component: "AdminPage", boundary: "admin" },
+  { path: "/admin/mcp-monitoring", component: "McpMonitoringPage", boundary: "admin" },
   { path: "/auth", component: "AuthPage", boundary: "auth" },
   { path: "/auth/forgot", component: "AuthForgotPage", boundary: "auth" },
-  { path: "/auth/callback", component: "AuthCallbackPage", boundary: "auth" },
   { path: "/p/:slug", component: "PublicationPage", boundary: "public" },
   { path: "/", component: "HomePage", boundary: "app-layout" },
   { path: "/vault/new", component: "VaultNewPage", boundary: "app-layout" },
@@ -37,6 +37,7 @@ export const appRouteContract = [
   { path: "/vault/:name/search", component: "SearchPage", boundary: "vault-shell" },
   { path: "/vault/:name/skill", component: "SkillRedirect", boundary: "vault-shell" },
   { path: "/search", component: "SearchPage", boundary: "app-layout" },
+  { path: "/publications", component: "PublicLinksPage", boundary: "app-layout" },
   { path: "/settings", component: "SettingsPage", boundary: "app-layout" },
   { path: "/notifications", component: "NotificationsPage", boundary: "app-layout" },
   { path: "*", component: "NotFoundPage", boundary: "app-layout" },

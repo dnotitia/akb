@@ -7,27 +7,22 @@ import uuid
 import asyncpg
 import pytest
 
-pytestmark = pytest.mark.asyncio
+from tests.helpers.pg_database import (
+    temporary_database,
+)
+
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _DSN = os.environ.get("AKB_TEST_DSN", "postgresql://akb:akb@localhost:15432/akb")
 
 
-async def _can_connect() -> bool:
-    try:
-        conn = await asyncpg.connect(_DSN)
-        await conn.close()
-        return True
-    except Exception:
-        return False
-
-
 @pytest.fixture
-async def pool():
-    if not await _can_connect():
-        pytest.skip("Postgres unreachable at AKB_TEST_DSN")
-    pool = await asyncpg.create_pool(_DSN, min_size=1, max_size=2)
-    yield pool
-    await pool.close()
+async def pool(application_schema_template):
+    async with (
+        temporary_database(_DSN, "akb_auth_change_password_", template=application_schema_template) as database,
+        asyncpg.create_pool(database.dsn, min_size=1, max_size=2) as pool,
+    ):
+        yield pool
 
 
 @pytest.fixture(autouse=True)
@@ -68,11 +63,13 @@ async def test_change_password_success(pool, user):
 
 
 async def test_change_password_wrong_current_raises(user):
-    from app.exceptions import AuthenticationError
+    from app.exceptions import AKBError
     from app.services.auth_service import change_password
     uid, _ = user
-    with pytest.raises(AuthenticationError):
+    with pytest.raises(AKBError) as caught:
         await change_password(str(uid), "WRONG-current", "new-secret-67")
+    assert caught.value.status_code == 400
+    assert caught.value.code == "current_password_incorrect"
 
 
 async def test_change_password_too_short_raises(user):

@@ -12,7 +12,6 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.deps import get_current_user
-from app.db.postgres import get_pool
 from app.services.access_service import check_vault_access
 from app.services.auth_service import AuthenticatedUser
 from app.models.knowledge import (
@@ -27,6 +26,8 @@ from app.models.knowledge import (
     RelationUnlinkResponse,
 )
 from app.services.kg_service import (
+    EdgeType,
+    GraphDirection,
     LinkRelationType as RelationType,
     get_resource_relations,
     get_graph,
@@ -74,7 +75,8 @@ def _parse_resource_uri(uri: str, expected_type: str | None = None) -> tuple[str
 # surfaces must accept and reject identically. `RelationType` is the
 # single-source `LinkRelationType` from kg_service (which the MCP
 # akb_link tool schema also derives from), so a relation one surface
-# rejects can never sneak in through the other.
+# rejects can never sneak in through the other. `edge_type` follows the same
+# rule: `EdgeType` is defined once in kg_service and both surfaces take it.
 
 
 # kg_service.link_resources returns an err()-envelope dict instead of
@@ -166,7 +168,7 @@ async def create_relation(
     await check_vault_access(user.user_id, vault, required_role="writer")
     result = await link_resources(
         vault, req.source, req.target, req.relation,
-        created_by=user.username, metadata=req.metadata,
+        created_by=user.username, metadata=req.metadata, edge_type=req.edge_type,
     )
     return {**_bridge_service_error(result), "kind": "relation_link"}
 
@@ -218,6 +220,26 @@ async def vault_graph(
         ),
     ),
     limit: int = Query(50, ge=1, le=200),
+    edge_type: EdgeType | None = Query(
+        None,
+        description=(
+            "Neighbourhood walk only (needs `uri`): follow and return only edges of "
+            "this strength, in the directions `direction` allows, so `limit` is spent on "
+            "matching neighbours. Omit for every edge. The vault overview is not "
+            "strength-aware; `edge_type` without `uri` is refused with 400."
+        ),
+    ),
+    direction: GraphDirection | None = Query(
+        None,
+        description=(
+            "Neighbourhood walk only: `both` (default) follows every edge of a reached node; "
+            "`outward` follows its outgoing edges plus what was derived from it (incoming "
+            "`derived_from` edges) and what depends on it (incoming `depends_on` edges), so the "
+            "walk stops at shared context (any other incoming relation, such as `related_to`, "
+            "`references` or `links_to`) instead of fanning out through hubs. Composes with "
+            "`edge_type`. `outward` without `uri` is refused with 400."
+        ),
+    ),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     if uri:
@@ -237,10 +259,10 @@ async def vault_graph(
     access = await check_vault_access(user.user_id, vault_name, required_role="reader")
     result = await get_graph(
         vault_name, resource_uri=uri, hops=hops, limit=limit,
-        vault_id=access["vault_id"],
+        vault_id=access["vault_id"], edge_type=edge_type, direction=direction,
     )
     kind = "graph_neighbors" if uri else "graph_overview"
-    return {**result, "kind": kind}
+    return {**_bridge_service_error(result), "kind": kind}
 
 
 @router.get(
@@ -306,18 +328,6 @@ async def document_provenance(
     user: AuthenticatedUser = Depends(get_current_user),
 ):
     vault, _rtype, doc_path = _parse_resource_uri(uri, expected_type="doc")
-    pool = await get_pool()
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """
-            SELECT v.id AS vault_id, d.id AS doc_pk
-              FROM documents d JOIN vaults v ON d.vault_id = v.id
-             WHERE v.name = $1 AND d.path = $2
-            """,
-            vault, doc_path,
-        )
-    if not row:
-        raise HTTPException(status_code=404, detail="Document not found")
-    await check_vault_access(user.user_id, vault, required_role="reader")
-    result = await get_provenance(str(row["doc_pk"]), vault_id=row["vault_id"])
-    return {**result, "kind": "provenance"}
+    access = await check_vault_access(user.user_id, vault, required_role="reader")
+    result = await get_provenance(doc_path, vault_id=access["vault_id"])
+    return {**_bridge_service_error(result), "kind": "provenance"}

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.util.text import NFCModel
+from app.models.document_preconditions import BODY_UPDATE_CONDITION, ContentHashToken, RevisionToken, VersionedDocumentRequest
 
 # Allowed document lifecycle statuses. A soft signal:
 #   draft  — default on create; work-in-progress, promote when ready
@@ -67,10 +69,19 @@ class DocumentPutRequest(NFCModel):
     # flows opt into `reject`, surface the existing document, then retry with
     # `allow` only after the user explicitly chooses to keep a duplicate title.
     title_conflict_policy: TitleConflictPolicy = "allow"
+    idempotency_key: UUID | None = Field(
+        default=None, description="Native only: reuse the same UUID and identical request to retrieve the original write receipt.",
+    )
 
 
-class DocumentUpdateRequest(NFCModel):
-    """Request body for akb_update."""
+class DocumentUpdateRequest(VersionedDocumentRequest):
+    """Request body for akb_update.
+
+    Compatibility contract: omitted fields and explicit null retain existing
+    values. Send an empty string to clear summary/domain; null is not removal.
+    """
+
+    model_config = ConfigDict(json_schema_extra={"allOf": [BODY_UPDATE_CONDITION]})
 
     content: str | None = None
     title: str | None = None
@@ -85,12 +96,19 @@ class DocumentUpdateRequest(NFCModel):
     # Optimistic concurrency: when provided, the update is rejected with
     # 409 unless the document's current_commit matches. Use to detect a
     # concurrent writer between read and write.
-    expected_commit: str | None = None
+    expected_commit: RevisionToken | None = Field(
+        default=None, description="Original-read revision; required with content unless expected_content_hash is provided.",
+    )
     # Optional body-level precondition. Unlike current_commit, this only
     # tracks the document body returned by akb_get; frontmatter-only
     # metadata changes do not change it.
-    expected_content_hash: str | None = None
+    expected_content_hash: ContentHashToken | None = Field(
+        default=None, description="Original-read body hash; protects body equality, not concurrent metadata changes.",
+    )
     title_conflict_policy: TitleConflictPolicy = "allow"
+    idempotency_key: UUID | None = Field(
+        default=None, description="Native only: reuse the same UUID, request and original-read conditions after a lost response.",
+    )
 
 
 class DocumentMoveRequest(NFCModel):
@@ -102,7 +120,7 @@ class DocumentMoveRequest(NFCModel):
     title_conflict_policy: TitleConflictPolicy = "allow"
 
 
-class DocumentEditRequest(NFCModel):
+class DocumentEditRequest(VersionedDocumentRequest):
     """Request body for akb_edit. Mirrors the MCP tool schema."""
 
     old_string: str
@@ -110,7 +128,7 @@ class DocumentEditRequest(NFCModel):
     replace_all: bool = False
     message: str | None = None
     # Optimistic concurrency — same semantics as DocumentUpdateRequest.expected_commit.
-    base_commit: str | None = None
+    base_commit: RevisionToken | None = None
 
 
 class DocumentResponse(BaseModel):
@@ -232,6 +250,7 @@ class BrowseContext(BaseModel):
     path: str
     summary: str | None = None
     description: str | None = None
+    ancestry: list[dict[str, str]] | None = None
 
 
 class BrowseResponse(BaseModel):
@@ -244,6 +263,12 @@ class BrowseResponse(BaseModel):
     context: BrowseContext | None = None
     items: list[BrowseItem]
     hint: str | None = None
+    # Present only for opt-in identity-bounded pages. None means this server
+    # has not supplied a completeness receipt; it never means complete.
+    scanned: int | None = None
+    complete: bool | None = None
+    next_cursor: str | None = None
+    name_query: str | None = None
 
 
 class SearchResult(BaseModel):

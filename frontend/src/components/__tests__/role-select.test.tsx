@@ -9,6 +9,7 @@ vi.mock("@/lib/api", () => ({ grantAccess: vi.fn() }));
 afterEach(cleanup);
 
 const baseMember = {
+  id: "user-alice",
   username: "alice",
   display_name: "Alice",
   email: "alice@t.dev",
@@ -17,7 +18,7 @@ const baseMember = {
 };
 
 // The role control is now a themed dropdown (Radix DropdownMenu) rather than a
-// native <select>, so its options live in a popover opened from the badge.
+// native <select>, so its options live in the shared neutral role picker.
 async function openRoleMenu() {
   const user = userEvent.setup();
   await user.click(screen.getByLabelText(/change role for alice/i));
@@ -32,7 +33,7 @@ describe("RoleSelect", () => {
     await openRoleMenu();
     const items = await screen.findAllByRole("menuitemradio");
     expect(items.map((i) => i.textContent?.trim())).toEqual([
-      "reader", "writer", "admin",
+      "Reader", "Writer", "Admin",
     ]);
     expect(items[0]).toHaveAttribute("aria-checked", "true");
   });
@@ -43,7 +44,11 @@ describe("RoleSelect", () => {
     render(<RoleSelect vault="v" member={baseMember} onChanged={onChanged} />);
     const user = await openRoleMenu();
     await user.click(await screen.findByRole("menuitemradio", { name: /writer/i }));
-    await waitFor(() => expect(api.grantAccess).toHaveBeenCalledWith("v", "alice", "writer"));
+    await waitFor(() => expect(api.grantAccess).toHaveBeenCalledWith(
+      "v",
+      { id: "user-alice", username: "alice" },
+      "writer",
+    ));
     expect(onChanged).toHaveBeenCalledWith("reader", "writer");
   });
 

@@ -2,6 +2,36 @@
 
 Reference AKB REST client boundary for the hybrid response contract.
 
+## Safe document updates
+
+Replacing a whole body (including `content: ""`) requires a condition from
+the read used to compose it. Metadata-only patches, including `content: null`,
+do not require one. This is a breaking server contract for previously unpinned
+whole-body writers; the SDK input type makes the requirement explicit.
+
+```ts
+const docs = akb.vault("example").docs;
+const original = (await docs.get("guides/readme.md")).throwOnError().data;
+await docs.update("guides/readme.md", {
+  content: `${original.content}\nReviewed additions`,
+  expectedCommit: original.current_commit!,
+});
+```
+
+Use the document API accessor configured for your Vault (as in the examples
+below). `expectedContentHash` is an alternative that protects only body
+equality, not metadata or intermediate A→B→A changes. Both supplied conditions
+must match. On conflict, re-read and deliberately merge/recompose the draft;
+never fetch a newer revision just to submit an older-derived body. The client
+does not automatically fetch versions, retry conflicts or force an overwrite.
+
+Native document `put` and `update` also accept `idempotencyKey` (a UUID string).
+Choose one key for one intended write. If its response is lost, explicitly
+repeat the identical input with that key and the original-read conditions;
+the backend returns the original receipt. Changing input with the same key
+conflicts. Bare Git rejects keys, and the SDK does not automatically retry.
+See [document idempotency](../../docs/operations/document-idempotency.md).
+
 AKB HTTP success responses keep the backend envelope:
 
 ```json

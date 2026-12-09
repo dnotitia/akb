@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ComponentType } from "react";
 import {
   Navigate,
+  matchPath,
   Route,
   Routes,
   useLocation,
@@ -10,9 +11,9 @@ import { Layout } from "@/components/layout";
 import { VaultShell } from "@/components/vault-shell";
 import { DocumentPreviewDialog } from "@/components/document-preview-dialog";
 import AdminPage from "@/pages/admin";
+import McpMonitoringPage from "@/pages/mcp-monitoring";
 import AuthPage from "@/pages/auth";
 import AuthForgotPage from "@/pages/auth-forgot";
-import AuthCallbackPage from "@/pages/auth-callback";
 import HomePage from "@/pages/home";
 import VaultPage from "@/pages/vault";
 import VaultIndexPage from "@/pages/vault-index";
@@ -26,6 +27,7 @@ import SearchPage from "@/pages/search";
 import SettingsPage from "@/pages/settings";
 import NotificationsPage from "@/pages/notifications";
 import PublicationsPage from "@/pages/publications";
+import PublicLinksPage from "@/pages/public-links";
 import PublicationPage from "@/pages/public-publication";
 import VaultMembersPage from "@/pages/vault-members";
 import VaultSettingsPage from "@/pages/vault-settings";
@@ -38,20 +40,20 @@ import {
 } from "@/app-route-contract";
 import { documentPreviewBackground, documentPreviewReturnFocusId, documentPreviewReturnFocusFallbackId, notifyDocumentPreviewClosed } from "@/lib/document-preview-navigation";
 import { isModalOpen } from "@/lib/modal-visibility";
+import { vaultGuideHref } from "@/lib/vault-guide-navigation";
 
-// Old /vault/:name/skill URLs redirect to the guide editor in vault settings —
-// the vault guide is system-managed and has no plain-viewer surface.
+// Legacy guide links retain the same read-first destination as document links.
 function SkillRedirect() {
   const { name } = useParams<{ name: string }>();
   if (!name) return <Navigate to="/" replace />;
-  return <Navigate to={`/vault/${name}/settings#skill`} replace />;
+  return <Navigate to={vaultGuideHref(name)} replace />;
 }
 
 const routeComponents = {
   AdminPage,
+  McpMonitoringPage,
   AuthPage,
   AuthForgotPage,
-  AuthCallbackPage,
   PublicationPage,
   HomePage,
   VaultNewPage,
@@ -63,6 +65,7 @@ const routeComponents = {
   FilePage,
   GraphPage,
   PublicationsPage,
+  PublicLinksPage,
   VaultMembersPage,
   VaultSettingsPage,
   VaultActivityPage,
@@ -110,22 +113,17 @@ export function AppRoutes() {
     <>
       <Routes location={backgroundLocation ?? location}>
         {renderRoutes(["admin", "auth", "public"])}
-        <Route element={<Layout />}>
+        <Route element={<Layout protectBackgroundDrafts={!!backgroundLocation && !!matchPath("/vault/:name/settings", backgroundLocation.pathname)} routeOverlay={backgroundLocation && (
+          <Routes location={location}>
+            <Route path="/vault/:name/doc/:id" element={<DocumentPreviewDialog />} />
+          </Routes>
+        )} />}>
           {renderRoutes(["app-layout"])}
           <Route element={<VaultShell />}>
             {renderRoutes(["vault-shell"], !backgroundLocation)}
           </Route>
         </Route>
       </Routes>
-
-      {backgroundLocation && (
-        <Routes location={location}>
-          <Route
-            path="/vault/:name/doc/:id"
-            element={<DocumentPreviewDialog />}
-          />
-        </Routes>
-      )}
     </>
   );
 }

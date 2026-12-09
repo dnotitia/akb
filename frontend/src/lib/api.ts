@@ -1,7 +1,9 @@
+import type { McpCallTrace, MonitoringReport, OperationDetails } from "./mcp-monitoring";
+import { changesInventory, notifyInventoryChanged } from "./inventory-refresh";
+
 const API_BASE = "/api/v1";
 
 export type AuthMode = "local" | "sso";
-export type PublicAuthMode = AuthMode | "hybrid";
 
 let _token: string | null = null;
 let _authMode: AuthMode | null = null;
@@ -9,8 +11,6 @@ let _authSessionGeneration = 0;
 let _ssoCsrfToken: string | null = null;
 const SAFE_AUTH_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const LOCAL_TOKEN_STORAGE_KEY = "akb_token";
-const LEGACY_SSO_SESSION_KEY = "akb_legacy_sso";
-const LEGACY_SSO_ID_TOKEN_KEY = "akb_legacy_kc_id_token";
 
 const PRIVATE_ASSET_CACHE_MAX_ENTRIES = 32;
 const PRIVATE_ASSET_CACHE_MAX_BYTES = 64 * 1024 * 1024;
@@ -23,12 +23,20 @@ type AssetFlight = {
   settled: boolean;
 };
 const privateAssetFlights = new Map<string, AssetFlight>();
+const privateAssetResetListeners = new Set<() => void>();
+
+/** In-memory private media follows the same session/proof boundary as assets. */
+export function subscribePrivateAssetReset(listener: () => void): () => void {
+  privateAssetResetListeners.add(listener);
+  return () => { privateAssetResetListeners.delete(listener); };
+}
 
 export function clearPrivateAssetCache() {
   privateAssetCache.clear();
   privateAssetCacheBytes = 0;
   for (const flight of privateAssetFlights.values()) flight.controller.abort();
   privateAssetFlights.clear();
+  for (const listener of privateAssetResetListeners) listener();
 }
 
 type StoredTokenRead =
@@ -59,57 +67,10 @@ export function setToken(t: string | null) {
   if (_token !== t || (stored.available && stored.value !== t)) {
     _authSessionGeneration += 1;
     clearPrivateAssetCache();
+    clearSharedVaultReads();
   }
   _token = t;
   writeStoredToken(t);
-}
-
-/**
- * Temporary compatibility marker for the pre-browser-session Keycloak flow.
- * The legacy backend exchanges a one-time callback code for the same Bearer
- * JWT used by local login, so transport remains `local`; this marker exists
- * only to choose the matching RP-initiated logout route. Session storage keeps
- * the optional Keycloak hint scoped to the tab that completed the redirect.
- */
-export function markLegacySsoSession(idToken?: unknown) {
-  try {
-    sessionStorage.setItem(LEGACY_SSO_SESSION_KEY, "1");
-    if (
-      typeof idToken === "string" &&
-      idToken.length > 0 &&
-      idToken.length <= 16_384 &&
-      !hasControlCharacters(idToken)
-    ) {
-      sessionStorage.setItem(LEGACY_SSO_ID_TOKEN_KEY, idToken);
-    } else {
-      sessionStorage.removeItem(LEGACY_SSO_ID_TOKEN_KEY);
-    }
-  } catch {
-    // The Bearer session remains usable when storage is blocked; only the
-    // seamless Keycloak logout hint is lost.
-  }
-}
-
-export function clearLegacySsoSession() {
-  try {
-    sessionStorage.removeItem(LEGACY_SSO_SESSION_KEY);
-    sessionStorage.removeItem(LEGACY_SSO_ID_TOKEN_KEY);
-  } catch {
-    // Best effort; the AKB Bearer token is cleared independently.
-  }
-}
-
-function legacySsoLogoutUrl(): string | null {
-  try {
-    if (sessionStorage.getItem(LEGACY_SSO_SESSION_KEY) !== "1") return null;
-    const hint = sessionStorage.getItem(LEGACY_SSO_ID_TOKEN_KEY);
-    const search = new URLSearchParams();
-    if (hint) search.set("id_token_hint", hint);
-    const query = search.toString();
-    return `${API_BASE}/auth/keycloak/logout${query ? `?${query}` : ""}`;
-  } catch {
-    return null;
-  }
 }
 
 /**
@@ -221,7 +182,6 @@ export function beginAccountLifecycle(snapshot: AuthSessionSnapshot): () => void
 export function clearCompletedAccountSession(snapshot: AuthSessionSnapshot): boolean {
   if (!isCurrentAuthSession(snapshot)) return false;
   clearPrivateAssetCache();
-  clearLegacySsoSession();
   setToken(null);
   // SSO credentials are already revoked server-side. Leave the inert cookies
   // alone so a late response cannot erase a newer login, and invalidate old work.
@@ -283,7 +243,6 @@ function withAuthCarrier(headers: HeadersInit | undefined, method: string): Head
 function expireUnauthorizedSession(redirect: boolean) {
   if (_authMode === "local" || getToken() !== null) {
     setToken(null);
-    clearLegacySsoSession();
   } else {
     _authSessionGeneration += 1;
     clearPrivateAssetCache();
@@ -332,7 +291,7 @@ export async function authenticatedFetch(
   return res;
 }
 
-async function throwJsonApiError(res: Response): Promise<never> {
+export async function throwJsonApiError(res: Response): Promise<never> {
   const body = await res.json().catch(() => ({}));
   if (body && typeof body.detail === "object" && body.detail !== null) {
     const detail = body.detail as { message?: string };
@@ -342,7 +301,7 @@ async function throwJsonApiError(res: Response): Promise<never> {
       body.detail,
     );
   }
-  throw new ApiError(typeof body?.error === "string" ? body.error : typeof body?.detail === "string" ? body.detail : `${res.status} ${res.statusText}`, res.status, body?.detail ?? null);
+  throw new ApiError(typeof body?.error === "string" ? body.error : typeof body?.detail === "string" ? body.detail : `${res.status} ${res.statusText}`, res.status, body?.detail ?? (typeof body?.code === "string" ? body : null));
 }
 
 async function api<T>(
@@ -362,7 +321,9 @@ async function api<T>(
   if (!res.ok) {
     await throwJsonApiError(res);
   }
-  return res.json();
+  const result = await res.json();
+  if (changesInventory(path, opts?.method)) notifyInventoryChanged();
+  return result;
 }
 
 async function apiText(path: string, opts?: RequestInit): Promise<string> {
@@ -425,10 +386,7 @@ export interface AuthProviderOption {
   login_url: string | null;
 }
 
-export interface AuthConfig {
-  available: boolean;
-  schema_version: 1 | 2 | null;
-  auth_mode: PublicAuthMode | null;
+interface AuthConfigCapabilities {
   local_auth: { enabled: boolean };
   keycloak: {
     enabled: boolean;
@@ -436,7 +394,13 @@ export interface AuthConfig {
   };
   providers: AuthProviderOption[];
   mcp_oauth: { enabled: boolean };
+  personal_access_tokens: { enabled: boolean };
 }
+
+export type AuthConfig = AuthConfigCapabilities & (
+  | { available: true; schema_version: 3; auth_mode: AuthMode; mcp_endpoint_url: string }
+  | { available: false; schema_version: null; auth_mode: null; mcp_endpoint_url: null }
+);
 
 export const AUTH_CONFIG_UNAVAILABLE: AuthConfig = {
   available: false,
@@ -449,6 +413,8 @@ export const AUTH_CONFIG_UNAVAILABLE: AuthConfig = {
   },
   providers: [],
   mcp_oauth: { enabled: false },
+  personal_access_tokens: { enabled: false },
+  mcp_endpoint_url: null,
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -474,19 +440,39 @@ function hasControlCharacters(value: string): boolean {
   });
 }
 
-function parseV2AuthConfig(value: unknown): AuthConfig | null {
+function isMcpEndpointUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !/^https?:\/\/[^/@]+\//.test(value) || /[\s\\?#]/.test(value) || hasControlCharacters(value)) {
+    return false;
+  }
+  try {
+    const url = new URL(value);
+    return Boolean(url.hostname) && !url.username && !url.password && url.pathname.endsWith("/mcp/");
+  } catch {
+    return false;
+  }
+}
+
+function parseV3AuthConfig(value: unknown): AuthConfig | null {
   const root = record(value);
   const localAuth = record(root?.local_auth);
   const keycloak = record(root?.keycloak);
   const mcpOauth = record(root?.mcp_oauth);
+  const personalAccessTokens = record(root?.personal_access_tokens);
+  const mcpEndpointUrl = root?.mcp_endpoint_url;
   const mode = root?.auth_mode;
   const providerValues = root?.providers;
   if (
-    !hasExactKeys(root, ["schema_version", "auth_mode", "local_auth", "keycloak", "providers", "mcp_oauth"]) ||
+    !hasExactKeys(root, [
+      "schema_version", "auth_mode", "local_auth", "keycloak", "providers", "mcp_oauth",
+      "personal_access_tokens", "mcp_endpoint_url",
+    ]) ||
     !hasExactKeys(localAuth, ["enabled"]) ||
     !hasExactKeys(keycloak, ["enabled", "browser_session_ready"]) ||
     !hasExactKeys(mcpOauth, ["enabled"]) ||
-    root?.schema_version !== 2 ||
+    !hasExactKeys(personalAccessTokens, ["enabled"]) ||
+    typeof personalAccessTokens.enabled !== "boolean" ||
+    !isMcpEndpointUrl(mcpEndpointUrl) ||
+    root?.schema_version !== 3 ||
     (mode !== "local" && mode !== "sso") ||
     typeof localAuth?.enabled !== "boolean" ||
     typeof keycloak?.enabled !== "boolean" ||
@@ -538,7 +524,7 @@ function parseV2AuthConfig(value: unknown): AuthConfig | null {
   }
   return {
     available: true,
-    schema_version: 2,
+    schema_version: 3,
     auth_mode: mode,
     local_auth: { enabled: localAuth.enabled },
     keycloak: {
@@ -547,84 +533,23 @@ function parseV2AuthConfig(value: unknown): AuthConfig | null {
     },
     providers,
     mcp_oauth: { enabled: mcpOauth.enabled },
-  };
-}
-
-/**
- * Exact adapter for the last unversioned hybrid contract shipped before the
- * server-custodied SSO transition. Do not broaden this parser: unknown legacy
- * shapes must continue to fail closed instead of being guessed into policy.
- */
-function parseLegacyHybridAuthConfig(value: unknown): AuthConfig | null {
-  const root = record(value);
-  const localAuth = record(root?.local_auth);
-  const keycloak = record(root?.keycloak);
-  const mcpOauth = record(root?.mcp_oauth);
-  const keycloakEnabled = keycloak?.enabled;
-  const loginUrl = keycloak?.login_url;
-  const ssoOnly = keycloak?.sso_only;
-  const enrollmentMode = keycloak?.enrollment_mode;
-  if (
-    !hasExactKeys(root, ["local_auth", "keycloak", "mcp_oauth"]) ||
-    !hasExactKeys(localAuth, ["enabled"]) ||
-    !hasExactKeys(keycloak, ["enabled", "enrollment_mode", "login_url", "sso_only"]) ||
-    !hasExactKeys(mcpOauth, ["enabled"]) ||
-    typeof localAuth.enabled !== "boolean" ||
-    typeof keycloakEnabled !== "boolean" ||
-    typeof ssoOnly !== "boolean" ||
-    !["open", "invite_only", "disabled"].includes(String(enrollmentMode)) ||
-    typeof mcpOauth.enabled !== "boolean" ||
-    loginUrl !== (keycloakEnabled ? "/api/v1/auth/keycloak/login" : null) ||
-    (ssoOnly && !keycloakEnabled)
-  ) {
-    return null;
-  }
-
-  // `sso_only` was a server-owned presentation policy. Its recovery escape is
-  // intentionally not revived: when set, the compatibility client exposes no
-  // local form even if the old payload also reports local_auth.enabled=true.
-  const localEnabled = localAuth.enabled && !ssoOnly;
-  if (!localEnabled && !keycloakEnabled) return null;
-
-  return {
-    available: true,
-    schema_version: 1,
-    auth_mode: keycloakEnabled ? "hybrid" : "local",
-    local_auth: { enabled: localEnabled },
-    keycloak: {
-      enabled: keycloakEnabled,
-      // Legacy Keycloak exchanges into a Bearer JWT. It is intentionally not
-      // represented as the v2 HttpOnly browser-session transport.
-      browser_session_ready: false,
-    },
-    providers: keycloakEnabled
-      ? [{
-          provider_type: "legacy-keycloak-oidc",
-          alias: "legacy-keycloak",
-          display_name: "SSO",
-          login_url: "/api/v1/auth/keycloak/login",
-        }]
-      : [],
-    mcp_oauth: { enabled: mcpOauth.enabled },
+    personal_access_tokens: { enabled: personalAccessTokens.enabled },
+    mcp_endpoint_url: mcpEndpointUrl,
   };
 }
 
 export function parseAuthConfig(value: unknown): AuthConfig {
-  return (
-    parseV2AuthConfig(value) ??
-    parseLegacyHybridAuthConfig(value) ??
-    AUTH_CONFIG_UNAVAILABLE
-  );
+  return parseV3AuthConfig(value) ?? AUTH_CONFIG_UNAVAILABLE;
 }
 
 /** Versioned public capabilities. Any transport/schema error is deny-all. */
 export async function getAuthConfig(): Promise<AuthConfig> {
   try {
-    const response = await fetch(`${API_BASE}/auth/config`);
+    const response = await fetch(`${API_BASE}/auth/config`, { cache: "no-store" });
     if (!response.ok) return AUTH_CONFIG_UNAVAILABLE;
     const config = parseAuthConfig(await response.json());
     if (config.available && config.auth_mode !== null) {
-      configureAuthTransport(config.auth_mode === "hybrid" ? "local" : config.auth_mode);
+      configureAuthTransport(config.auth_mode);
     }
     return config;
   } catch {
@@ -763,6 +688,50 @@ function adminCsrfCookieName(): string {
   return window.location.protocol === "https:"
     ? "__Host-akb_admin_csrf"
     : "akb_dev_admin_csrf";
+}
+
+export async function loginMcpMonitoring(username: string, password: string): Promise<void> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring/auth/local/login`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username, password }),
+  });
+  if (!response.ok) await throwJsonApiError(response);
+}
+
+export async function logoutMcpMonitoring(): Promise<void> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring/auth/logout`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "X-AKB-Monitoring-Logout": "1" },
+  });
+  if (!response.ok) await throwJsonApiError(response);
+}
+
+export async function getMcpMonitoring(query: URLSearchParams, signal?: AbortSignal): Promise<MonitoringReport> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring?${query}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return response.json();
+}
+
+export async function getMcpOperationCalls(actor: string, operation: string, query: URLSearchParams, signal?: AbortSignal): Promise<OperationDetails> {
+  const path = `${API_BASE}/admin/mcp-monitoring/operations/${encodeURIComponent(actor)}/${encodeURIComponent(operation)}/calls`;
+  const response = await fetch(`${path}?${query}`, { credentials: "same-origin", cache: "no-store", signal });
+  if (!response.ok) await throwJsonApiError(response);
+  return response.json();
+}
+
+export async function getMcpCallTrace(id: string, signal?: AbortSignal): Promise<McpCallTrace> {
+  const response = await fetch(`${API_BASE}/admin/mcp-monitoring/calls/${encodeURIComponent(id)}/trace`, {
+    credentials: "same-origin", cache: "no-store", signal,
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return response.json();
 }
 
 export async function getAdminSession(): Promise<AdminSession | null> {
@@ -1035,7 +1004,595 @@ export function setAdminSsoProviderEnabled(
   ).then(parseAdminSsoMutation);
 }
 
+export interface AdminRealmResidueAccount {
+  realm_user_id: string;
+  username: string;
+  created_at: string | null;
+  /** Null for residue: nothing in AKB refers to this realm account. */
+  arrival: { admission_id: string; last_seen_at: string } | null;
+}
+
+interface AdminRealmAccountResidueBase {
+  schema_version: 1;
+  scan_limit: number;
+}
+
+/**
+ * Realm accounts minus (exact AKB bindings and recorded arrivals). An
+ * unavailable read carries no counts at all, so it can never render as zero.
+ */
+export type AdminRealmAccountResidue =
+  | (AdminRealmAccountResidueBase & {
+      state: "available";
+      unavailable_code: null;
+      truncated: boolean;
+      realm_account_count: number;
+      bound_count: number;
+      pending_arrival_count: number;
+      residue_count: number;
+      accounts: AdminRealmResidueAccount[];
+    })
+  | (AdminRealmAccountResidueBase & {
+      state: "unavailable";
+      unavailable_code: string;
+      truncated: null;
+      realm_account_count: null;
+      bound_count: null;
+      pending_arrival_count: null;
+      residue_count: null;
+      accounts: null;
+    });
+
+const REALM_RESIDUE_KEYS = [
+  "schema_version", "state", "unavailable_code", "scan_limit", "truncated",
+  "realm_account_count", "bound_count", "pending_arrival_count",
+  "residue_count", "accounts",
+] as const;
+const REALM_RESIDUE_SCAN_LIMIT_MAX = 10_000;
+const REALM_RESIDUE_LIST_MAX = 1_000;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function isCount(value: unknown, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max;
+}
+
+function isBoundedText(value: unknown, max: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= max && !hasControlCharacters(value);
+}
+
+function isTimestamp(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 64 && /^\d{4}-\d{2}-\d{2}T/.test(value) && !Number.isNaN(Date.parse(value));
+}
+
+function parseRealmResidueAccount(value: unknown): AdminRealmResidueAccount {
+  const account = record(value);
+  if (!hasExactKeys(account, ["realm_user_id", "username", "created_at", "arrival"])) {
+    throw new Error("Invalid realm account residue response");
+  }
+  const arrival = account.arrival === null ? null : record(account.arrival);
+  if (
+    !isBoundedText(account.realm_user_id, 1024) ||
+    !isBoundedText(account.username, 255) ||
+    (account.created_at !== null && !isTimestamp(account.created_at)) ||
+    (account.arrival !== null && (
+      !hasExactKeys(arrival, ["admission_id", "last_seen_at"]) ||
+      typeof arrival.admission_id !== "string" ||
+      !UUID_PATTERN.test(arrival.admission_id) ||
+      !isTimestamp(arrival.last_seen_at)
+    ))
+  ) {
+    throw new Error("Invalid realm account residue response");
+  }
+  return {
+    realm_user_id: account.realm_user_id,
+    username: account.username,
+    created_at: account.created_at as string | null,
+    arrival: arrival === null
+      ? null
+      : { admission_id: arrival.admission_id as string, last_seen_at: arrival.last_seen_at as string },
+  };
+}
+
+export function parseAdminRealmAccountResidue(value: unknown): AdminRealmAccountResidue {
+  const root = record(value);
+  if (
+    !hasExactKeys(root, REALM_RESIDUE_KEYS) ||
+    root.schema_version !== 1 ||
+    !isCount(root.scan_limit, REALM_RESIDUE_SCAN_LIMIT_MAX) ||
+    root.scan_limit < 1
+  ) {
+    throw new Error("Invalid realm account residue response");
+  }
+  const scanLimit = root.scan_limit;
+  if (root.state === "unavailable") {
+    if (
+      typeof root.unavailable_code !== "string" ||
+      !/^[a-z0-9_]{1,80}$/.test(root.unavailable_code) ||
+      root.truncated !== null ||
+      root.realm_account_count !== null ||
+      root.bound_count !== null ||
+      root.pending_arrival_count !== null ||
+      root.residue_count !== null ||
+      root.accounts !== null
+    ) {
+      throw new Error("Invalid realm account residue response");
+    }
+    return {
+      schema_version: 1,
+      state: "unavailable",
+      unavailable_code: root.unavailable_code,
+      scan_limit: scanLimit,
+      truncated: null,
+      realm_account_count: null,
+      bound_count: null,
+      pending_arrival_count: null,
+      residue_count: null,
+      accounts: null,
+    };
+  }
+  const values = root.accounts;
+  if (
+    root.state !== "available" ||
+    root.unavailable_code !== null ||
+    typeof root.truncated !== "boolean" ||
+    !isCount(root.realm_account_count, scanLimit) ||
+    !isCount(root.bound_count, scanLimit) ||
+    !isCount(root.pending_arrival_count, scanLimit) ||
+    !isCount(root.residue_count, scanLimit) ||
+    // Every account read lands in exactly one partition.
+    root.realm_account_count !== root.bound_count + root.pending_arrival_count + root.residue_count ||
+    !Array.isArray(values) ||
+    values.length > REALM_RESIDUE_LIST_MAX ||
+    values.length > root.pending_arrival_count + root.residue_count
+  ) {
+    throw new Error("Invalid realm account residue response");
+  }
+  const accounts = values.map(parseRealmResidueAccount);
+  const listedResidue = accounts.filter((account) => account.arrival === null).length;
+  if (
+    new Set(accounts.map((account) => account.realm_user_id)).size !== accounts.length ||
+    listedResidue > root.residue_count ||
+    accounts.length - listedResidue > root.pending_arrival_count
+  ) {
+    throw new Error("Invalid realm account residue response");
+  }
+  return {
+    schema_version: 1,
+    state: "available",
+    unavailable_code: null,
+    scan_limit: scanLimit,
+    truncated: root.truncated,
+    realm_account_count: root.realm_account_count,
+    bound_count: root.bound_count,
+    pending_arrival_count: root.pending_arrival_count,
+    residue_count: root.residue_count,
+    accounts,
+  };
+}
+
+export async function getAdminRealmAccountResidue(): Promise<AdminRealmAccountResidue> {
+  const response = await fetch(`${API_BASE}/admin/sso/realm-account-residue`, {
+    credentials: "same-origin",
+    headers: adminSsoHeaders(),
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return parseAdminRealmAccountResidue(await response.json());
+}
+
+// ── Provider ownership and operation requests (product admin) ──
+
+/** Who owns a provider alias, and what the screen must echo to change it. */
+export interface AdminSsoOwnership {
+  schema_version: 1;
+  target_id: string;
+  provider_alias: string;
+  owner_id: string | null;
+  revision: number;
+  fingerprint: string;
+  provider_secret_revision: string | null;
+  drifted: boolean;
+  emergency_disabled: boolean;
+}
+
+const OWNERSHIP_KEYS = [
+  "schema_version", "target_id", "provider_alias", "owner_id", "revision", "fingerprint",
+  "provider_secret_revision", "drifted", "emergency_disabled",
+] as const;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const PROVIDER_ALIAS_PATTERN = /^[a-z0-9][a-z0-9._-]{0,62}$/;
+
+function isNullableText(value: unknown, max: number): value is string | null {
+  return value === null || isBoundedText(value, max);
+}
+
+export function parseAdminSsoOwnership(value: unknown): AdminSsoOwnership {
+  const root = record(value);
+  if (
+    !hasExactKeys(root, OWNERSHIP_KEYS) ||
+    root.schema_version !== 1 ||
+    typeof root.target_id !== "string" || !UUID_PATTERN.test(root.target_id) ||
+    typeof root.provider_alias !== "string" || !PROVIDER_ALIAS_PATTERN.test(root.provider_alias) ||
+    !isNullableText(root.owner_id, 255) ||
+    !isCount(root.revision, Number.MAX_SAFE_INTEGER) ||
+    typeof root.fingerprint !== "string" || !SHA256_PATTERN.test(root.fingerprint) ||
+    !isNullableText(root.provider_secret_revision, 255) ||
+    typeof root.drifted !== "boolean" ||
+    typeof root.emergency_disabled !== "boolean"
+  ) {
+    throw new Error("Invalid SSO provider ownership response");
+  }
+  return {
+    schema_version: 1,
+    target_id: root.target_id,
+    provider_alias: root.provider_alias,
+    owner_id: root.owner_id,
+    revision: root.revision,
+    fingerprint: root.fingerprint,
+    provider_secret_revision: root.provider_secret_revision,
+    drifted: root.drifted,
+    emergency_disabled: root.emergency_disabled,
+  };
+}
+
+export async function getAdminSsoOwnership(alias: string): Promise<AdminSsoOwnership> {
+  const response = await fetch(`${API_BASE}/admin/sso/providers/${encodeURIComponent(alias)}/ownership`, {
+    credentials: "same-origin",
+    headers: adminSsoHeaders(),
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return parseAdminSsoOwnership(await response.json());
+}
+
+/** A compare-and-set on exactly the revision and fingerprint the screen showed. */
+export interface AdminSsoOwnershipChange {
+  owner_id: string | null;
+  expected_revision: number;
+  expected_fingerprint: string;
+  clear_emergency: boolean;
+}
+
+export async function setAdminSsoOwnership(
+  alias: string,
+  input: AdminSsoOwnershipChange,
+): Promise<AdminSsoOwnership> {
+  const response = await fetch(`${API_BASE}/admin/sso/providers/${encodeURIComponent(alias)}/ownership`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: adminSsoHeaders({ mutation: true }),
+    body: JSON.stringify(input),
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return parseAdminSsoOwnership(await response.json());
+}
+
+export type AdminSsoOperationRequestStatus =
+  | "pending" | "approved" | "denied" | "cancelled" | "expired" | "collected";
+export type AdminSsoProviderVerb = "configure" | "enable" | "disable";
+
+export interface AdminSsoConfigureSummary {
+  provider_type: string;
+  display_name: string;
+  issuer: string;
+  discovery_url: string;
+  client_id: string;
+  client_secret_supplied: boolean;
+}
+
+export interface AdminSsoOperationRequestDocument {
+  schema_version: 1;
+  request_id: string;
+  kind: "ownership_claim" | "provider_grant";
+  installation_id: string;
+  target_id: string;
+  provider_alias: string;
+  owner_id: string;
+  requested_by: string;
+  requested_token_id: string;
+  request_nonce?: string;
+  expected_realm_id?: string;
+  claim: { expected_revision: number; expected_fingerprint: string } | null;
+  grant: {
+    operation_id: string;
+    source: {
+      auth_mode: "local" | "sso";
+      issuer: string | null;
+      runtime_generation: number;
+      sso_session_epoch: string | null;
+      source_revision: string | null;
+    };
+    expected_provider_revision: number;
+    verbs: AdminSsoProviderVerb[];
+    provider_payload_sha256: Partial<Record<AdminSsoProviderVerb, string>>;
+    configure_summary: AdminSsoConfigureSummary | null;
+    ttl_seconds: number;
+    provider_secret_revision: string | null;
+    recipient_public_key: string;
+  } | null;
+}
+
+/**
+ * A secret-free operation request. The parser accepts exactly these keys, so a
+ * response that ever carried a credential would be refused, not rendered.
+ */
+export interface AdminSsoOperationRequest {
+  schema_version: 1;
+  request_id: string;
+  request_sha256: string;
+  request: AdminSsoOperationRequestDocument;
+  status: AdminSsoOperationRequestStatus;
+  created_at: string;
+  expires_at: string;
+  requester_username: string | null;
+  decided_by: string | null;
+  decider_username: string | null;
+  decided_at: string | null;
+  operation_expires_at: string | null;
+  closed_at: string | null;
+}
+
+const OPERATION_REQUEST_KEYS = [
+  "schema_version", "request_id", "request_sha256", "request", "status", "created_at", "expires_at",
+  "requester_username", "decided_by", "decider_username", "decided_at", "operation_expires_at", "closed_at",
+] as const;
+const OPERATION_REQUEST_DOCUMENT_KEYS = [
+  "schema_version", "request_id", "kind", "installation_id", "target_id", "provider_alias", "owner_id",
+  "requested_by", "requested_token_id", "claim", "grant",
+] as const;
+const OPERATION_REQUEST_DOCUMENT_OPTIONAL_KEYS = ["request_nonce", "expected_realm_id"] as const;
+const OPERATION_GRANT_KEYS = [
+  "operation_id", "source", "expected_provider_revision", "verbs", "provider_payload_sha256",
+  "configure_summary", "ttl_seconds", "provider_secret_revision", "recipient_public_key",
+] as const;
+const CONFIGURE_SUMMARY_KEYS = [
+  "provider_type", "display_name", "issuer", "discovery_url", "client_id", "client_secret_supplied",
+] as const;
+const OPERATION_REQUEST_STATUSES: readonly AdminSsoOperationRequestStatus[] = [
+  "pending", "approved", "denied", "cancelled", "expired", "collected",
+];
+const PROVIDER_VERBS: readonly AdminSsoProviderVerb[] = ["configure", "enable", "disable"];
+const OPERATION_REQUEST_LIST_MAX = 100;
+
+function isUuid(value: unknown): value is string {
+  return typeof value === "string" && UUID_PATTERN.test(value);
+}
+
+function isNullableTimestamp(value: unknown): value is string | null {
+  return value === null || isTimestamp(value);
+}
+
+function parseConfigureSummary(value: unknown): AdminSsoConfigureSummary {
+  const summary = record(value);
+  if (
+    !hasExactKeys(summary, CONFIGURE_SUMMARY_KEYS) ||
+    !isBoundedText(summary.provider_type, 80) ||
+    !isBoundedText(summary.display_name, 80) ||
+    !isBoundedText(summary.issuer, 2048) ||
+    !isBoundedText(summary.discovery_url, 2048) ||
+    !isBoundedText(summary.client_id, 255) ||
+    typeof summary.client_secret_supplied !== "boolean" // pragma: allowlist secret
+  ) {
+    throw new Error("Invalid SSO operation request response");
+  }
+  return {
+    provider_type: summary.provider_type,
+    display_name: summary.display_name,
+    issuer: summary.issuer,
+    discovery_url: summary.discovery_url,
+    client_id: summary.client_id,
+    client_secret_supplied: summary.client_secret_supplied,
+  };
+}
+
+function parseOperationGrant(value: unknown): NonNullable<AdminSsoOperationRequestDocument["grant"]> {
+  const grant = record(value);
+  const source = record(grant?.source);
+  const hashes = record(grant?.provider_payload_sha256);
+  const verbs = grant?.verbs;
+  if (
+    !hasExactKeys(grant, OPERATION_GRANT_KEYS) ||
+    !hasExactKeys(source, ["auth_mode", "issuer", "runtime_generation", "sso_session_epoch", "source_revision"]) ||
+    (source.auth_mode !== "local" && source.auth_mode !== "sso") ||
+    !isNullableText(source.issuer, 2048) ||
+    !isCount(source.runtime_generation, Number.MAX_SAFE_INTEGER) ||
+    (source.sso_session_epoch !== null && !isUuid(source.sso_session_epoch)) ||
+    (source.source_revision !== null && (typeof source.source_revision !== "string" || !/^[a-f0-9]{40}$/.test(source.source_revision))) ||
+    !isUuid(grant.operation_id) ||
+    !isCount(grant.expected_provider_revision, Number.MAX_SAFE_INTEGER) ||
+    !Array.isArray(verbs) ||
+    verbs.length === 0 ||
+    verbs.some((verb) => !PROVIDER_VERBS.includes(verb as AdminSsoProviderVerb)) ||
+    new Set(verbs).size !== verbs.length ||
+    !hashes ||
+    Object.keys(hashes).sort().join() !== [...verbs].sort().join() ||
+    Object.values(hashes).some((hash) => typeof hash !== "string" || !SHA256_PATTERN.test(hash)) ||
+    !isCount(grant.ttl_seconds, 600) ||
+    grant.ttl_seconds < 1 ||
+    !isNullableText(grant.provider_secret_revision, 255) ||
+    typeof grant.recipient_public_key !== "string" ||
+    !/^[A-Za-z0-9_-]{43}$/.test(grant.recipient_public_key) ||
+    (verbs.includes("configure") !== (grant.configure_summary !== null))
+  ) {
+    throw new Error("Invalid SSO operation request response");
+  }
+  return {
+    operation_id: grant.operation_id,
+    source: {
+      auth_mode: source.auth_mode,
+      issuer: source.issuer,
+      runtime_generation: source.runtime_generation,
+      sso_session_epoch: source.sso_session_epoch as string | null,
+      source_revision: source.source_revision as string | null,
+    },
+    expected_provider_revision: grant.expected_provider_revision,
+    verbs: verbs as AdminSsoProviderVerb[],
+    provider_payload_sha256: hashes as Partial<Record<AdminSsoProviderVerb, string>>,
+    configure_summary: grant.configure_summary === null ? null : parseConfigureSummary(grant.configure_summary),
+    ttl_seconds: grant.ttl_seconds,
+    provider_secret_revision: grant.provider_secret_revision,
+    recipient_public_key: grant.recipient_public_key,
+  };
+}
+
+function parseOperationRequestDocument(value: unknown): AdminSsoOperationRequestDocument {
+  const document = record(value);
+  const claim = document?.claim === null ? null : record(document?.claim);
+  const optionalKeys = document
+    ? OPERATION_REQUEST_DOCUMENT_OPTIONAL_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(document, key))
+    : [];
+  if (
+    !hasExactKeys(document, [...OPERATION_REQUEST_DOCUMENT_KEYS, ...optionalKeys]) ||
+    document.schema_version !== 1 ||
+    !isUuid(document.request_id) ||
+    (document.kind !== "ownership_claim" && document.kind !== "provider_grant") ||
+    !isUuid(document.installation_id) ||
+    !isUuid(document.target_id) ||
+    typeof document.provider_alias !== "string" || !PROVIDER_ALIAS_PATTERN.test(document.provider_alias) ||
+    !isBoundedText(document.owner_id, 255) ||
+    !isUuid(document.requested_by) ||
+    !isUuid(document.requested_token_id) ||
+    (optionalKeys.includes("request_nonce") && !isUuid(document.request_nonce)) ||
+    (optionalKeys.includes("expected_realm_id") && !isUuid(document.expected_realm_id)) ||
+    (document.kind === "ownership_claim") !== (claim !== null && document.grant === null) ||
+    (claim !== null && (
+      !hasExactKeys(claim, ["expected_revision", "expected_fingerprint"]) ||
+      !isCount(claim.expected_revision, Number.MAX_SAFE_INTEGER) ||
+      typeof claim.expected_fingerprint !== "string" || !SHA256_PATTERN.test(claim.expected_fingerprint)
+    ))
+  ) {
+    throw new Error("Invalid SSO operation request response");
+  }
+  return {
+    schema_version: 1,
+    request_id: document.request_id,
+    kind: document.kind,
+    installation_id: document.installation_id,
+    target_id: document.target_id,
+    provider_alias: document.provider_alias,
+    owner_id: document.owner_id,
+    requested_by: document.requested_by,
+    requested_token_id: document.requested_token_id,
+    ...(optionalKeys.includes("request_nonce") ? { request_nonce: document.request_nonce as string } : {}),
+    ...(optionalKeys.includes("expected_realm_id") ? { expected_realm_id: document.expected_realm_id as string } : {}),
+    claim: claim === null ? null : {
+      expected_revision: claim.expected_revision as number,
+      expected_fingerprint: claim.expected_fingerprint as string,
+    },
+    grant: document.kind === "provider_grant" ? parseOperationGrant(document.grant) : null,
+  };
+}
+
+export function parseAdminSsoOperationRequest(value: unknown): AdminSsoOperationRequest {
+  const root = record(value);
+  if (
+    !hasExactKeys(root, OPERATION_REQUEST_KEYS) ||
+    root.schema_version !== 1 ||
+    !isUuid(root.request_id) ||
+    typeof root.request_sha256 !== "string" || !SHA256_PATTERN.test(root.request_sha256) ||
+    !OPERATION_REQUEST_STATUSES.includes(root.status as AdminSsoOperationRequestStatus) ||
+    !isTimestamp(root.created_at) ||
+    !isTimestamp(root.expires_at) ||
+    !isNullableText(root.requester_username, 255) ||
+    (root.decided_by !== null && !isUuid(root.decided_by)) ||
+    !isNullableText(root.decider_username, 255) ||
+    !isNullableTimestamp(root.decided_at) ||
+    !isNullableTimestamp(root.operation_expires_at) ||
+    !isNullableTimestamp(root.closed_at) ||
+    ((root.status === "approved" || root.status === "denied" || root.status === "collected") &&
+      (root.decided_by === null || root.decided_at === null))
+  ) {
+    throw new Error("Invalid SSO operation request response");
+  }
+  const request = parseOperationRequestDocument(root.request);
+  if (request.request_id !== root.request_id) {
+    throw new Error("Invalid SSO operation request response");
+  }
+  return {
+    schema_version: 1,
+    request_id: root.request_id,
+    request_sha256: root.request_sha256,
+    request,
+    status: root.status as AdminSsoOperationRequestStatus,
+    created_at: root.created_at,
+    expires_at: root.expires_at,
+    requester_username: root.requester_username,
+    decided_by: root.decided_by as string | null,
+    decider_username: root.decider_username,
+    decided_at: root.decided_at,
+    operation_expires_at: root.operation_expires_at,
+    closed_at: root.closed_at,
+  };
+}
+
+export function parseAdminSsoOperationRequests(value: unknown): AdminSsoOperationRequest[] {
+  const root = record(value);
+  const values = root?.requests;
+  if (
+    !hasExactKeys(root, ["schema_version", "requests"]) ||
+    root.schema_version !== 1 ||
+    !Array.isArray(values) ||
+    values.length > OPERATION_REQUEST_LIST_MAX
+  ) {
+    throw new Error("Invalid SSO operation request list response");
+  }
+  const requests = values.map(parseAdminSsoOperationRequest);
+  if (new Set(requests.map((request) => request.request_id)).size !== requests.length) {
+    throw new Error("Invalid SSO operation request list response");
+  }
+  return requests;
+}
+
+export async function getAdminSsoOperationRequests(): Promise<AdminSsoOperationRequest[]> {
+  const response = await fetch(`${API_BASE}/admin/sso/operation-requests`, {
+    credentials: "same-origin",
+    headers: adminSsoHeaders(),
+  });
+  if (!response.ok) await throwJsonApiError(response);
+  return parseAdminSsoOperationRequests(await response.json());
+}
+
+async function decideAdminSsoOperationRequest(
+  requestId: string,
+  decision: "approve" | "deny",
+  requestSha256: string,
+): Promise<AdminSsoOperationRequest> {
+  const response = await fetch(
+    `${API_BASE}/admin/sso/operation-requests/${encodeURIComponent(requestId)}/${decision}`,
+    {
+      method: "POST",
+      credentials: "same-origin",
+      headers: adminSsoHeaders({ mutation: true }),
+      body: JSON.stringify({ expected_request_sha256: requestSha256 }),
+    },
+  );
+  if (!response.ok) await throwJsonApiError(response);
+  return parseAdminSsoOperationRequest(await response.json());
+}
+
+/** Approve exactly the request digest the screen showed. */
+export const approveAdminSsoOperationRequest = (requestId: string, requestSha256: string) =>
+  decideAdminSsoOperationRequest(requestId, "approve", requestSha256);
+
+/** Deny exactly the request digest the screen showed. */
+export const denyAdminSsoOperationRequest = (requestId: string, requestSha256: string) =>
+  decideAdminSsoOperationRequest(requestId, "deny", requestSha256);
+
 // ── Auth (ordinary browser session) ──
+export interface AvatarState {
+  revision: string | null;
+  url: string | null;
+  width?: number;
+  height?: number;
+}
+
+export interface ProfileAvatarCapabilities {
+  supported: boolean;
+  can_upload: boolean;
+  can_remove: boolean;
+  reason: string | null;
+  max_upload_bytes: number;
+  allowed_content_types: string[];
+}
+
 export interface CurrentUser {
   user_id: string;
   username: string;
@@ -1043,8 +1600,13 @@ export interface CurrentUser {
   display_name: string | null;
   is_admin: boolean;
   auth_method: string;
+  account_kind?: "human" | "service";
   key_class: string | null;
+  avatar?: AvatarState;
+  profile_capabilities?: { avatar?: ProfileAvatarCapabilities };
 }
+
+export { getProfilePhotoBlob, uploadProfilePhoto, removeProfilePhoto } from "./api-profile-photo";
 
 export const getMe = (
   { redirectOnUnauthorized = true }: { redirectOnUnauthorized?: boolean } = {},
@@ -1062,12 +1624,8 @@ export interface OrdinaryLogoutResult {
 export async function logoutOrdinarySession(): Promise<OrdinaryLogoutResult> {
   const mode = _authMode === "sso" ? "sso" : "local";
   if (mode === "local") {
-    const legacyLogout = legacySsoLogoutUrl();
     setToken(null);
-    clearLegacySsoSession();
-    return legacyLogout
-      ? { mode: "sso", logout_url: legacyLogout }
-      : { mode, logout_url: "/auth" };
+    return { mode, logout_url: "/auth" };
   }
   const response = await authenticatedFetch(
     `${API_BASE}/auth/logout`,
@@ -1104,14 +1662,6 @@ export async function logoutOrdinarySession(): Promise<OrdinaryLogoutResult> {
   return { mode, logout_url: navigation.href };
 }
 
-/** Redeem the legacy one-time Keycloak callback code for an AKB Bearer JWT. */
-export const keycloakExchange = (code: string) =>
-  fetch(`${API_BASE}/auth/keycloak/exchange`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ code }),
-  }).then(parseAuthResponse);
-
 export const createPAT = (name: string, scopes?: string[], expires_days?: number) =>
   api<any>("/auth/tokens", { method: "POST", body: JSON.stringify({ name, scopes, expires_days }) });
 export const listPATs = () => api<{ tokens: import("./api-pat-issuance").PatMetadata[] }>("/auth/tokens");
@@ -1137,10 +1687,17 @@ export const listVaultTemplates = () =>
 // Several shell surfaces ask for these on the same navigation. Concurrent
 // identical reads share one request; nothing is kept after it settles.
 const inFlightReads = new Map<string, Promise<unknown>>();
+/** A foreground identity/ACL proof starts a new owner for shell reads. */
+export function clearSharedVaultReads() {
+  inFlightReads.clear();
+}
 function sharedRead<T>(path: string): Promise<T> {
   const pending = inFlightReads.get(path);
   if (pending) return pending as Promise<T>;
-  const request = api<T>(path).finally(() => inFlightReads.delete(path));
+  const request = api<T>(path).finally(() => {
+    // A detached old request must not delete its replacement's ownership.
+    if (inFlightReads.get(path) === request) inFlightReads.delete(path);
+  });
   inFlightReads.set(path, request);
   return request;
 }
@@ -1157,13 +1714,54 @@ export const createVault = (
   return api<any>(`/vaults?${params}`, { method: "POST" });
 };
 export const getVaultInfo = (vault: string) => sharedRead<any>(`/vaults/${vault}/info`);
-export const getVaultMembers = (vault: string) => api<{ members: any[] }>(`/vaults/${vault}/members`);
-export const grantAccess = (vault: string, user: string, role: string) =>
-  api<any>(`/vaults/${vault}/grant`, { method: "POST", body: JSON.stringify({ user, role }) });
-export const revokeAccess = (vault: string, user: string) =>
-  api<any>(`/vaults/${vault}/revoke`, { method: "POST", body: JSON.stringify({ user }) });
-export const transferOwnership = (vault: string, new_owner: string) =>
-  api<any>(`/vaults/${vault}/transfer`, { method: "POST", body: JSON.stringify({ new_owner }) });
+export interface UserIdentityRef {
+  id: string;
+  username: string;
+}
+
+export interface DirectoryUser extends UserIdentityRef {
+  display_name: string | null;
+  email: string;
+  account_kind: "human" | "service";
+  account_status: string;
+}
+
+export interface VaultMember extends DirectoryUser {
+  role: "reader" | "writer" | "admin" | "owner";
+  since?: string | null;
+}
+
+const userReferenceBody = (user: UserIdentityRef | string) =>
+  typeof user === "string"
+    ? { user }
+    : { user: user.username, user_id: user.id };
+
+export const getVaultMembers = (vault: string) =>
+  api<{ members: VaultMember[] }>(`/vaults/${vault}/members`);
+export const grantAccess = (
+  vault: string,
+  user: UserIdentityRef | string,
+  role: string,
+) =>
+  api<any>(`/vaults/${vault}/grant`, {
+    method: "POST",
+    body: JSON.stringify({ ...userReferenceBody(user), role }),
+  });
+export const revokeAccess = (vault: string, user: UserIdentityRef | string) =>
+  api<any>(`/vaults/${vault}/revoke`, {
+    method: "POST",
+    body: JSON.stringify(userReferenceBody(user)),
+  });
+export const transferOwnership = (vault: string, user: UserIdentityRef | string) => {
+  const reference = userReferenceBody(user);
+  return api<any>(`/vaults/${vault}/transfer`, {
+    method: "POST",
+    body: JSON.stringify({
+      new_owner: reference.user,
+      new_owner_id: "user_id" in reference ? reference.user_id : undefined,
+    }),
+  });
+};
 export const archiveVault = (vault: string) =>
   api<any>(`/vaults/${vault}/archive`, { method: "POST" });
 export const unarchiveVault = (vault: string) =>
@@ -1610,6 +2208,8 @@ export async function discardAsset(vault: string, fileId: string): Promise<void>
 }
 
 // ── Vault files ──
+import { notifyInventoryChanged as notifyConfirmedFileInventory } from "@/lib/inventory-refresh";
+
 export type FileUploadStage = "preparing" | "uploading" | "confirming";
 
 export interface VaultFileUploadOptions {
@@ -1639,6 +2239,69 @@ export interface VaultFileDeleteResult {
   deleted: true;
 }
 
+export class VaultFileUploadUncertainError extends Error {
+  readonly #session: AuthSessionSnapshot;
+
+  constructor(public readonly vault: string, public readonly fileId: string, cause: unknown, session = authSessionSnapshot()) {
+    super("The upload may already be saved, but its confirmation could not be verified. Check this upload before uploading the file again.", { cause });
+    this.name = "VaultFileUploadUncertainError";
+    this.#session = session;
+  }
+
+  checkUpload(): Promise<VaultFileUploadResult> {
+    return confirmVaultFileUpload(this.vault, this.fileId, this.#session);
+  }
+}
+
+function verifiedUploadResult(value: unknown, vault: string): VaultFileUploadResult {
+  const data = value as Partial<VaultFileUploadResult> | null;
+  if (!data || data.kind !== "file" || typeof data.uri !== "string" || !data.uri ||
+      typeof data.name !== "string" || typeof data.mime_type !== "string" ||
+      typeof data.size_bytes !== "number" || !Number.isFinite(data.size_bytes) || data.size_bytes < 0) {
+    throw new Error("The server returned an incomplete upload confirmation.");
+  }
+  return { ...data, vault } as VaultFileUploadResult;
+}
+
+/** Retry the same reservation and reconcile a lost success through the
+ * confirmed-only metadata read. Never reserve or delete a File here. */
+function requireUploadSession(session: AuthSessionSnapshot) {
+  if (!isCurrentAuthSession(session)) {
+    throw new Error("The account changed during upload. Check the file in the original account before uploading again.");
+  }
+}
+
+export async function confirmVaultFileUpload(
+  vault: string, fileId: string, session = authSessionSnapshot(),
+): Promise<VaultFileUploadResult> {
+  const path = `/files/${encodeURIComponent(vault)}/${encodeURIComponent(fileId)}`;
+  let failure: unknown;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    requireUploadSession(session);
+    try {
+      const data = await api<unknown>(`${path}/confirm`, { method: "POST" });
+      requireUploadSession(session);
+      return verifiedUploadResult(data, vault);
+    } catch (caught: unknown) {
+      failure = caught;
+      requireUploadSession(session);
+      try {
+        const data = await api<unknown>(path);
+        requireUploadSession(session);
+        const confirmed = verifiedUploadResult(data, vault);
+        notifyConfirmedFileInventory(vault);
+        return confirmed;
+      } catch {
+        // Pending uploads are intentionally absent from the metadata read.
+        // A failed observation is not authorization to roll back a File.
+      }
+      if (caught instanceof ApiError && caught.status >= 400 && caught.status < 500 &&
+          caught.status !== 408 && caught.status !== 429) break;
+    }
+  }
+  throw new VaultFileUploadUncertainError(vault, fileId, failure, session);
+}
+
 /**
  * Complete the backend's presigned file flow from the browser: reserve the
  * file record, PUT the bytes directly to object storage, then certify the
@@ -1650,6 +2313,7 @@ export async function uploadVaultFile(
   file: File,
   options: VaultFileUploadOptions = {},
 ): Promise<VaultFileUploadResult> {
+  const session = authSessionSnapshot();
   const mimeType = file.type || "application/octet-stream";
   const params = new URLSearchParams({
     filename: file.name,
@@ -1677,7 +2341,9 @@ export async function uploadVaultFile(
     throw new Error("The server returned an incomplete upload reservation.");
   }
 
+  let confirmationStarted = false;
   try {
+    requireUploadSession(session);
     if (!reservation.deduplicated) {
       options.onStageChange?.("uploading");
       const transfer = await fetch(reservation.upload_url, {
@@ -1691,23 +2357,32 @@ export async function uploadVaultFile(
     }
 
     options.onStageChange?.("confirming");
-    const confirm = await authenticatedFetch(
-      `${API_BASE}/files/${encodeURIComponent(vault)}/${encodeURIComponent(fileId)}/confirm`,
-      { method: "POST" },
-    );
-    if (!confirm.ok) await throwJsonApiError(confirm);
-    return confirm.json();
+    requireUploadSession(session);
+    confirmationStarted = true;
+    return await confirmVaultFileUpload(vault, fileId, session);
   } catch (error) {
-    // Best-effort rollback: pending reservations are otherwise cleaned by the
-    // backend worker, but immediate cleanup lets a user retry the same file now.
-    try {
-      await authenticatedFetch(
-        `${API_BASE}/files/${encodeURIComponent(vault)}/${encodeURIComponent(fileId)}`,
-        { method: "DELETE" },
-        { unauthorized: "preserve-session" },
-      );
-    } catch {
-      // The original transfer/confirmation error is the useful one to surface.
+    if (!confirmationStarted && !reservation.deduplicated && isCurrentAuthSession(session)) {
+      try {
+        const cleanup = await authenticatedFetch(
+          `${API_BASE}/files/${encodeURIComponent(vault)}/${encodeURIComponent(fileId)}/cancel-upload`,
+          { method: "POST" },
+          { unauthorized: "preserve-session" },
+        );
+        requireUploadSession(session);
+        if (!cleanup.ok) throw new Error("Pending upload cancellation could not be verified.", { cause: error });
+        const cancellation = await cleanup.json() as { state?: string };
+        if (cancellation.state === "confirmed") {
+          return await confirmVaultFileUpload(vault, fileId, session);
+        }
+        if (!["cancelled", "absent"].includes(cancellation.state || "")) {
+          throw new Error("Pending upload cancellation could not be verified.", { cause: error });
+        }
+      } catch (cleanupError) {
+        // Older servers can lack pending-only cancellation. Let their pending
+        // lifecycle expire; never fall back to an ordinary File DELETE.
+        requireUploadSession(session);
+        throw new VaultFileUploadUncertainError(vault, fileId, cleanupError, session);
+      }
     }
     throw error;
   }
@@ -1728,9 +2403,11 @@ export interface VaultFileDownloadResult {
 export async function getVaultFileDownloadUrl(
   vault: string,
   fileId: string,
+  signal?: AbortSignal,
 ): Promise<VaultFileDownloadResult> {
   const response = await authenticatedFetch(
     `${API_BASE}/files/${encodeURIComponent(vault)}/${encodeURIComponent(fileId)}/download`,
+    { signal },
   );
   if (!response.ok) await throwJsonApiError(response);
   return response.json() as Promise<VaultFileDownloadResult>;
@@ -1786,7 +2463,7 @@ export interface VaultTableInfo {
   name: string;
   description?: string;
   columns: VaultTableColumnInput[];
-  row_count: number;
+  row_count?: number;
   created_at?: string;
 }
 
@@ -1800,6 +2477,7 @@ export interface VaultTableQueryResult {
 }
 
 export interface VaultTableRowsQueryOptions {
+  countExact?: boolean;
   limit?: number;
   offset?: number;
   order?: string;
@@ -1834,8 +2512,8 @@ export const createVaultTable = (
     }),
   });
 
-export const listVaultTables = (vault: string) =>
-  api<{ items: VaultTableInfo[] }>(`/tables/${encodeURIComponent(vault)}`);
+export const listVaultTables = (vault: string, { includeRowCounts = true } = {}) =>
+  api<{ items: VaultTableInfo[] }>(`/tables/${encodeURIComponent(vault)}${includeRowCounts ? "" : "?include_row_counts=false"}`);
 
 export const listVaultTableRows = (
   vault: string,
@@ -1845,6 +2523,7 @@ export const listVaultTableRows = (
     offset = 0,
     order = "created_at.desc,id.desc",
     filters = [],
+    countExact = true,
     signal,
   }: VaultTableRowsQueryOptions = {},
 ) => {
@@ -1856,7 +2535,7 @@ export const listVaultTableRows = (
   for (const filter of filters) query.append(filter.column, filter.expression);
   return api<VaultTableQueryResult>(
     `/tables/${encodeURIComponent(vault)}/${encodeURIComponent(table)}/rows?${query}`,
-    { headers: { Prefer: "count=exact" }, signal },
+    { headers: countExact ? { Prefer: "count=exact" } : undefined, signal },
   );
 };
 
@@ -1867,6 +2546,7 @@ export async function getVaultTableRow(
   signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
   const result = await listVaultTableRows(vault, table, {
+    countExact: false,
     limit: 1,
     order: "id.asc",
     filters: [{ column: "id", expression: `eq.${rowId}` }],
@@ -1948,10 +2628,23 @@ export const deleteVaultTable = (vault: string, tableName: string) =>
 // ── Browse ──
 export type ArchiveScope = "unarchived" | "archived" | "all";
 
-export const browseVault = (vault: string, collection?: string, depth = 1, options: { archive_scope?: ArchiveScope } = {}) => {
+export interface BrowseOptions {
+  archive_scope?: ArchiveScope;
+  page_size?: number;
+  cursor?: string;
+  content_type?: "all" | "collections" | "resources" | "documents" | "tables" | "files";
+  name_query?: string;
+  signal?: AbortSignal;
+}
+
+export const browseVault = (vault: string, collection?: string, depth = 1, options: BrowseOptions = {}) => {
   const p = new URLSearchParams({ depth: String(depth) });
   if (collection) p.set("collection", collection);
   if (options.archive_scope) p.set("archive_scope", options.archive_scope);
+  if (options.page_size !== undefined) p.set("page_size", String(options.page_size));
+  if (options.cursor) p.set("cursor", options.cursor);
+  if (options.content_type) p.set("content_type", options.content_type);
+  if (options.name_query) p.set("name_query", options.name_query);
   return api<{
     archive_scope?: ArchiveScope;
     vault: string;
@@ -1963,9 +2656,14 @@ export const browseVault = (vault: string, collection?: string, depth = 1, optio
       path: string;
       summary?: string | null;
       description?: string | null;
+      ancestry?: { path: string; name: string }[] | null;
     } | null;
     items: any[];
-  }>(`/browse/${vault}?${p}`);
+    scanned?: number | null;
+    complete?: boolean | null;
+    next_cursor?: string | null;
+    name_query?: string | null;
+  }>(`/browse/${encodeURIComponent(vault)}?${p}`, { signal: options.signal });
 };
 
 export interface KnowledgeImportResult {
@@ -2105,12 +2803,29 @@ export const grepDocs = (query: string, vaults?: string[] | string, limit = 20, 
 };
 
 // ── Graph ──
+// Connection strength, separate from the relation name and from `kind`: an
+// implicit edge is always weak; an explicit (akb_link) edge is strong unless it
+// was made weak. Optional on the wire types so an older server stays valid.
+export type EdgeType = "strong" | "weak";
 export interface GraphApiNode {
   uri: string;
+  // The node's title; a document the vault does not hold is named by its path.
   name?: string;
   resource_type?: string;
   degree?: number | null;
   depth?: number | null;
+  // What the server knows about the resource, set only when it resolves in the
+  // vault and optional so an older server stays valid. `title` is a document's
+  // title or a table's / file's name; `doc_type`, `tags` and `path` are
+  // documents only.
+  title?: string;
+  doc_type?: string;
+  tags?: string[];
+  path?: string;
+  // When the resource last changed: ISO 8601 in UTC to the second
+  // (`2026-10-20T13:08:25Z`). Absent when the server has no time for it (or is
+  // older than this field), so a time filter must decide what absent means.
+  updated_at?: string;
 }
 export interface GraphApiEdge {
   source: string;
@@ -2119,6 +2834,7 @@ export interface GraphApiEdge {
   // 'implicit' (parsed from doc body) vs 'explicit' (akb_link). Present on
   // overview + BFS responses; optional so legacy callers stay valid.
   kind?: "implicit" | "explicit";
+  edge_type?: EdgeType;
 }
 // Build the canonical URI from (vault, path) before calling REST so
 // every call site presents the unified shape to the backend.
@@ -2126,7 +2842,15 @@ export interface GraphApiEdge {
 // `/coll/<path>/doc/<basename>` form transparently.
 import { docUri as _docUri } from "@/lib/uri";
 
-export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50) => {
+// GET /graph. With `uri` it is the neighbourhood walk; the server then also says
+// whether `limit` cut it short. Without it, the vault overview shape applies
+// (see GraphOverviewResponse). Optional so an older server stays valid.
+export interface GraphNeighborsResponse {
+  nodes: GraphApiNode[];
+  edges: GraphApiEdge[];
+  truncated?: boolean;
+}
+export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50, edgeType?: "strong" | "weak", direction: "outward" | "both" = "outward") => {
   // Backend 0.3.0 renamed the graph traversal radius from `depth`
   // to `hops` to disambiguate it from `browse?depth` (collection-tree
   // depth). The frontend mirrors the rename so call sites stay
@@ -2137,7 +2861,11 @@ export const getGraph = (vault: string, docPath?: string, hops = 2, limit = 50) 
   // canonical URI so the same backend endpoint can center the BFS correctly.
   if (docPath) p.set("uri", docPath.startsWith("akb://") ? docPath : _docUri(vault, docPath));
   else p.set("vault", vault);
-  return api<{ nodes: GraphApiNode[]; edges: GraphApiEdge[] }>(`/graph?${p}`);
+  // A neighbourhood walk of one strength (server 0.18+); an older server ignores it and returns every edge.
+  // A strong walk goes outward (outgoing edges, plus what was derived from a resource), like the map's own walk,
+  // unless the caller asks for both ways (the links that point at a resource as well).
+  if (docPath && edgeType) { p.set("edge_type", edgeType); if (edgeType === "strong" && direction === "outward") p.set("direction", "outward"); }
+  return api<GraphNeighborsResponse>(`/graph?${p}`);
 };
 
 // Whole-vault overview: the top-`topK` highest-degree nodes + induced edges,
@@ -2203,7 +2931,15 @@ export interface RelationRow {
   uri: string;          // the "other" side
   resource_type?: string;
   kind: "implicit" | "explicit";
+  edge_type?: EdgeType;
+  // The other side's title (its path when the vault does not hold it), plus the
+  // same optional fields as GraphApiNode.
   name?: string;
+  title?: string;
+  doc_type?: string;
+  tags?: string[];
+  path?: string;
+  updated_at?: string;
 }
 export const getRelations = (vault: string, docPath: string) => {
   // The relations endpoint accepts any typed resource URI. Document callers
@@ -2643,6 +3379,32 @@ export const listPublications = (vault: string, resource_type?: string) => {
   return api<{ publications: Publication[] }>(`/publications/${vault}${qs}`);
 };
 
+export type PublicLinkStatus = "active" | "all" | "unavailable";
+export type PublicLinkExpiry = "any" | "none" | "soon" | "long-running";
+export interface DirectoryPublication extends Publication {
+  resource_path: string;
+  availability: "active" | "expired" | "view-limit-reached";
+  can_unpublish: boolean;
+  unpublish_disabled_reason: string | null;
+}
+export interface PublicationDirectoryPage {
+  publications: DirectoryPublication[];
+  total: number;
+  complete: boolean;
+  next_cursor: string | null;
+  observed_at: string;
+}
+export const listPublicationDirectory = (options: {
+  vault?: string; q?: string; status?: PublicLinkStatus; expiry?: PublicLinkExpiry;
+  cursor?: string; page_size?: number; signal?: AbortSignal;
+}) => {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(options)) {
+    if (key !== "signal" && value !== undefined && value !== "") qs.set(key, String(value));
+  }
+  return api<PublicationDirectoryPage>(`/publications?${qs}`, { signal: options.signal });
+};
+
 export const deletePublication = (vault: string, slug: string) =>
   api<{ deleted: number }>(`/publications/${vault}/${slug}`, { method: "DELETE" });
 
@@ -2669,7 +3431,7 @@ export const previewTablePublicationQuery = (vault: string, sql: string) =>
   });
 
 export const searchUsers = (query?: string) =>
-  api<{ users: any[] }>(`/users/search${query ? `?q=${encodeURIComponent(query)}` : ""}`);
+  api<{ users: DirectoryUser[] }>(`/users/search${query ? `?q=${encodeURIComponent(query)}` : ""}`);
 
 // Agent memory is just another vault (`agent-memory-{username}`)
 // since v0.5.0 — read/write via the standard documents+browse API.
@@ -2687,11 +3449,37 @@ export interface AdminUser {
 export const adminListUsers = () => api<{ users: AdminUser[] }>("/admin/users");
 export const adminDeleteUser = (user_id: string) =>
   api<any>(`/admin/users/${user_id}`, { method: "DELETE" });
-export const changePassword = (current_password: string, new_password: string) =>
-  api<{ ok: true }>("/auth/change-password", {
-    method: "POST",
-    body: JSON.stringify({ current_password, new_password }),
-  });
+export async function changePassword(current_password: string, new_password: string): Promise<{ ok: true }> {
+  const snapshot = authSessionSnapshot();
+  try {
+    const receipt = await api<unknown>("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }, "preserve-session");
+    if (!receipt || typeof receipt !== "object" || !("ok" in receipt) || receipt.ok !== true) {
+      throw new ApiError("The password-change result could not be verified. Check your account before trying again.", 502, { code: "password_change_unverified" });
+    }
+    return { ok: true };
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 401) throw error;
+    // Older servers also use 401 for an incorrect current password. Prove the
+    // same session through /auth/me before classifying that as a form error.
+    // A real expired session still goes through the normal 401 expiry path.
+    if (!isCurrentAuthSession(snapshot)) {
+      error.name = "DeferredSessionError";
+      throw error;
+    }
+    const account = await getMe();
+    if (!account || typeof account.user_id !== "string" || !account.user_id || typeof account.username !== "string" || !account.username) {
+      throw new ApiError("Your session could not be verified. Check your account before trying again.", 502, { code: "session_proof_unverified" });
+    }
+    if (!isCurrentAuthSession(snapshot)) {
+      error.name = "DeferredSessionError";
+      throw error;
+    }
+    throw new ApiError("Current password is incorrect", 400, { code: "current_password_incorrect" });
+  }
+}
 export const updateProfile = (patch: { display_name?: string; email?: string }) =>
   api<{ updated: true; username: string; display_name: string | null; email: string }>(
     "/auth/me",

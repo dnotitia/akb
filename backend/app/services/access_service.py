@@ -43,6 +43,7 @@ from app.services.role_sync import get_role_sync
 from app.services.uri_service import vault_uri
 from app.services.write_lane import run_compensation, run_git_write
 from app.util.errors import NOT_FOUND, err
+from app.util.text import to_nfc
 
 logger = logging.getLogger("akb.access")
 
@@ -53,6 +54,45 @@ VALID_PUBLIC_ACCESS = {"none", "reader", "writer"}
 # for these (reads are never scope-restricted: a scoped agent still reads
 # broadly, the scope bounds WRITES).
 _MUTATING_ROLES = frozenset({"writer", "admin", "owner"})
+
+
+async def _resolve_user_reference(
+    conn,
+    *,
+    username: str | None,
+    user_id: str | None,
+):
+    """Resolve an API compatibility handle to one canonical user UUID.
+
+    New clients send ``user_id`` and may include ``username`` as a readable
+    snapshot.  Older MCP/REST clients keep working with username alone.  When
+    both are present they must describe the same row, preventing a stale UI
+    from mutating a different account after a future handle rename.
+    """
+    if user_id is not None:
+        try:
+            parsed_id = uuid.UUID(user_id)
+        except (TypeError, ValueError):
+            raise ValidationError("user_id must be a UUID") from None
+        target = await conn.fetchrow(
+            "SELECT id, username, is_admin FROM users WHERE id = $1", parsed_id
+        )
+        if target is None:
+            raise NotFoundError("User", user_id)
+        if username is not None and target["username"] != username:
+            raise ConflictError(
+                "User reference is stale. Refresh the member list and try again.",
+                code="user_reference_mismatch",
+            )
+        return target
+    if not username:
+        raise ValidationError("user or user_id is required")
+    target = await conn.fetchrow(
+        "SELECT id, username, is_admin FROM users WHERE username = $1", username
+    )
+    if target is None:
+        raise NotFoundError("User", username)
+    return target
 
 WRITE_ACTION_WILDCARD = "*"
 FILE_UPLOAD_WRITE_ACTION = "file_upload"
@@ -91,6 +131,17 @@ def authorized_vault_id() -> str | None:
     vault cannot be replayed against a new vault with the same name.
     """
     return _authorized_vault_id.get()
+
+
+def checked_vault_id(name: str, resolved_id: uuid.UUID | None) -> uuid.UUID:
+    """Reject a replacement Vault before reading its documents or writing to it."""
+    if resolved_id is None:
+        raise NotFoundError("Vault", name)
+    approved_name = authorized_vault()
+    if approved_name is not None and to_nfc(approved_name) == to_nfc(name):
+        if authorized_vault_id() != str(resolved_id):
+            raise ConflictError("Vault identity changed after authorization")
+    return resolved_id
 
 
 def reset_authorized_vault() -> None:
@@ -421,22 +472,26 @@ async def _check_vault_access_impl(
         if vault["owner_id"] == uid:
             return {"vault_id": vault["id"], "role": "owner", "status": vault["status"], "role_source": "member"}
 
-        # Public vault access (none / reader / writer)
-        public_access = vault.get("public_access", "none")
-        if public_access != "none" and _role_level(required_role) <= _role_level(public_access):
-            return {"vault_id": vault["id"], "role": public_access, "status": vault["status"], "role_source": "public"}
-
-        # Check vault_access table
+        # Public policy and explicit membership are independent grants. Read
+        # both before choosing the highest role, even for a reader check:
+        # get_vault_info uses that result to describe the caller's authority.
         access = await conn.fetchrow(
             "SELECT role FROM vault_access WHERE vault_id = $1 AND user_id = $2",
             vault["id"], uid,
         )
 
-        user_role = access["role"] if access else None
+        member_role = access["role"] if access else None
+        public_role = vault.get("public_access", "none")
+        public_is_stronger = _role_level(public_role) > _role_level(member_role or "")
+        user_role = public_role if public_is_stronger else member_role
         if not user_role or _role_level(user_role) < _role_level(required_role):
             raise ForbiddenError(f"Requires '{required_role}' role on vault '{vault_name}'")
 
-        return {"vault_id": vault["id"], "role": user_role, "status": vault["status"], "role_source": "member"}
+        return {
+            "vault_id": vault["id"], "role": user_role,
+            "status": vault["status"],
+            "role_source": "public" if public_is_stronger else "member",
+        }
 
 
 async def check_delegated_vault_writer(user_id: str, vault_name: str) -> dict:
@@ -518,8 +573,9 @@ async def get_user_role(user_id: str, vault_name: str) -> str | None:
 # ── Grant / Revoke ───────────────────────────────────────────
 
 async def grant_access(
-    granter_id: str, vault_name: str, target_username: str, role: str,
-    *, source_key: str = DIRECT_SOURCE_KEY, revision: int | None = None,
+    granter_id: str, vault_name: str, target_username: str | None, role: str,
+    *, target_user_id: str | None = None,
+    source_key: str = DIRECT_SOURCE_KEY, revision: int | None = None,
 ) -> dict:
     """Grant vault access to a user. Granter must be owner or admin.
 
@@ -571,11 +627,12 @@ async def grant_access(
                         raise ForbiddenError(
                             f"Requires 'admin' role on vault '{vault_name}'"
                         )
-            target = await conn.fetchrow(
-                "SELECT id, username, is_admin FROM users WHERE username = $1", target_username,
+            target = await _resolve_user_reference(
+                conn,
+                username=target_username,
+                user_id=target_user_id,
             )
-            if not target:
-                raise NotFoundError("User", target_username)
+            resolved_username = target["username"]
             outcome = await apply_contribution(
                 conn, vault["id"], target["id"], role,
                 source_key=source_key, granted_by=granter_uid, revision=revision,
@@ -591,7 +648,7 @@ async def grant_access(
                 actor_id=str(granter_uid),
                 payload={
                     "vault": vault_name,
-                    "user": target_username,
+                    "user": resolved_username,
                     "role": role,
                     "target_user_id": str(target["id"]),
                     "target_is_owner": vault["owner_id"] == target["id"],
@@ -605,10 +662,11 @@ async def grant_access(
             )
             await get_role_sync().sync_vault_user_in_conn(conn, vault["id"], target["id"])
 
-    logger.info("Granted %s role to %s on vault %s", role, target_username, vault_name)
+    logger.info("Granted %s role to %s on vault %s", role, resolved_username, vault_name)
     return {
         "vault": vault_name,
-        "user": target_username,
+        "user": resolved_username,
+        "user_id": str(target["id"]),
         "role": role,
         "source_key": source_key,
         "effective_role": outcome.effective_role,
@@ -620,8 +678,9 @@ async def grant_access(
 
 
 async def revoke_access(
-    revoker_id: str, vault_name: str, target_username: str,
-    *, source_key: str | None = None, revision: int | None = None,
+    revoker_id: str, vault_name: str, target_username: str | None,
+    *, target_user_id: str | None = None,
+    source_key: str | None = None, revision: int | None = None,
 ) -> dict:
     """Revoke vault access from a user. Revoker must be owner or admin.
 
@@ -668,11 +727,12 @@ async def revoke_access(
                         raise ForbiddenError(
                             f"Requires 'admin' role on vault '{vault_name}'"
                         )
-            target = await conn.fetchrow(
-                "SELECT id, is_admin FROM users WHERE username = $1", target_username,
+            target = await _resolve_user_reference(
+                conn,
+                username=target_username,
+                user_id=target_user_id,
             )
-            if not target:
-                raise NotFoundError("User", target_username)
+            resolved_username = target["username"]
             if vault["owner_id"] == target["id"]:
                 raise ForbiddenError(
                     "Cannot revoke owner's access. Use transfer_ownership instead."
@@ -700,7 +760,7 @@ async def revoke_access(
                 actor_id=str(revoker_uid),
                 payload={
                     "vault": vault_name,
-                    "user": target_username,
+                    "user": resolved_username,
                     "source_key": source_key,
                     "target_user_id": str(target["id"]),
                     "target_is_admin": bool(target.get("is_admin")),
@@ -713,10 +773,11 @@ async def revoke_access(
             )
             await get_role_sync().sync_vault_user_in_conn(conn, vault["id"], target["id"])
 
-    logger.info("Revoked access for %s on vault %s", target_username, vault_name)
+    logger.info("Revoked access for %s on vault %s", resolved_username, vault_name)
     return {
         "vault": vault_name,
-        "user": target_username,
+        "user": resolved_username,
+        "user_id": str(target["id"]),
         "source_key": source_key,
         "effective_role": outcome.effective_role,
         "applied": outcome.applied,
@@ -743,7 +804,12 @@ async def list_vault_members(user_id: str, vault_name: str) -> list[dict]:
         vault = await conn.fetchrow("SELECT id, owner_id FROM vaults WHERE name = $1", vault_name)
 
         # Get owner
-        owner = await conn.fetchrow("SELECT id, username, display_name, email FROM users WHERE id = $1", vault["owner_id"])
+        owner = await conn.fetchrow(
+            """SELECT id, username, display_name, email, account_kind,
+                      account_status
+                 FROM users WHERE id = $1""",
+            vault["owner_id"],
+        )
         members = []
         if owner:
             members.append({
@@ -751,13 +817,16 @@ async def list_vault_members(user_id: str, vault_name: str) -> list[dict]:
                 "username": owner["username"],
                 "display_name": owner["display_name"],
                 "email": owner["email"],
+                "account_kind": owner["account_kind"],
+                "account_status": owner["account_status"],
                 "role": "owner",
             })
 
         # Get other members
         rows = await conn.fetch(
             """
-            SELECT u.id, u.username, u.display_name, u.email, va.role, va.created_at
+            SELECT u.id, u.username, u.display_name, u.email,
+                   u.account_kind, u.account_status, va.role, va.created_at
             FROM vault_access va
             JOIN users u ON va.user_id = u.id
             WHERE va.vault_id = $1
@@ -771,6 +840,8 @@ async def list_vault_members(user_id: str, vault_name: str) -> list[dict]:
                 "username": r["username"],
                 "display_name": r["display_name"],
                 "email": r["email"],
+                "account_kind": r["account_kind"],
+                "account_status": r["account_status"],
                 "role": r["role"],
                 "since": r["created_at"].isoformat() if r["created_at"] else None,
             })
@@ -863,6 +934,35 @@ async def explain_vault_access(
     }
 
 
+async def list_member_active_app_vaults(user_id: str, app_id: uuid.UUID) -> list[dict]:
+    """Read member Vault summaries with a canonical active installation in one query."""
+    pool = await get_pool()
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT v.id, v.name, v.description, v.status, v.created_at,
+                   CASE WHEN v.owner_id = $1 THEN 'owner'
+                        WHEN va.role = 'admin' THEN 'admin'
+                        WHEN va.role = 'writer' OR v.public_access = 'writer' THEN 'writer'
+                        ELSE 'reader' END AS role,
+                   vwp.managed_by
+              FROM vaults v
+              LEFT JOIN vault_access va ON va.vault_id = v.id AND va.user_id = $1
+              LEFT JOIN vault_write_policy vwp ON vwp.vault_id = v.id
+             WHERE (v.owner_id = $1 OR va.role = ANY($3::text[]))
+               AND EXISTS (SELECT 1 FROM vault_app_installations i
+                            WHERE i.vault_id = v.id AND i.app_id = $2
+                              AND i.lifecycle = 'active')
+             ORDER BY v.name, v.id
+            """,
+            uuid.UUID(user_id), app_id, ["reader", "writer", "admin"],
+        )
+    return [{"id": str(r["id"]), "name": r["name"], "description": r["description"],
+             "status": r["status"], "role": r["role"], "managed_by": r["managed_by"],
+             "created_at": r["created_at"].isoformat() if r["created_at"] else None}
+            for r in rows]
+
+
 async def list_accessible_vaults(user_id: str, *, conn=None) -> list[dict]:
     """List all readable vaults; an optional connection keeps aggregate reads
     on the same snapshot as this directory's authoritative access policy."""
@@ -896,7 +996,12 @@ async def list_accessible_vaults(user_id: str, *, conn=None) -> list[dict]:
         rows = await conn.fetch(
             """
             SELECT v.id, v.name, v.description, v.status, v.created_at,
-                   COALESCE(va.role, CASE WHEN v.owner_id = $1 THEN 'owner' WHEN v.public_access != 'none' THEN v.public_access END) as role,
+                   CASE
+                       WHEN v.owner_id = $1 OR va.role = 'owner' THEN 'owner'
+                       WHEN va.role = 'admin' THEN 'admin'
+                       WHEN va.role = 'writer' OR v.public_access = 'writer' THEN 'writer'
+                       WHEN va.role = 'reader' OR v.public_access = 'reader' THEN 'reader'
+                   END as role,
                    vwp.managed_by
             FROM vaults v
             LEFT JOIN vault_access va ON v.id = va.vault_id AND va.user_id = $1
@@ -1136,7 +1241,13 @@ def _coerce_example(v):
 
 # ── Transfer ownership ──────────────────────────────────────
 
-async def transfer_ownership(owner_id: str, vault_name: str, new_owner_username: str) -> dict:
+async def transfer_ownership(
+    owner_id: str,
+    vault_name: str,
+    new_owner_username: str | None,
+    *,
+    new_owner_user_id: str | None = None,
+) -> dict:
     """Transfer vault ownership. The current owner or a system admin can do this.
 
     All three mutations (owner update, old-owner-to-admin grant, new-owner
@@ -1174,12 +1285,12 @@ async def transfer_ownership(owner_id: str, vault_name: str, new_owner_username:
                 raise ConflictError(
                     "owner_id moved during transfer (another transfer won the race)"
                 )
-            new_owner = await conn.fetchrow(
-                "SELECT id, username FROM users WHERE username = $1",
-                new_owner_username,
+            new_owner = await _resolve_user_reference(
+                conn,
+                username=new_owner_username,
+                user_id=new_owner_user_id,
             )
-            if not new_owner:
-                raise NotFoundError("User", new_owner_username)
+            resolved_username = new_owner["username"]
 
             await conn.execute(
                 "UPDATE vaults SET owner_id = $1 WHERE id = $2",
@@ -1204,15 +1315,20 @@ async def transfer_ownership(owner_id: str, vault_name: str, new_owner_username:
                 payload={
                     "vault": vault_name,
                     "from_user_id": str(vault["owner_id"]),
-                    "to_username": new_owner_username,
+                    "to_username": resolved_username,
                     "to_user_id": str(new_owner["id"]),
                 },
             )
             await get_role_sync().sync_vault_user_in_conn(conn, vault["id"], new_owner["id"])
             await get_role_sync().sync_vault_user_in_conn(conn, vault["id"], vault["owner_id"])
 
-    logger.info("Transferred ownership of %s to %s", vault_name, new_owner_username)
-    return {"vault": vault_name, "new_owner": new_owner_username, "transferred": True}
+    logger.info("Transferred ownership of %s to %s", vault_name, resolved_username)
+    return {
+        "vault": vault_name,
+        "new_owner": resolved_username,
+        "new_owner_id": str(new_owner["id"]),
+        "transferred": True,
+    }
 
 
 # ── User search ──────────────────────────────────────────────
@@ -1241,17 +1357,32 @@ async def search_users(query: str | None = None, limit: int = 20) -> list[dict]:
         if query:
             rows = await conn.fetch(
                 """
-                SELECT id, username, display_name, email
+                SELECT id, username, display_name, email,
+                       account_kind, account_status
                 FROM users
-                WHERE username ILIKE $1 OR display_name ILIKE $1 OR email ILIKE $1
-                ORDER BY username
+                WHERE account_status = 'active'
+                  AND (username ILIKE $1 OR display_name ILIKE $1 OR email ILIKE $1)
+                ORDER BY
+                    CASE
+                        WHEN lower(username) = lower($3) THEN 0
+                        WHEN lower(username) LIKE lower($3) || '%' THEN 1
+                        WHEN lower(email) = lower($3) THEN 2
+                        WHEN display_name ILIKE $1 THEN 3
+                        ELSE 4
+                    END,
+                    username
                 LIMIT $2
                 """,
-                f"%{query}%", limit,
+                f"%{query}%", limit, query,
             )
         else:
             rows = await conn.fetch(
-                "SELECT id, username, display_name, email FROM users ORDER BY username LIMIT $1",
+                """SELECT id, username, display_name, email,
+                          account_kind, account_status
+                     FROM users
+                    WHERE account_status = 'active'
+                    ORDER BY username
+                    LIMIT $1""",
                 limit,
             )
 
@@ -1261,6 +1392,8 @@ async def search_users(query: str | None = None, limit: int = 20) -> list[dict]:
             "username": r["username"],
             "display_name": r["display_name"],
             "email": r["email"],
+            "account_kind": r["account_kind"],
+            "account_status": r["account_status"],
         }
         for r in rows
     ]
@@ -2074,12 +2207,17 @@ async def delete_user_account(user_id: str) -> dict:
     async with pool.acquire() as conn:
         # Detach residual references rather than deleting the artifacts
         async with role_authority_transaction(conn):
+            # Serialize with avatar publication before reading its cleanup
+            # snapshot. The remote candidate PUT never holds this user lock.
+            await conn.fetchrow("SELECT id FROM users WHERE id=$1 FOR UPDATE", uid)
             await conn.execute("UPDATE vault_access SET granted_by = NULL WHERE granted_by = $1", uid)
             await conn.execute(
                 "UPDATE vault_access_contributions SET granted_by = NULL WHERE granted_by = $1",
                 uid,
             )
             await conn.execute("UPDATE publications SET created_by = NULL WHERE created_by = $1", uid)
+            from app.repositories.user_avatars_repo import enqueue_account_cleanup
+            await enqueue_account_cleanup(conn, uid)
             # CASCADE handles tokens + vault_access.user_id + the bases behind it
             await conn.execute("DELETE FROM users WHERE id = $1", uid)
 

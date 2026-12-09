@@ -49,6 +49,7 @@ const secondRowId = "7bc274f9-7fb5-4e31-9876-c0a23827495d";
 const notes =
   "Root cause: the gateway retried every failed request until the connection pool was exhausted, " +
   "so new sessions queued behind stale ones and the health check timed out before failover began.";
+const CAPPED = `${notes.slice(0, 120)}…`;
 // Longer than the 600-character display limit of wrapped cells.
 const longNotes = [notes, notes, notes, notes].join(" ");
 const steps = "Drain the gateway\nRotate the pool\n\nConfirm recovery";
@@ -61,7 +62,6 @@ const metadata = {
 const reader = { role: "reader", is_archived: false, is_external_git: false };
 const writer = { role: "writer", is_archived: false, is_external_git: false };
 const WRAP_TEXT_KEY = "akb.tableWrapText";
-const CAPPED_NOTES = /^Root cause:.*\(show full value\)$/;
 
 function firstRow(overrides: Record<string, unknown> = {}) {
   return {
@@ -90,12 +90,12 @@ function renderTable() {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, staleTime: 0 } },
   });
-  return render(
+  const content = (revision = 0, checking = false) => (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={["/vault/ops/table/incidents"]}>
         <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
-          <CurrentUserProvider user={null} revision={0} checking={false}>
-            <ResourceLocationProvider identity="test-account" revision={0} checking={false}>
+          <CurrentUserProvider user={null} revision={revision} checking={checking}>
+            <ResourceLocationProvider identity="test-account" revision={revision} checking={checking}>
               <Routes>
                 <Route path="/vault/:name/table/:table" element={<TablePage />} />
               </Routes>
@@ -103,13 +103,33 @@ function renderTable() {
           </CurrentUserProvider>
         </VaultRefreshProvider>
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+  const view = render(content());
+  return {
+    ...view,
+    beginAccessCheck: () => view.rerender(content(0, true)),
+    reverifyAccess: () => view.rerender(content(1)),
+  };
 }
 
 /** The grid has rendered its first row. */
 async function gridReady() {
   await screen.findByText("API outage");
+}
+
+/** How the grid names a data cell, by its column and 1-based row number. */
+function cellName(columnName: string, rowNumber = 1) {
+  return `Row ${rowNumber}, ${columnName}. Press Enter to inspect full value.`;
+}
+
+/** A data cell: the <td> that holds the grid's roving tab stop when focused. */
+function cell(columnName: string, rowNumber = 1) {
+  return screen.getByRole("cell", { name: cellName(columnName, rowNumber) });
+}
+
+function findCell(columnName: string, rowNumber = 1) {
+  return screen.findByRole("cell", { name: cellName(columnName, rowNumber) });
 }
 
 /** The expanded value region of a cell. */
@@ -125,19 +145,19 @@ function queryValueRegion(columnName: string, rowNumber = 1) {
 function dataCells(row?: HTMLElement) {
   return (row ? within(row) : screen)
     .getAllByRole("cell")
-    .filter((cell) => cell.hasAttribute("data-wrap"));
+    .filter((candidate) => candidate.hasAttribute("data-wrap"));
 }
 
-/** A collapsed cell's content box: a button while part of the value is hidden, else a plain div. */
-function cellBox(cell: HTMLElement) {
-  return cell.firstElementChild as HTMLElement;
+/** A collapsed cell's content box, the plain container around its text. */
+function cellBox(td: HTMLElement) {
+  return td.firstElementChild as HTMLElement;
 }
 
 /** The data cell whose text starts with `text`. */
 function cellWithText(text: string) {
-  const cell = dataCells().find((candidate) => candidate.textContent?.startsWith(text));
-  if (!cell) throw new Error(`No data cell starts with ${text}`);
-  return cell;
+  const found = dataCells().find((candidate) => candidate.textContent?.startsWith(text));
+  if (!found) throw new Error(`No data cell starts with ${text}`);
+  return found;
 }
 
 /** Row `n` of the grid body (1-based). */
@@ -198,11 +218,6 @@ async function focusedDuring(action: () => Promise<void>) {
   return focused;
 }
 
-/** A collapsed cell's button, named "… (show full value)". */
-function isCellButton(element: Element) {
-  return element.tagName === "BUTTON" && /\(show full value\)$/.test(element.textContent ?? "");
-}
-
 /** The two ways a person collapses an expanded cell, with the value region focused. */
 const COLLAPSE_WITH: [string, (user: ReturnType<typeof userEvent.setup>) => Promise<void>][] = [
   ["Escape", (user) => user.keyboard("{Escape}")],
@@ -244,28 +259,29 @@ describe("table cell expansion", () => {
   it("expands a cell cut by the display limit in place, without a dialog", async () => {
     const user = userEvent.setup();
     renderTable();
-    const cell = await screen.findByRole("button", { name: CAPPED_NOTES });
-    expect(cell).toHaveTextContent(`${notes.slice(0, 120)}…`);
-    expect(cell).toHaveAttribute("aria-expanded", "false");
-    expect(cell).not.toHaveAttribute("aria-haspopup");
-    const td = cell.closest("td")!;
-    const row = cell.closest("tr")!;
+    const td = await findCell("notes");
+    expect(td).toHaveTextContent(CAPPED);
+    expect(td).toHaveClass("cursor-pointer");
+    expect(td).not.toHaveAttribute("aria-haspopup");
+    expect(within(td).queryByRole("button")).not.toBeInTheDocument();
+    const row = td.closest("tr")!;
 
-    await user.click(cell);
+    await user.click(within(td).getByText(CAPPED));
 
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(within(td).getByRole("button", { name: "Collapse" })).toHaveAttribute("aria-expanded", "true");
-    expect(within(td).queryByRole("button", { name: CAPPED_NOTES })).not.toBeInTheDocument();
+    expect(td).not.toHaveClass("cursor-pointer");
     const region = within(row).getByRole("region", { name: "notes, row 1" });
     expect(td).toContainElement(region);
     expect(region.textContent).toBe(notes);
+    expect(region).toHaveFocus();
     expect(td).toHaveClass("align-top");
   });
 
   it("shows an object as indented JSON and a string with its line breaks", async () => {
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: /^\{"service":"gateway"/ }));
+    await user.click(await findCell("metadata"));
 
     const json = valueRegion("metadata");
     expect(json.querySelector("pre")?.textContent).toBe(
@@ -282,7 +298,7 @@ describe("table cell expansion", () => {
     );
     expect(json.textContent).toBe(formatCellValue(metadata).text);
 
-    await user.click(screen.getByRole("button", { name: /^Drain the gateway/ }));
+    await user.click(cell("steps"));
     const text = valueRegion("steps").firstElementChild;
     expect(text?.textContent).toBe(steps);
     expect(text).toHaveClass("whitespace-pre-wrap");
@@ -292,7 +308,7 @@ describe("table cell expansion", () => {
     const user = userEvent.setup();
     const writeText = stubClipboard();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
+    await user.click(await findCell("notes"));
     const region = valueRegion("notes");
 
     listRowsMock.mockResolvedValue(rowsResponse({ notes: null }));
@@ -317,13 +333,15 @@ describe("table cell expansion", () => {
     const writeText = stubClipboard();
     renderTable();
 
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
+    await user.click(await findCell("notes"));
     const notesCell = valueRegion("notes").closest("td")!;
     await user.click(within(notesCell).getByRole("button", { name: "Copy value" }));
     expect(writeText).toHaveBeenLastCalledWith(notes);
     expect(await within(notesCell).findByRole("button", { name: "Copy value: copied" })).toBeInTheDocument();
+    // Copying keeps the cell open.
+    expect(valueRegion("notes")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /^\{"service":"gateway"/ }));
+    await user.click(cell("metadata"));
     const metadataCell = valueRegion("metadata").closest("td")!;
     await user.click(within(metadataCell).getByRole("button", { name: "Copy value" }));
     expect(writeText).toHaveBeenLastCalledWith(JSON.stringify(metadata, null, 2));
@@ -332,63 +350,115 @@ describe("table cell expansion", () => {
   it("lets a reader without row permissions expand a cell", async () => {
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
+    await user.click(await findCell("notes"));
 
     expect(screen.queryByRole("button", { name: "Actions for row 1" })).not.toBeInTheDocument();
     expect(valueRegion("notes")).toHaveTextContent(notes);
   });
 
-  it("makes only partly hidden cells tab stops, and expands and collapses from the keyboard", async () => {
+  it("gives the grid one roving tab stop, and expands and collapses from the keyboard", async () => {
     const user = userEvent.setup();
-    renderTable();
-    const capped = await screen.findByRole("button", { name: CAPPED_NOTES });
-    expect(capped).toHaveAttribute("tabindex", "0");
+    const { container } = renderTable();
+    await gridReady();
+    const first = cell("id");
+    const expectTabStop = (expected: HTMLElement) => {
+      const stops = container.querySelectorAll('[data-cell-row][tabindex="0"]');
+      expect(stops).toHaveLength(1);
+      expect(stops[0]).toBe(expected);
+    };
+    expectTabStop(first);
 
     // From the last column header's last control, its resize separator, Tab
-    // skips the fully visible id and title cells.
+    // reaches that one cell and leaves the grid's other cells to the arrow keys.
     screen.getByRole("separator", { name: "Resize created_at column" }).focus();
     await user.tab();
-    expect(capped).toHaveFocus();
+    expect(first).toHaveFocus();
+    await user.keyboard("{ArrowRight}{ArrowRight}");
+    const notesCell = cell("notes");
+    expect(notesCell).toHaveFocus();
+    expectTabStop(notesCell);
 
     await user.keyboard("{Enter}");
     expect(valueRegion("notes")).toHaveFocus();
     expect(valueRegion("notes")).toHaveAttribute("tabindex", "0");
+    // Arrow keys inside the value scroll it; they do not move between cells.
+    await user.keyboard("{ArrowRight}{ArrowDown}");
+    expect(valueRegion("notes")).toHaveFocus();
+    expectTabStop(notesCell);
 
     await user.keyboard("{Escape}");
     expect(queryValueRegion("notes")).not.toBeInTheDocument();
-    const collapsed = screen.getByRole("button", { name: CAPPED_NOTES });
-    expect(collapsed).toHaveAttribute("aria-expanded", "false");
-    expect(collapsed).toHaveFocus();
+    expect(notesCell).toHaveFocus();
 
     await user.keyboard(" ");
     expect(valueRegion("notes")).toHaveFocus();
   });
 
+  it("expands a fully visible value from the keyboard too, so the keyboard can copy it", async () => {
+    const user = userEvent.setup();
+    const writeText = stubClipboard();
+    renderTable();
+    await gridReady();
+    const title = cell("title");
+    expect(title).not.toHaveClass("cursor-pointer");
+    title.focus();
+
+    await user.keyboard("{Enter}");
+    expect(valueRegion("title")).toHaveFocus();
+    expect(valueRegion("title")).toHaveTextContent("API outage");
+    await user.tab();
+    expect(within(title).getByRole("button", { name: "Copy value" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(writeText).toHaveBeenLastCalledWith("API outage");
+
+    await user.keyboard("{Escape}");
+    expect(queryValueRegion("title")).not.toBeInTheDocument();
+    expect(title).toHaveFocus();
+  });
+
+  it("collapses an expanded cell from Escape on the cell itself, and Enter there returns to its value", async () => {
+    const user = userEvent.setup();
+    renderTable();
+    const td = await findCell("notes");
+    await user.click(td);
+    td.focus();
+
+    await user.keyboard("{Enter}");
+    expect(valueRegion("notes")).toHaveFocus();
+    td.focus();
+    await user.keyboard("{Escape}");
+    expect(queryValueRegion("notes")).not.toBeInTheDocument();
+    expect(td).toHaveFocus();
+  });
+
   it("collapses from the Collapse button and returns focus to the cell", async () => {
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
-    const td = valueRegion("notes").closest("td")!;
+    const td = await findCell("notes");
+    await user.click(td);
 
     await user.click(within(td).getByRole("button", { name: "Collapse" }));
 
     expect(queryValueRegion("notes")).not.toBeInTheDocument();
-    expect(within(td).getByRole("button", { name: CAPPED_NOTES })).toHaveFocus();
+    expect(td).toHaveFocus();
+    expect(td).toHaveTextContent(CAPPED);
   });
 
-  it("moves focus to the records when the collapsed value no longer hides anything", async () => {
+  it("returns focus to the cell even when its collapsed value no longer hides anything", async () => {
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
+    const td = await findCell("notes");
+    await user.click(td);
     const region = valueRegion("notes");
     listRowsMock.mockResolvedValue(rowsResponse({ notes: "Pool exhausted" }));
     await user.click(screen.getByRole("button", { name: "Refresh records" }));
     await waitFor(() => expect(region).toHaveTextContent("Pool exhausted"));
 
-    await user.click(within(region.closest("td")!).getByRole("button", { name: "Collapse" }));
+    await user.click(within(td).getByRole("button", { name: "Collapse" }));
 
-    expect(within(cellWithText("Pool exhausted")).queryByRole("button")).not.toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Records for incidents" })).toHaveFocus();
+    expect(td).toHaveFocus();
+    expect(td).toHaveTextContent("Pool exhausted");
+    expect(td).not.toHaveClass("cursor-pointer");
   });
 
   it("keeps several cells open and top-aligns only the rows that hold one", async () => {
@@ -400,8 +470,8 @@ describe("table cell expansion", () => {
     renderTable();
     await screen.findByRole("button", { name: "Actions for row 2" });
 
-    await user.click(within(bodyRow(1)).getByRole("button", { name: CAPPED_NOTES }));
-    await user.click(within(bodyRow(1)).getByRole("button", { name: /^Drain the gateway/ }));
+    await user.click(cell("notes", 1));
+    await user.click(cell("steps", 1));
     expect(valueRegion("notes")).toHaveTextContent(notes);
     expect(valueRegion("steps").textContent).toBe(steps);
 
@@ -410,13 +480,13 @@ describe("table cell expansion", () => {
     expect(rowNumber).toHaveClass("align-top", "leading-5");
     expect(screen.getByRole("button", { name: "Actions for row 1" }).closest("td"))
       .toHaveClass("align-top", "pt-0.5", "pb-1.5");
-    const collapsed = dataCells(bodyRow(1)).filter((cell) => !within(cell).queryByRole("region"));
+    const collapsed = dataCells(bodyRow(1)).filter((candidate) => !within(candidate).queryByRole("region"));
     expect(collapsed).toHaveLength(5);
-    for (const cell of collapsed) {
+    for (const candidate of collapsed) {
       // The cell too: Firefox does not stretch the box to a taller row.
-      expect(cell).toHaveClass("align-top");
-      expect(cellBox(cell)).toHaveClass("items-start", "py-2");
-      expect(cellBox(cell)).not.toHaveClass("items-center");
+      expect(candidate).toHaveClass("align-top");
+      expect(cellBox(candidate)).toHaveClass("items-start", "py-2");
+      expect(cellBox(candidate)).not.toHaveClass("items-center");
     }
     for (const columnName of ["notes", "steps"]) {
       expect(valueRegion(columnName).closest("td")).toHaveClass("align-top");
@@ -427,14 +497,14 @@ describe("table cell expansion", () => {
     expect(secondRowNumber).not.toHaveClass("align-top");
     expect(screen.getByRole("button", { name: "Actions for row 2" }).closest("td"))
       .toHaveClass("py-1");
-    for (const cell of dataCells(bodyRow(2))) {
-      expect(cell).not.toHaveClass("align-top");
-      expect(cellBox(cell)).toHaveClass("items-center");
-      expect(cellBox(cell)).not.toHaveClass("items-start");
+    for (const candidate of dataCells(bodyRow(2))) {
+      expect(candidate).not.toHaveClass("align-top");
+      expect(cellBox(candidate)).toHaveClass("items-center");
+      expect(cellBox(candidate)).not.toHaveClass("items-start");
     }
 
     // A third cell, in another row.
-    await user.click(within(bodyRow(2)).getByRole("button", { name: CAPPED_NOTES }));
+    await user.click(cell("notes", 2));
     expect(valueRegion("notes", 2)).toHaveTextContent(notes);
     expect(valueRegion("notes", 1)).toBeInTheDocument();
     expect(valueRegion("steps", 1)).toBeInTheDocument();
@@ -444,28 +514,31 @@ describe("table cell expansion", () => {
   it("does not collapse when the expanded value is clicked or double-clicked", async () => {
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
+    const td = await findCell("notes");
+    await user.click(td);
     const region = valueRegion("notes");
 
     await user.click(region);
     await user.dblClick(region.firstElementChild!);
 
     expect(valueRegion("notes")).toBe(region);
-    expect(screen.queryByRole("button", { name: CAPPED_NOTES })).not.toBeInTheDocument();
+    expect(td).toContainElement(region);
   });
 
-  it("collapses every expanded cell when the sort changes", async () => {
+  it("collapses every expanded cell when the sort changes, leaving the focus where it is", async () => {
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
-    await user.click(screen.getByRole("button", { name: /^Drain the gateway/ }));
+    await user.click(await findCell("notes"));
+    await user.click(cell("steps"));
     expect(valueRegion("notes")).toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: /^Sort by title/ }));
+    const sortTitle = screen.getByRole("button", { name: /^Sort by title/ });
+    await user.click(sortTitle);
 
     expect(queryValueRegion("notes")).not.toBeInTheDocument();
     expect(queryValueRegion("steps")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: CAPPED_NOTES })).toHaveAttribute("aria-expanded", "false");
+    expect(cell("notes")).toHaveTextContent(CAPPED);
+    expect(sortTitle).toHaveFocus();
     await waitFor(() => expect(listRowsMock).toHaveBeenLastCalledWith(
       "ops",
       "incidents",
@@ -474,60 +547,64 @@ describe("table cell expansion", () => {
   });
 
   it("collapses every expanded cell when the page changes", async () => {
-    // More records than one page holds, so the next page exists.
-    listRowsMock.mockResolvedValue({ ...rowsResponse(), total: 120 });
+    // One more record than a page holds, so the next page exists.
+    const more = Array.from({ length: 50 }, (_, index) => firstRow({
+      id: `${secondRowId.slice(0, -2)}${String(index).padStart(2, "0")}`,
+      title: `Incident ${index}`,
+    }));
+    listRowsMock.mockResolvedValue(rowsResponse({}, more));
     const user = userEvent.setup();
     renderTable();
-    await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
+    await user.click(await findCell("notes"));
     expect(valueRegion("notes")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "Next page" }));
 
     expect(queryValueRegion("notes")).not.toBeInTheDocument();
-    await waitFor(() => expect(listRowsMock.mock.lastCall?.[2]?.offset).toBeGreaterThan(0));
-    expect(await screen.findByRole("button", { name: CAPPED_NOTES })).toHaveAttribute("aria-expanded", "false");
+    await waitFor(() => expect(listRowsMock.mock.lastCall?.[2]?.offset).toBe(50));
+    expect(await findCell("notes", 51)).toHaveTextContent(CAPPED);
+    expect(screen.queryByRole("region", { name: /^notes, row/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps expanded cells open while access is verified again", async () => {
+    const user = userEvent.setup();
+    const { beginAccessCheck, reverifyAccess } = renderTable();
+    await user.click(await findCell("notes"));
+    const region = valueRegion("notes");
+
+    // The records stay on screen while access is verified again, and so do
+    // the cells opened among them.
+    beginAccessCheck();
+    expect(valueRegion("notes")).toBe(region);
+    reverifyAccess();
+    await waitFor(() => expect(listRowsMock.mock.calls.length).toBeGreaterThan(1));
+    expect(valueRegion("notes")).toHaveTextContent(notes);
   });
 
   it("hides the expanded cell's width-holding copy from assistive technology", async () => {
     const user = userEvent.setup();
     renderTable();
-    const cell = await screen.findByRole("button", { name: CAPPED_NOTES });
-    const td = cell.closest("td")!;
-    await user.click(cell);
+    const td = await findCell("notes");
+    await user.click(td);
 
     // The collapsed text stays in the cell only to hold the column's width.
-    const holder = within(td).getByText(`${notes.slice(0, 120)}…`);
+    const holder = within(td).getByText(CAPPED);
     expect(holder).toHaveAttribute("aria-hidden", "true");
     expect(holder).toHaveClass("invisible");
     expect(valueRegion("notes")).not.toContainElement(holder);
     expect(valueRegion("notes").textContent).toBe(notes);
   });
 
-  it("keeps the Escape that collapses a cell from closing the schema panel", async () => {
-    const user = userEvent.setup();
-    renderTable();
-    await gridReady();
-    await user.click(screen.getByRole("button", { name: "Schema" }));
-    expect(screen.getByRole("complementary", { name: "Table schema" })).toBeInTheDocument();
-    // Opening the panel moves focus to its close button on the next frame.
-    await waitFor(() => expect(document.activeElement).toHaveAccessibleName("Close table schema"));
-
-    await user.click(screen.getByRole("button", { name: CAPPED_NOTES }));
-    expect(valueRegion("notes")).toHaveFocus();
-    await user.keyboard("{Escape}");
-
-    expect(queryValueRegion("notes")).not.toBeInTheDocument();
-    expect(screen.getByRole("complementary", { name: "Table schema" })).toBeInTheDocument();
-  });
-
-  it("leaves a fully visible value as plain, unfocusable text", async () => {
+  it("leaves a fully visible value as plain text that a press does not expand", async () => {
     const user = userEvent.setup();
     renderTable();
     await gridReady();
     const title = cellWithText("API outage");
     expect(within(title).queryByRole("button")).not.toBeInTheDocument();
-    expect(title.querySelector("[tabindex]")).toBeNull();
     expect(cellBox(title).tagName).toBe("DIV");
+    expect(title).not.toHaveClass("cursor-pointer");
+    // Reached by the arrow keys, but not a tab stop of its own.
+    expect(title).toHaveAttribute("tabindex", "-1");
 
     await user.click(within(title).getByText("API outage"));
 
@@ -535,7 +612,7 @@ describe("table cell expansion", () => {
     expect(screen.queryByRole("button", { name: "Collapse" })).not.toBeInTheDocument();
   });
 
-  it("names an empty cell without making it a button", async () => {
+  it("marks an empty cell for assistive technology without making a press expand it", async () => {
     listRowsMock.mockResolvedValue({
       kind: "table_query",
       columns: ["id", "title"],
@@ -548,6 +625,7 @@ describe("table cell expansion", () => {
     expect(empty).toHaveTextContent("Empty");
     expect(within(empty).getByText("Empty")).toHaveClass("sr-only");
     expect(within(empty).queryByRole("button")).not.toBeInTheDocument();
+    expect(empty).not.toHaveClass("cursor-pointer");
   });
 
   it("does not expand anything from the row number column", async () => {
@@ -558,100 +636,72 @@ describe("table cell expansion", () => {
     const [rowNumber] = within(bodyRow(1)).getAllByRole("cell");
     expect(rowNumber).toHaveTextContent("1");
     expect(within(rowNumber).queryByRole("button")).not.toBeInTheDocument();
+    expect(rowNumber).not.toHaveAttribute("tabindex");
 
     await user.click(rowNumber);
     expect(screen.queryByRole("region", { name: /, row 1$/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("makes a cell a button and a tab stop when its text overflows the column", async () => {
+  it("lets a press expand a cell once its text overflows the column", async () => {
     const restore = stubOverflowingText("API outage");
     try {
       const user = userEvent.setup();
       renderTable();
-      const title = await screen.findByRole("button", { name: "API outage (show full value)" });
-      expect(title).toHaveAttribute("tabindex", "0");
-      expect(within(cellWithText("6ab163e8")).queryByRole("button")).not.toBeInTheDocument();
+      await gridReady();
+      const title = cell("title");
+      await waitFor(() => expect(title).toHaveClass("cursor-pointer"));
+      expect(cellWithText("6ab163e8")).not.toHaveClass("cursor-pointer");
 
-      // The hover tooltip still appears, outside the button, so the button's
-      // content and accessible name stay the cell's own text.
-      await user.hover(screen.getByText("API outage"));
+      // The hover tooltip still appears, outside the cell, whose name stays
+      // the grid's own.
+      await user.hover(within(title).getByText("API outage"));
       const tooltip = await screen.findByRole("tooltip");
       expect(tooltip).toHaveTextContent("API outage");
       expect(title).not.toContainElement(tooltip);
-      expect(title).toHaveAccessibleName("API outage (show full value)");
+      expect(title).toHaveAccessibleName(cellName("title"));
 
-      // Expanding and collapsing remeasures the text; the cell settles as a
-      // button again and takes the focus back.
       await user.click(title);
       expect(valueRegion("title")).toHaveFocus();
-      await user.keyboard("{Escape}");
-      const collapsed = await screen.findByRole("button", { name: "API outage (show full value)" });
-      expect(collapsed).toHaveFocus();
     } finally {
       restore();
     }
   });
 
   // Nothing measures an expanded cell's text, so by the time it collapses the
-  // last measurement can be out of date.
+  // last measurement can be out of date. Focus returns to the cell either way.
   it.each(COLLAPSE_WITH)(
-    "after %s, measures the collapsed text before returning focus to the cell",
+    "after %s, returns focus to the cell and measures its collapsed text again",
     async (_how, collapse) => {
       let restore = stubOverflowingText("API outage");
       try {
         const user = userEvent.setup();
         renderTable();
-        const records = await screen.findByRole("region", { name: "Records for incidents" });
-        const title = () => screen.getByRole("button", { name: "API outage (show full value)" });
+        await gridReady();
+        const title = cell("title");
+        await waitFor(() => expect(title).toHaveClass("cursor-pointer"));
 
-        // Still cut by its column: focus returns to the cell's button.
-        await user.click(await screen.findByRole("button", { name: "API outage (show full value)" }));
+        // Still cut by its column.
+        await user.click(title);
         expect(valueRegion("title")).toHaveFocus();
         await collapse(user);
-        await waitFor(() => expect(title()).toHaveFocus());
+        expect(title).toHaveFocus();
+        await waitFor(() => expect(title).toHaveClass("cursor-pointer"));
 
         // The column was widened while the cell was open, so the title now
-        // fits: focus goes to the records, never to a button the measurement
-        // is about to replace, and is not left on <body>.
-        await user.click(title());
+        // fits: focus still returns to the cell, never to the page, and a
+        // press no longer expands it.
+        await user.click(title);
         expect(valueRegion("title")).toHaveFocus();
         restore();
         restore = () => {};
         const focused = await focusedDuring(() => collapse(user));
-        await waitFor(() => expect(records).toHaveFocus());
+        expect(title).toHaveFocus();
+        expect(focused.at(-1)).toBe(title);
         expect(document.activeElement).not.toBe(document.body);
-        expect(within(cellWithText("API outage")).queryByRole("button")).not.toBeInTheDocument();
-        expect(focused.filter(isCellButton)).toEqual([]);
-        expect(focused.at(-1)).toBe(records);
-      } finally {
-        restore();
-      }
-    },
-  );
-
-  it.each(COLLAPSE_WITH)(
-    "after %s, focuses the button a refreshed value turns out to need",
-    async (_how, collapse) => {
-      // Short enough for the display limit, but wider than its column.
-      const restore = stubOverflowingText("Pool exhausted");
-      try {
-        const user = userEvent.setup();
-        renderTable();
-        await user.click(await screen.findByRole("button", { name: CAPPED_NOTES }));
-        const region = valueRegion("notes");
-        listRowsMock.mockResolvedValue(rowsResponse({ notes: "Pool exhausted" }));
-        await user.click(screen.getByRole("button", { name: "Refresh records" }));
-        await waitFor(() => expect(region).toHaveTextContent("Pool exhausted"));
-        // The refresh moved the focus to its button; the person returns to the value.
-        region.focus();
-
-        const focused = await focusedDuring(() => collapse(user));
-
-        const cell = await screen.findByRole("button", { name: "Pool exhausted (show full value)" });
-        await waitFor(() => expect(cell).toHaveFocus());
-        expect(focused.at(-1)).toBe(cell);
-        expect(focused).not.toContain(screen.getByRole("region", { name: "Records for incidents" }));
+        await waitFor(() => expect(title).not.toHaveClass("cursor-pointer"));
+        await user.click(title);
+        expect(queryValueRegion("title")).not.toBeInTheDocument();
       } finally {
         restore();
       }
@@ -661,17 +711,16 @@ describe("table cell expansion", () => {
   it("expands a cut cell from a press anywhere in it, also where its box does not reach", async () => {
     const user = userEvent.setup();
     renderTable();
-    const notesButton = await screen.findByRole("button", { name: CAPPED_NOTES });
+    const td = await findCell("notes");
     // The box fills the cell through min-height; Firefox resolves a height of
     // 100% against the cell's 1px instead, and would shrink it below its text.
-    for (const cell of dataCells()) {
-      expect(cell).toHaveClass("h-px");
-      expect(cellBox(cell)).toHaveClass("min-h-full");
-      expect(cellBox(cell)).not.toHaveClass("h-full");
+    for (const candidate of dataCells()) {
+      expect(candidate).toHaveClass("h-px");
+      expect(cellBox(candidate)).toHaveClass("min-h-full");
+      expect(cellBox(candidate)).not.toHaveClass("h-full");
     }
 
     // Where the box ends short of the cell, the press lands on the <td> itself.
-    const td = notesButton.closest("td")!;
     expect(td).toHaveClass("cursor-pointer");
     await user.click(td);
     expect(valueRegion("notes")).toHaveFocus();
@@ -681,7 +730,7 @@ describe("table cell expansion", () => {
     expect(valueRegion("notes")).toBeInTheDocument();
 
     // A press on a cut cell's resize handle never expands it.
-    const stepsTd = screen.getByRole("button", { name: /^Drain the gateway/ }).closest("td")!;
+    const stepsTd = cell("steps");
     await user.click(stepsTd.querySelector<HTMLElement>('[data-slot="table-column-resize-handle"]')!);
     expect(queryValueRegion("steps")).not.toBeInTheDocument();
 
@@ -692,13 +741,16 @@ describe("table cell expansion", () => {
     expect(queryValueRegion("title")).not.toBeInTheDocument();
   });
 
-  it("makes a short multi-line string a button, since one line hides its breaks", async () => {
+  it("treats a short multi-line string as partly hidden, since one line hides its breaks", async () => {
+    const user = userEvent.setup();
     renderTable();
-    const multiLine = await screen.findByRole("button", {
-      name: /^Drain the gateway\s+Rotate the pool\s+Confirm recovery \(show full value\)$/,
-    });
+    const multiLine = await findCell("steps");
     expect(steps.length).toBeLessThan(120);
-    expect(multiLine).toHaveAttribute("tabindex", "0");
+    expect(multiLine).toHaveTextContent("Drain the gateway Rotate the pool Confirm recovery");
+    expect(multiLine).toHaveClass("cursor-pointer");
+
+    await user.click(multiLine);
+    expect(valueRegion("steps").firstElementChild?.textContent).toBe(steps);
   });
 });
 
@@ -713,9 +765,9 @@ describe("table wrap text", () => {
   const WRAPPED = { value: ["whitespace-pre-wrap", "line-clamp-6"], box: ["items-start"] };
   const SINGLE_LINE = { value: ["truncate", "whitespace-nowrap"], box: ["items-center"] };
 
-  function expectCellWrapped(cell: HTMLElement, wrapped: boolean) {
-    expect(cell).toHaveAttribute("data-wrap", String(wrapped));
-    const box = cellBox(cell);
+  function expectCellWrapped(td: HTMLElement, wrapped: boolean) {
+    expect(td).toHaveAttribute("data-wrap", String(wrapped));
+    const box = cellBox(td);
     // The value span comes first; the sr-only labels follow it.
     const value = box.firstElementChild;
     const [mode, other] = wrapped ? [WRAPPED, SINGLE_LINE] : [SINGLE_LINE, WRAPPED];
@@ -728,7 +780,7 @@ describe("table wrap text", () => {
   function expectCellsWrapped(wrapped: boolean) {
     const cells = dataCells();
     expect(cells).toHaveLength(7);
-    for (const cell of cells) expectCellWrapped(cell, wrapped);
+    for (const candidate of cells) expectCellWrapped(candidate, wrapped);
   }
 
   /**
@@ -745,9 +797,9 @@ describe("table wrap text", () => {
     const rowActions = screen.getByRole("button", { name: "Actions for row 1" }).closest("td");
     expect(rowNumber).toHaveClass("sticky", "left-0");
     expect(rowActions).toHaveClass("sticky", "right-0");
-    for (const cell of [rowNumber, rowActions]) {
-      if (wrapped) expect(cell).toHaveClass("align-top");
-      else expect(cell).not.toHaveClass("align-top");
+    for (const frameCell of [rowNumber, rowActions]) {
+      if (wrapped) expect(frameCell).toHaveClass("align-top");
+      else expect(frameCell).not.toHaveClass("align-top");
     }
   }
 
@@ -770,14 +822,14 @@ describe("table wrap text", () => {
     // The 600-character limit applies now, so the whole note shows, as plain text.
     const notesCell = cellWithText("Root cause:");
     expect(notesCell).toHaveTextContent(notes);
-    expect(within(notesCell).queryByRole("button")).not.toBeInTheDocument();
+    expect(notesCell).not.toHaveClass("cursor-pointer");
 
     await user.click(wrapToggle());
     expect(wrapToggle()).toHaveAttribute("aria-pressed", "false");
     expectCellsWrapped(false);
     expect(localStorage.getItem(WRAP_TEXT_KEY)).toBe("false");
-    expect(screen.getByRole("button", { name: CAPPED_NOTES }))
-      .toHaveTextContent(`${notes.slice(0, 120)}…`);
+    expect(cell("notes")).toHaveTextContent(CAPPED);
+    expect(cell("notes")).toHaveClass("cursor-pointer");
   });
 
   it("keeps the header, row number and row actions sticky in both modes", async () => {
@@ -838,9 +890,9 @@ describe("table wrap text", () => {
     await gridReady();
     await user.click(wrapToggle());
 
-    const cell = screen.getByRole("button", { name: CAPPED_NOTES });
-    expectCellWrapped(cell.closest("td")!, true);
-    await user.click(cell);
+    const td = cell("notes");
+    expectCellWrapped(td, true);
+    await user.click(td);
 
     const region = valueRegion("notes");
     expect(region.textContent).toBe(longNotes);
@@ -849,7 +901,7 @@ describe("table wrap text", () => {
     expect(region.firstElementChild).toHaveClass("whitespace-pre-wrap");
   });
 
-  it("makes a wrapped cell a button only while part of its value is hidden", async () => {
+  it("lets a press expand a wrapped cell only while part of its value is hidden", async () => {
     listRowsMock.mockResolvedValue(rowsResponse({ notes: longNotes }));
     const restore = stubClampedText("API outage");
     try {
@@ -857,19 +909,18 @@ describe("table wrap text", () => {
       renderTable();
       await gridReady();
       // A single line measures only the width, so the title still fits there.
-      expect(within(cellWithText("API outage")).queryByRole("button")).not.toBeInTheDocument();
+      expect(cellWithText("API outage")).not.toHaveClass("cursor-pointer");
 
       await user.click(wrapToggle());
       // Cut by the 600-character limit.
-      const capped = screen.getByRole("button", { name: CAPPED_NOTES });
-      expect(capped).toHaveAttribute("tabindex", "0");
+      const capped = cell("notes");
+      expect(capped).toHaveClass("cursor-pointer");
       expect(capped).toHaveTextContent(`${longNotes.slice(0, 600)}…`);
       // Taller than its six-line clamp.
-      expect(await screen.findByRole("button", { name: "API outage (show full value)" }))
-        .toHaveAttribute("tabindex", "0");
+      await waitFor(() => expect(cell("title")).toHaveClass("cursor-pointer"));
       // Short values show in full, line breaks included, as plain text.
       for (const text of ["Drain the gateway", "null"]) {
-        expect(within(cellWithText(text)).queryByRole("button")).not.toBeInTheDocument();
+        expect(cellWithText(text)).not.toHaveClass("cursor-pointer");
       }
     } finally {
       restore();

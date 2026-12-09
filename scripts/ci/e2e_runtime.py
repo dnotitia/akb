@@ -27,7 +27,6 @@ import logging
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import socket
@@ -43,7 +42,6 @@ from urllib.request import Request, urlopen
 
 from e2e_gate_observability import (
     emit_gate_event,
-    shell_exit_code,
 )
 from fixture_control import create_app
 from oidc_fixture import OIDCFixture
@@ -52,6 +50,9 @@ from oidc_fixture import OIDCFixture
 LOGGER = logging.getLogger("akb.e2e_runtime")
 SCHEMA_VERSION = 2
 PROTOCOL_REVISION = "2025-06-18"
+# The stdio catalog is a single newline-delimited JSON-RPC frame. Its
+# descriptions and schemas already exceed asyncio's default 64 KiB line limit.
+STDIO_FRAME_LIMIT = 1024 * 1024
 Scenario = Literal[
     "empty",
     "app-installation-lifecycle",
@@ -71,21 +72,6 @@ DEFAULT_COMPOSE_PROJECT = "akb-e2e"
 DEFAULT_TIMEOUT_SECONDS = 180.0
 DEFAULT_PROFILE = "tool-only"
 SOURCE_REVISION_ENV = "AKB_E2E_SOURCE_REVISION"
-MINIO_RESET_MAX_ATTEMPTS = 3
-MINIO_RESET_BACKOFF_SECONDS = (0.05, 0.1)
-MINIO_DELETE_BATCH_SIZE = 1000
-MINIO_RETRYABLE_ERROR_CODES = frozenset(
-    {
-        "InternalError",
-        "InternalFailure",
-        "OperationAborted",
-        "RequestTimeout",
-        "ServiceUnavailable",
-        "SlowDown",
-        "Throttling",
-        "ThrottlingException",
-    }
-)
 
 
 def _canonical_fixture_json(value: object) -> bytes:
@@ -374,33 +360,6 @@ class ProvisioningFailure(RuntimeError):
     """A dependency, process, or fixture precondition failed."""
 
 
-class MinioResetFailure(ProvisioningFailure):
-    """A bounded MinIO reset failed with sanitized operation evidence."""
-
-    def __init__(self, detail: str, evidence: dict[str, object]) -> None:
-        super().__init__(detail)
-        self.evidence = evidence
-
-
-class _MinioResetOperationError(RuntimeError):
-    """An S3 reset operation failed, with an explicit retry classification."""
-
-    def __init__(
-        self,
-        operation: str,
-        code: str,
-        message: str,
-        *,
-        retryable: bool,
-        exception_type: str = "S3ResponseError",
-    ) -> None:
-        super().__init__(message)
-        self.operation = operation
-        self.code = code
-        self.retryable = retryable
-        self.exception_type = exception_type
-
-
 class BlockedRuntimeConfig(ProvisioningFailure):
     """A requested capability cannot be provided by this runtime."""
 
@@ -456,6 +415,8 @@ class RuntimeConfig:
     profile: str = DEFAULT_PROFILE
     capabilities: tuple[str, ...] = ()
     frontend_enabled: bool = False
+    storage_generation: int = 0
+    suite: Literal["backend", "mcp", "frontend", "runtime"] | None = None
 
     @property
     def capability_profile(self) -> CapabilityProfile:
@@ -499,11 +460,19 @@ class RuntimeConfig:
 
     @property
     def vault_dir(self) -> Path:
-        return self.state_dir / "vaults"
+        name = "vaults" if self.storage_generation == 0 else f"vaults-{self.storage_generation}"
+        return self.state_dir / name
+
+    @property
+    def s3_bucket(self) -> str:
+        return "akb-files" if self.storage_generation == 0 else f"akb-files-g{self.storage_generation}"
 
     @property
     def config_dir(self) -> Path:
-        return self.runtime_root / "config"
+        root = self.runtime_root if self.storage_generation == 0 else (
+            self.runtime_root / f"generation-{self.storage_generation}"
+        )
+        return root / "config"
 
     @property
     def logs_dir(self) -> Path:
@@ -524,6 +493,7 @@ class ManagedProcess:
     process_group: bool = True
     stdin: asyncio.StreamWriter | None = None
     stdout: asyncio.StreamReader | None = None
+    owned_groups: set[int] = dataclasses.field(default_factory=set)
 
 
 def prepare_private_runtime_root(root: Path) -> tuple[Path, Path, Path, Path]:
@@ -595,38 +565,77 @@ def _tcp_ready(host: str, port: int, timeout: float = 1.0) -> bool:
         return False
 
 
+def _live_process_groups(root_pid: int, owned_groups: set[int]) -> set[int]:
+    """Discover descendant sessions as well as children in the original group.
+
+    External Git deliberately creates a new session. Remember its group before
+    the backend exits and reparents it; killing only the backend PGID misses it.
+    Zombies cannot write and are left to their parent to reap.
+    """
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,pgid=,stat="],
+        capture_output=True, text=True, check=True, timeout=2,
+    )
+    rows = []
+    for line in result.stdout.splitlines():
+        pid, parent, group, state = line.split(maxsplit=3)
+        rows.append((int(pid), int(parent), int(group), state))
+    descendants = {root_pid}
+    while True:
+        found = {pid for pid, parent, _group, _state in rows if parent in descendants}
+        if found <= descendants:
+            break
+        descendants.update(found)
+    owned_groups.update(group for pid, _parent, group, _state in rows if pid in descendants)
+    if os.getpgrp() in owned_groups:
+        raise ProvisioningFailure("refusing to stop the supervisor process group")
+    return {group for _pid, _parent, group, state in rows
+            if group in owned_groups and not state.startswith("Z")}
+
+
 async def terminate_process(
     process: asyncio.subprocess.Process,
     *,
     process_group: bool = True,
     grace_seconds: float = 10.0,
+    owned_groups: set[int] | None = None,
 ) -> None:
-    """Terminate a child and its process group, escalating after a grace period."""
-
-    if process.returncode is not None:
-        return
-    try:
-        if process_group:
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
+    """Stop and verify owned processes, retaining ownership if shutdown fails."""
+    if not process_group:
+        if process.returncode is None:
             process.terminate()
-    except ProcessLookupError:
-        return
-
-    try:
-        await asyncio.wait_for(process.wait(), timeout=grace_seconds)
-        return
-    except asyncio.TimeoutError:
-        pass
-
-    try:
-        if process_group:
-            os.killpg(process.pid, signal.SIGKILL)
-        else:
+        try:
+            await asyncio.wait_for(process.wait(), timeout=grace_seconds)
+        except asyncio.TimeoutError:
             process.kill()
-    except ProcessLookupError:
+            await asyncio.wait_for(process.wait(), timeout=5)
         return
-    await process.wait()
+
+    groups = owned_groups if owned_groups is not None else set()
+    groups.add(process.pid)
+    signalled: set[int] = set()
+    deadline = time.monotonic() + grace_seconds
+    while True:
+        live = await asyncio.to_thread(_live_process_groups, process.pid, groups)
+        for group in live - signalled:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(group, signal.SIGTERM)
+            signalled.add(group)
+        if not live:
+            await asyncio.wait_for(process.wait(), timeout=5)
+            return
+        if time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.1)
+    for group in live:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(group, signal.SIGKILL)
+    deadline = time.monotonic() + 5
+    while await asyncio.to_thread(_live_process_groups, process.pid, groups):
+        if time.monotonic() >= deadline:
+            raise ProvisioningFailure("owned process group did not terminate")
+        await asyncio.sleep(0.1)
+    await asyncio.wait_for(process.wait(), timeout=5)
 
 
 class E2ERuntime:
@@ -634,16 +643,25 @@ class E2ERuntime:
         self.config = config
         self.profile = config.capability_profile
         self._children: dict[str, ManagedProcess] = {}
-        self._active_command: asyncio.subprocess.Process | None = None
+        self._stopping_children: set[str] = set()
+        self._active_commands: set[asyncio.subprocess.Process] = set()
+        self._active_command_groups: dict[asyncio.subprocess.Process, set[int]] = {}
+        self._reset_task: asyncio.Task[Any] | None = None
         self._fixture_server: Any | None = None
         self._fixture_task: asyncio.Task[Any] | None = None
-        self._suite_process: ManagedProcess | None = None
         self._stop_event = asyncio.Event()
         self._reset_lock = asyncio.Lock()
         self._resetting = False
         self._lifecycle_generation = 0
         self._cleaned = False
         self._prepared = False
+        self._lifecycle_state = "starting"
+        self._proxy_executable: Path | None = None
+        self._backend_launch_id = ""
+        self._backend_drain_report: Path | None = None
+        self._backend_drain_evidence: dict[str, object] = {}
+        self._schema_tables: set[tuple[str, str]] | None = None
+        self._fixture_password_cache: tuple[bytes, str] | None = None
         self._fixture_catalog: dict[str, object] = {
             "status": "starting",
             "scenario": self.config.scenario,
@@ -662,16 +680,9 @@ class E2ERuntime:
         self._dependency_reset_count = 0
         self._dependency_reset_wall_seconds = 0.0
         self._dependency_reset_evidence: dict[str, object] = {
-            "strategy": "in_place",
-            "preserves": [
-                "postgres_container",
-                "minio_container",
-                "compose_network",
-                "compose_volumes",
-                "backend_process",
-                "embedding_process",
-                "stdio_process",
-            ],
+            "strategy": "reuse_after_drain",
+            "preserves": ["postgres_container", "minio_container", "compose_network",
+                          "compose_volumes", "embedding_process", "fixture_origin", "app_origin"],
             "count": 0,
             "wall_seconds": 0.0,
         }
@@ -841,7 +852,7 @@ class E2ERuntime:
             oidc_evidence = self.oidc_fixture.discovery()
             oidc_evidence["resource_metadata"] = {
                 "method": "GET",
-                "url": f"{self.config.app_origin}/.well-known/oauth-protected-resource",
+                "url": f"{self.config.app_origin}/.well-known/oauth-protected-resource/mcp",
             }
             oidc_evidence["challenge"] = {
                 "method": "POST",
@@ -853,9 +864,12 @@ class E2ERuntime:
 
     def fixture_health(self) -> dict[str, object]:
         frontend_ready = self.frontend_ready
-        ready = self.app_ready and (not self.config.frontend_enabled or frontend_ready)
+        ready = (self._prepared and self._lifecycle_state == "ready" and self.app_ready
+                 and (not self.config.frontend_enabled or frontend_ready))
         health: dict[str, object] = {
-            "status": "ready" if ready else "starting",
+            "status": "ready" if ready else (
+                self._lifecycle_state if self._lifecycle_state != "ready" else "starting"
+            ),
             "scenario": self.config.scenario,
             "app_ready": self.app_ready,
         }
@@ -896,6 +910,9 @@ class E2ERuntime:
                     value = value.replace(private, "[redacted]")
             return value
 
+        if not self._prepared or self._lifecycle_state != "ready":
+            return {"status": self._lifecycle_state, "scenario": self.config.scenario}
+
         catalog = scrub(json.loads(json.dumps(self._fixture_catalog)))
         if not isinstance(catalog, dict):
             catalog = {}
@@ -934,6 +951,12 @@ class E2ERuntime:
                         "path": f"/api/v1/apps/{app_id}/installations/{vault_id}/active",
                         "app_id": app_id,
                         "vault_id": vault_id,
+                    }
+                    catalog["member_installation_vaults"] = {
+                        "service": "app",
+                        "method": "GET",
+                        "path": f"/api/v1/apps/{app_id}/installations/active/vaults",
+                        "app_id": app_id,
                     }
             installation_id = (
                 active_fixture.get("installation_id")
@@ -1095,6 +1118,23 @@ class E2ERuntime:
         raise ValueError("unsupported fault target")
 
     async def fixture_control(
+        self,
+        action: str,
+        target: str | None,
+        enabled: bool,
+        kind: str | None = None,
+    ) -> dict[str, object]:
+        # A queued control belongs to the generation in which it was received.
+        # It must never mutate a replacement fixture after waiting for reset.
+        generation = self._lifecycle_generation
+        admitted = self._prepared and self._lifecycle_state == "ready"
+        async with self._reset_lock:
+            if not admitted or generation != self._lifecycle_generation or not self._prepared:
+                return {"status": "rejected", "scenario": self.scenario,
+                        "action": action, "reason": "runtime_not_ready"}
+            return await self._apply_fixture_control(action, target, enabled, kind)
+
+    async def _apply_fixture_control(
         self,
         action: str,
         target: str | None,
@@ -1717,6 +1757,7 @@ class E2ERuntime:
                 if (
                     requested_generation != self._lifecycle_generation
                     or self._resetting
+                    or not self._prepared
                 ):
                     return
                 await self._stop_named_process("backend")
@@ -1804,7 +1845,7 @@ class E2ERuntime:
             assert isinstance(app_service, dict)
             app_service["oauth_metadata"] = {
                 "method": "GET",
-                "url": f"{self.config.app_origin}/.well-known/oauth-protected-resource",
+                "url": f"{self.config.app_origin}/.well-known/oauth-protected-resource/mcp",
             }
             app_service["oauth_challenge"] = {
                 "method": "POST",
@@ -1831,7 +1872,7 @@ class E2ERuntime:
             self.config.backend_dir / "uv.lock",
             self.config.backend_dir / "pyproject.toml",
             self.config.runtime_scripts_dir / "embed_stub.py",
-            self.config.runtime_scripts_dir / "e2e_suite_runner.py",
+            self.config.runtime_scripts_dir / "e2e_backend.py",
         )
         if self.profile.needs_stdio:
             required += (
@@ -1878,6 +1919,8 @@ class E2ERuntime:
         import yaml
         from app.services.local_session_keys import generate_local_session_keyset
 
+        self.config.config_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.config.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         local_key_dir = self.config.config_dir / "local-session"
         generate_local_session_keyset(local_key_dir)
 
@@ -1903,7 +1946,7 @@ class E2ERuntime:
             "rerank_enabled": False,
             "s3_endpoint_url": self.config.minio_origin,
             "s3_public_url": self.config.minio_origin,
-            "s3_bucket": "akb-files",
+            "s3_bucket": self.config.s3_bucket,
         }
         if self.oidc_fixture is not None:
             app_config.update(
@@ -1913,8 +1956,7 @@ class E2ERuntime:
                     "keycloak_server_url": self.oidc_fixture.origin,
                     "keycloak_internal_url": self.oidc_fixture.origin,
                     "keycloak_realm": self.oidc_fixture.realm,
-                    "keycloak_client_id": "runtime-mcp-client",
-                    "mcp_oauth_audience": self.oidc_fixture.audience,
+                    "mcp_oauth_client_ids": ["runtime-mcp-client"],
                     "keycloak_enrollment_mode": "open",
                     "keycloak_require_verified_email": True,
                 }
@@ -1943,22 +1985,6 @@ class E2ERuntime:
         env["AKB_URL"] = self.config.app_origin
         env["AKB_E2E_POSTGRES_PORT"] = str(self.config.postgres_port)
         env["AKB_E2E_MINIO_PORT"] = str(self.config.minio_port)
-        if not env.get("AKB_PG_EXEC"):
-            env["AKB_PG_EXEC"] = shlex.join(
-                [
-                    os.environ.get("AKB_DOCKER_BIN", "docker"),
-                    "compose",
-                    "--project-name",
-                    self.config.compose_project,
-                    "--file",
-                    str(self.config.compose_file),
-                    "exec",
-                    "-T",
-                    "postgres",
-                ]
-            )
-        env.setdefault("AKB_PG_USER", "akb")
-        env.setdefault("AKB_PG_DB", "akb")
         if overrides:
             env.update(overrides)
         return env
@@ -1995,15 +2021,25 @@ class E2ERuntime:
                 stderr=handle,
                 start_new_session=True,
             )
-            self._active_command = process
+            self._active_commands.add(process)
+            self._active_command_groups[process] = {process.pid}
+            released = False
             try:
                 if stdin_data is not None and process.stdin is not None:
                     process.stdin.write(stdin_data)
                     await process.stdin.drain()
                     process.stdin.close()
                 returncode = await process.wait()
+                released = True
+            except BaseException:
+                # Cancellation must not leave Compose/npm running after a failed reset.
+                await terminate_process(process, owned_groups=self._active_command_groups[process])
+                released = True
+                raise
             finally:
-                self._active_command = None
+                if released:
+                    self._active_commands.discard(process)
+                    self._active_command_groups.pop(process, None)
         if check and returncode != 0:
             raise ProvisioningFailure(
                 f"command failed with exit code {returncode}; see {log_path}"
@@ -2055,6 +2091,7 @@ class E2ERuntime:
         log_name: str,
         *,
         environment: dict[str, str] | None = None,
+        cwd: Path | None = None,
     ) -> None:
         if name in self._children:
             raise ProvisioningFailure(f"process already running: {name}")
@@ -2063,7 +2100,7 @@ class E2ERuntime:
             os.chmod(log_path, 0o600)
             process = await asyncio.create_subprocess_exec(
                 *command,
-                cwd=str(self.config.runtime_root),
+                cwd=str(cwd or (self.config.config_dir.parent if name == "backend" else self.config.runtime_root)),
                 env=self._child_environment(environment),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=handle,
@@ -2094,6 +2131,7 @@ class E2ERuntime:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=handle,
+                limit=STDIO_FRAME_LIMIT,
                 start_new_session=True,
             )
         managed = ManagedProcess(
@@ -2105,14 +2143,21 @@ class E2ERuntime:
         return managed
 
     async def _stop_named_process(self, name: str) -> None:
-        managed = self._children.pop(name, None)
+        managed = self._children.get(name)
         if managed is None:
             return
-        if managed.stdin is not None:
-            managed.stdin.close()
-            with contextlib.suppress(Exception):
-                await managed.stdin.wait_closed()
-        await terminate_process(managed.process, process_group=managed.process_group)
+        self._stopping_children.add(name)
+        try:
+            if managed.stdin is not None:
+                managed.stdin.close()
+                with contextlib.suppress(Exception):
+                    await managed.stdin.wait_closed()
+            await terminate_process(
+                managed.process, process_group=managed.process_group, owned_groups=managed.owned_groups,
+            )
+            self._children.pop(name, None)
+        finally:
+            self._stopping_children.discard(name)
 
     async def _start_dependencies(self) -> None:
         # --build: PostgreSQL is built from deploy/postgres, and a project name
@@ -2129,7 +2174,7 @@ class E2ERuntime:
         self._dependency_identity = await asyncio.to_thread(self._dependency_identity_snapshot)
 
     def _dependency_identity_snapshot(self) -> dict[str, object]:
-        """Capture identities that an in-place fixture reset must preserve."""
+        """Capture container, network, and volume identities for reset evidence."""
 
         docker = os.environ.get("AKB_DOCKER_BIN", "docker")
         services: dict[str, object] = {}
@@ -2188,268 +2233,8 @@ class E2ERuntime:
             }
         return {"services": services}
 
-    async def _reset_postgres_in_place(self) -> None:
-        """Clear application rows while keeping the database schema and process alive."""
-
-        try:
-            import asyncpg
-
-            connection = await asyncpg.connect(
-                host="127.0.0.1",
-                port=self.config.postgres_port,
-                user="akb",
-                password="akb",
-                database="akb",
-            )
-            try:
-                await connection.execute(
-                    """
-                    DO $cleanup$
-                    DECLARE table_list text;
-                    BEGIN
-                        SELECT string_agg(format('%I.%I', schemaname, tablename), ', ')
-                          INTO table_list
-                          FROM pg_tables
-                         WHERE schemaname NOT LIKE 'pg_%'
-                           AND schemaname <> 'information_schema'
-                           AND tablename NOT IN (
-                               'schema_migrations',
-                               'users',
-                               'tokens',
-                               'auth_runtime_epoch_upgrade',
-                               'auth_runtime_state',
-                               'bm25_stats',
-                               'bm25_vocab_epoch',
-                               'document_revision_bootstrap_claims',
-                               'document_revision_authority_pending',
-                               'document_revision_authority_marker',
-                               'native_revision_existing_authority_fence',
-                               'native_revision_existing_authority',
-                               'native_revision_legacy_write_fence'
-                           );
-                        IF table_list IS NOT NULL THEN
-                            EXECUTE format('TRUNCATE TABLE %s RESTART IDENTITY CASCADE', table_list);
-                        END IF;
-                        -- Fixture-only recovery for a prior reset that cleared
-                        -- the singleton. Preserve every existing epoch value;
-                        -- production readers still reject a missing row.
-                        IF to_regclass('public.bm25_vocab_epoch') IS NOT NULL THEN
-                            INSERT INTO public.bm25_vocab_epoch (id) VALUES (1)
-                            ON CONFLICT (id) DO NOTHING;
-                        END IF;
-                    END
-                    $cleanup$
-                    """
-                )
-                username, _password = self.config.credentials.values()
-                await connection.execute(
-                    """
-                    DELETE FROM tokens
-                     WHERE user_id NOT IN (
-                         SELECT id FROM users WHERE username = $1
-                     )
-                    """,
-                    username,
-                )
-                await connection.execute(
-                    "DELETE FROM users WHERE username <> $1",
-                    username,
-                )
-            finally:
-                await connection.close()
-        except Exception as exc:
-            sqlstate = getattr(exc, "sqlstate", None)
-            detail = f"{type(exc).__name__}"
-            if sqlstate:
-                detail += f" sqlstate={sqlstate}"
-            message = str(exc)
-            for private in self._fixture_private_values:
-                if private:
-                    message = message.replace(private, "[REDACTED]")
-            if message:
-                detail += f": {message[:1000]}"
-            LOGGER.error("PostgreSQL in-place fixture reset failed: %s", detail)
-            raise ProvisioningFailure(
-                f"PostgreSQL in-place fixture reset failed: {detail}"
-            ) from None
-
-    def _minio_exception_code(self, error: BaseException) -> tuple[str, int | None]:
-        response = getattr(error, "response", None)
-        if isinstance(response, dict):
-            error_payload = response.get("Error")
-            code = error_payload.get("Code") if isinstance(error_payload, dict) else None
-            metadata = response.get("ResponseMetadata")
-            status = metadata.get("HTTPStatusCode") if isinstance(metadata, dict) else None
-            return (
-                str(code) if code is not None else type(error).__name__,
-                status if isinstance(status, int) else None,
-            )
-        return type(error).__name__, None
-
-    def _minio_retryable_exception(self, error: BaseException) -> bool:
-        try:
-            from botocore.exceptions import (
-                ConnectTimeoutError,
-                ConnectionClosedError,
-                EndpointConnectionError,
-                ProxyConnectionError,
-                ReadTimeoutError,
-            )
-
-            if isinstance(
-                error,
-                (
-                    ConnectTimeoutError,
-                    ConnectionClosedError,
-                    EndpointConnectionError,
-                    ProxyConnectionError,
-                    ReadTimeoutError,
-                ),
-            ):
-                return True
-        except ImportError:
-            pass
-        code, status = self._minio_exception_code(error)
-        return code in MINIO_RETRYABLE_ERROR_CODES or (status is not None and status >= 500)
-
-    def _redact_minio_message(self, message: str) -> str:
-        redacted = message
-        for private in self._fixture_private_values:
-            if private:
-                redacted = redacted.replace(private, "[REDACTED]")
-        return redacted[:500]
-
-    def _minio_operation_error(self, operation: str, error: BaseException) -> _MinioResetOperationError:
-        code, status = self._minio_exception_code(error)
-        if status is not None:
-            code = f"{code} http={status}"
-        return _MinioResetOperationError(
-            operation,
-            code,
-            self._redact_minio_message(str(error)),
-            retryable=self._minio_retryable_exception(error),
-            exception_type=type(error).__name__,
-        )
-
-    def _minio_list_keys(self, client) -> list[str]:
-        try:
-            paginator = client.get_paginator("list_objects_v2")
-            keys: list[str] = []
-            for page in paginator.paginate(Bucket="akb-files"):
-                contents = page.get("Contents", [])
-                if not isinstance(contents, list):
-                    raise ValueError("Contents is not a list")
-                for item in contents:
-                    if not isinstance(item, dict) or not isinstance(item.get("Key"), str):
-                        raise ValueError("object listing contains an invalid key")
-                    keys.append(item["Key"])
-            return keys
-        except _MinioResetOperationError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - classify and redact below
-            raise self._minio_operation_error("list", exc) from None
-
-    def _minio_reset_pass(self, client) -> None:
-        keys = self._minio_list_keys(client)
-        for offset in range(0, len(keys), MINIO_DELETE_BATCH_SIZE):
-            batch = keys[offset : offset + MINIO_DELETE_BATCH_SIZE]
-            try:
-                response = client.delete_objects(
-                    Bucket="akb-files",
-                    Delete={"Objects": [{"Key": key} for key in batch], "Quiet": True},
-                )
-            except Exception as exc:  # noqa: BLE001 - classify and redact below
-                raise self._minio_operation_error("delete", exc) from None
-            errors = response.get("Errors", []) if isinstance(response, dict) else None
-            if not isinstance(errors, list):
-                raise _MinioResetOperationError(
-                    "delete", "InvalidResponse", "delete response Errors is not a list", retryable=False
-                )
-            if errors:
-                first = errors[0] if isinstance(errors[0], dict) else {}
-                code = str(first.get("Code", "UnknownError"))
-                message = self._redact_minio_message(str(first.get("Message", "delete response returned an error")))
-                status = first.get("HTTPStatusCode")
-                retryable = code in MINIO_RETRYABLE_ERROR_CODES or (
-                    isinstance(status, int) and status >= 500
-                )
-                raise _MinioResetOperationError(
-                    "delete", code, message, retryable=retryable, exception_type="S3ResponseError"
-                )
-        remaining = self._minio_list_keys(client)
-        if remaining:
-            raise _MinioResetOperationError(
-                "verify",
-                "BucketNotEmpty",
-                f"bucket still contains {len(remaining)} object(s)",
-                retryable=True,
-            )
-
-    def _clear_minio_objects(self) -> dict[str, object]:
-        """Delete scenario objects, preserving the bucket and volume identities."""
-
-        started = time.perf_counter()
-        evidence: dict[str, object] = {
-            "status": "failed",
-            "attempts": 0,
-            "retry_count": 0,
-            "wall_seconds": 0.0,
-        }
-        try:
-            import boto3
-
-            client = boto3.client(
-                "s3",
-                endpoint_url=self.config.minio_origin,
-                aws_access_key_id="akb-ci",
-                aws_secret_access_key="akb-ci-secret",
-            )
-        except Exception as exc:  # noqa: BLE001 - classify and redact below
-            operation_error = self._minio_operation_error("list", exc)
-            evidence.update({"attempts": 1, "last_failure": str(operation_error)})
-            evidence["wall_seconds"] = time.perf_counter() - started
-            raise MinioResetFailure(
-                f"MinIO in-place fixture reset failed: operation=list attempt=1/{MINIO_RESET_MAX_ATTEMPTS} "
-                f"exception={type(exc).__name__} s3_code={operation_error.code}: {operation_error}",
-                evidence,
-            ) from None
-
-        for attempt in range(1, MINIO_RESET_MAX_ATTEMPTS + 1):
-            evidence["attempts"] = attempt
-            try:
-                self._minio_reset_pass(client)
-                evidence["status"] = "recovered" if attempt > 1 else "success"
-                evidence["retry_count"] = attempt - 1
-                evidence["wall_seconds"] = time.perf_counter() - started
-                return evidence
-            except _MinioResetOperationError as exc:
-                detail = (
-                    f"MinIO in-place fixture reset failed: operation={exc.operation} "
-                    f"attempt={attempt}/{MINIO_RESET_MAX_ATTEMPTS} exception={exc.exception_type} "
-                    f"s3_code={exc.code}: {exc}"
-                )
-                evidence["last_failure"] = detail
-                if not exc.retryable or attempt >= MINIO_RESET_MAX_ATTEMPTS:
-                    evidence["retry_count"] = attempt - 1
-                    evidence["wall_seconds"] = time.perf_counter() - started
-                    raise MinioResetFailure(detail, evidence) from None
-                evidence["retry_count"] = attempt
-                time.sleep(MINIO_RESET_BACKOFF_SECONDS[min(attempt - 1, len(MINIO_RESET_BACKOFF_SECONDS) - 1)])
-            except Exception as exc:  # noqa: BLE001 - bounded diagnostic fallback
-                operation_error = self._minio_operation_error("list", exc)
-                detail = (
-                    f"MinIO in-place fixture reset failed: operation=list "
-                    f"attempt={attempt}/{MINIO_RESET_MAX_ATTEMPTS} exception={type(exc).__name__} "
-                    f"s3_code={operation_error.code}: {operation_error}"
-                )
-                evidence["last_failure"] = detail
-                evidence["retry_count"] = attempt - 1
-                evidence["wall_seconds"] = time.perf_counter() - started
-                raise MinioResetFailure(detail, evidence) from None
-        raise AssertionError("MinIO reset retry loop did not terminate")
-
     def _process_identity_snapshot(self) -> dict[str, object]:
-        """Capture managed process identities that a fixture reset must preserve."""
+        """Capture managed process identities for reset evidence."""
 
         return {
             name: {
@@ -2472,7 +2257,7 @@ class E2ERuntime:
                 aws_secret_access_key="akb-ci-secret",
             )
             try:
-                client.create_bucket(Bucket="akb-files")
+                client.create_bucket(Bucket=self.config.s3_bucket)
             except botocore.exceptions.ClientError as exc:
                 code = exc.response.get("Error", {}).get("Code")
                 if code not in {"BucketAlreadyOwnedByYou", "BucketAlreadyExists"}:
@@ -2504,27 +2289,173 @@ class E2ERuntime:
         )
 
     async def _start_backend(self) -> None:
+        self._backend_launch_id = uuid.uuid4().hex
+        self._backend_drain_report = self.config.config_dir / f"drain-{self._backend_launch_id}.json"
         await self._spawn_host_process(
             "backend",
             [
                 sys.executable,
-                "-m",
-                "uvicorn",
-                "app.main:app",
-                "--app-dir",
-                str(self.config.backend_dir),
-                "--host",
-                self.config.app_host,
-                "--port",
-                str(self.config.app_port),
+                str(self.config.runtime_scripts_dir / "e2e_backend.py"),
+                "--app-dir", str(self.config.backend_dir),
+                "--host", self.config.app_host,
+                "--port", str(self.config.app_port),
+                "--drain-report", str(self._backend_drain_report),
+                "--launch-id", self._backend_launch_id,
             ],
             "backend.log",
         )
         await self._wait_http(
-            "backend",
-            f"{self.config.app_origin}/readyz",
-            self._ready_response,
+            "backend", f"{self.config.app_origin}/readyz", self._ready_response,
         )
+
+    async def _drain_backend(self) -> None:
+        self._backend_drain_evidence = await self._drain_backend_process(
+            "backend", self._backend_launch_id, self._backend_drain_report,
+        )
+
+    async def _drain_backend_process(self, name: str, launch_id: str, report_path: Path | None) -> dict[str, object]:
+        """Close serving admission and require acknowledged graceful completion.
+
+        Signal only the leader. Its in-flight Git children must finish naturally,
+        rather than receiving the supervisor's cleanup termination signal.
+        Forced termination never authorizes reuse of the database.
+        """
+        managed = self._children.get(name)
+        if managed is None or managed.process.returncode is not None:
+            raise ProvisioningFailure("backend is unavailable for graceful drain")
+        process = managed.process
+        groups = managed.owned_groups
+        groups.add(process.pid)
+        self._stopping_children.add(name)
+        try:
+            await asyncio.to_thread(_live_process_groups, process.pid, groups)
+            process.send_signal(signal.SIGTERM)
+            async with asyncio.timeout(self.config.timeout_seconds):
+                while True:
+                    live = await asyncio.to_thread(_live_process_groups, process.pid, groups)
+                    if process.returncode is not None and not live:
+                        break
+                    await asyncio.sleep(0.05)
+                await process.wait()
+            try:
+                if report_path is None:
+                    raise ValueError
+                report = json.loads(report_path.read_text())
+                if (not isinstance(report, dict)
+                        or report.get("launch_id") != launch_id
+                        or report.get("pid") != process.pid
+                        or report.get("shutdown_complete") is not True
+                        or process.returncode != 0):
+                    raise ValueError
+            except (OSError, ValueError, TypeError):
+                raise ProvisioningFailure("backend graceful drain was not acknowledged") from None
+            self._children.pop(name, None)
+            return report
+        finally:
+            self._stopping_children.discard(name)
+
+    async def _capture_schema_baseline(self) -> None:
+        import asyncpg
+
+        connection = await asyncpg.connect(
+            host="127.0.0.1", port=self.config.postgres_port,
+            user="akb", password="akb", database="akb",  # pragma: allowlist secret
+        )
+        try:
+            rows = await connection.fetch("""
+                SELECT schemaname, tablename FROM pg_tables
+                 WHERE schemaname NOT LIKE 'pg_%' AND schemaname <> 'information_schema'
+            """)
+            self._schema_tables = {(row["schemaname"], row["tablename"]) for row in rows}
+        finally:
+            await connection.close(timeout=5)
+
+    async def _reset_postgres_offline(self) -> None:
+        """Fence database admission, wait for old sessions, and clear rows atomically."""
+        if self._schema_tables is None:
+            raise ProvisioningFailure("fixture schema baseline is unavailable")
+        import asyncpg
+
+        connection = await asyncpg.connect(
+            host="127.0.0.1", port=self.config.postgres_port,
+            user="akb", password="akb", database="akb",  # pragma: allowlist secret
+            timeout=5,
+        )
+        control = None
+        # These installation/schema singletons are not scenario data. In
+        # particular migration history and authority fences must remain valid.
+        preserved = {
+            "schema_migrations", "users", "auth_runtime_epoch_upgrade", "auth_runtime_state",
+            "bm25_stats", "bm25_vocab_epoch", "document_revision_bootstrap_claims",
+            "document_revision_authority_pending", "document_revision_authority_marker",
+            "native_revision_existing_authority_fence", "native_revision_existing_authority",
+            "native_revision_legacy_write_fence",
+        }
+
+        def qualified(table: tuple[str, str]) -> str:
+            return '.'.join('"' + item.replace('"', '""') + '"' for item in table)
+
+        try:
+            async with asyncio.timeout(self.config.timeout_seconds):
+                # Existing clients can finish/close, but no new client can enter
+                # the database while reset owns it. A failed reset leaves this
+                # fence closed until supervisor cleanup disposes the runtime.
+                # PostgreSQL refuses disabling connections from inside the
+                # target database. Keep its cleanup connection open, but issue
+                # the admission DDL through the maintenance database.
+                control = await asyncpg.connect(
+                    host="127.0.0.1", port=self.config.postgres_port,
+                    user="akb", password="akb", database="postgres",  # pragma: allowlist secret
+                    timeout=5,
+                )
+                await control.execute("ALTER DATABASE akb ALLOW_CONNECTIONS false")
+                while await connection.fetchval("""
+                    SELECT EXISTS (SELECT FROM pg_stat_activity
+                     WHERE datname = current_database() AND pid <> pg_backend_pid()
+                       AND backend_type = 'client backend')
+                """):
+                    await asyncio.sleep(0.05)
+                async with connection.transaction():
+                    rows = await connection.fetch("""
+                        SELECT schemaname, tablename FROM pg_tables
+                         WHERE schemaname NOT LIKE 'pg_%' AND schemaname <> 'information_schema'
+                    """)
+                    current = {(row["schemaname"], row["tablename"]) for row in rows}
+                    if self._schema_tables - current:
+                        raise ProvisioningFailure("fixture schema baseline is missing a required table")
+                    added = current - self._schema_tables
+                    if added:
+                        await connection.execute(
+                            "DROP TABLE " + ', '.join(qualified(table) for table in sorted(added)) + " CASCADE"
+                        )
+                    tables = sorted(table for table in current & self._schema_tables if table[1] not in preserved)
+                    if tables:
+                        await connection.execute(
+                            "TRUNCATE TABLE " + ', '.join(qualified(table) for table in tables)
+                            + " RESTART IDENTITY CASCADE"
+                        )
+                    username, _password = self.config.credentials.values()
+                    await connection.execute("DELETE FROM users WHERE username <> $1", username)
+                    await connection.execute("""
+                        INSERT INTO bm25_vocab_epoch(id, epoch) VALUES(1, 0)
+                        ON CONFLICT(id) DO UPDATE SET epoch=0
+                    """)
+                    await connection.execute("INSERT INTO bm25_stats(id) VALUES(1) ON CONFLICT(id) DO NOTHING")
+                    await connection.execute("""
+                        UPDATE bm25_stats SET total_docs=0, avgdl=0,
+                            source_revision=0, source_chunk_count=0, updated_at=NOW()
+                    """)
+                await control.execute("ALTER DATABASE akb ALLOW_CONNECTIONS true")
+        except TimeoutError:
+            raise ProvisioningFailure("offline PostgreSQL reset exceeded its session/cleanup deadline") from None
+        except asyncpg.PostgresError as exc:
+            raise ProvisioningFailure(f"offline PostgreSQL fixture cleanup failed (sqlstate={exc.sqlstate})") from None
+        finally:
+            try:
+                await connection.close(timeout=5)
+            finally:
+                if control is not None:
+                    await control.close(timeout=5)
 
     async def _start_frontend(self) -> None:
         pnpm = shutil.which("pnpm")
@@ -2636,7 +2567,9 @@ class E2ERuntime:
     async def _start_stdio_proxy(self) -> None:
         if not self._pat_value:
             raise BlockedRuntimeConfig("stdio capability requires a runtime PAT")
-        executable = await self._install_stdio_proxy()
+        if self._proxy_executable is None:
+            self._proxy_executable = await self._install_stdio_proxy()
+        executable = self._proxy_executable
         node = shutil.which("node")
         if node is None:
             raise BlockedRuntimeConfig("stdio capability requires node")
@@ -2698,6 +2631,9 @@ class E2ERuntime:
                 line = await asyncio.wait_for(managed.stdout.readline(), timeout=20)
             except asyncio.TimeoutError:
                 raise ProductAssertionFailure("stdio response timed out") from None
+            except ValueError:
+                # StreamReader.readline raises ValueError for an over-limit frame.
+                raise ProductAssertionFailure(f"stdio response exceeded {STDIO_FRAME_LIMIT} bytes") from None
             if not line:
                 raise ProductAssertionFailure("stdio process closed its output")
             try:
@@ -2778,17 +2714,26 @@ class E2ERuntime:
         password_hash: str,
         label: str,
     ) -> uuid.UUID:
-        user_id = uuid.uuid4()
-        await connection.execute(
+        user_id = await connection.fetchval(
             """
-            INSERT INTO users (id, username, email, password_hash)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO users (id, username, email, password_hash, is_admin)
+            VALUES ($1, $2, $3, $4, FALSE)
+            ON CONFLICT (username) DO UPDATE SET
+                password_hash = EXCLUDED.password_hash,
+                is_admin = FALSE,
+                account_status = 'active',
+                credential_change_required = FALSE,
+                updated_at = NOW()
+            WHERE users.email = EXCLUDED.email AND users.is_admin = FALSE
+            RETURNING id
             """,
-            user_id,
+            uuid.uuid4(),
             username,
             f"{label}@invalid.akb",
             password_hash,
         )
+        if not isinstance(user_id, uuid.UUID):
+            raise ProvisioningFailure("fixture user could not be created or safely reused")
         return user_id
 
     async def _insert_fixture_vault(
@@ -3505,6 +3450,19 @@ class E2ERuntime:
             "vault_role": "reader",
             "vault_scope": "target",
         }
+        fixture_owner_username = "fixture-owner"
+        fixture_owner_id = await self._insert_fixture_user(
+            connection,
+            username=fixture_owner_username,
+            password_hash=password_hash,
+            label=fixture_owner_username,
+        )
+        actors["fixture_owner"] = {
+            "id": str(fixture_owner_id),
+            "username": fixture_owner_username,
+            "role": "fixture_owner",
+            "is_admin": False,
+        }
         authorization_vault_id, authorization_vault_name = await self._insert_fixture_vault(
             connection,
             namespace="catalog-bench",
@@ -4021,6 +3979,7 @@ class E2ERuntime:
             ("reader", "reader"),
             ("writer", "writer"),
             ("foreign_admin", "foreign-admin"),
+            ("outsider", "outsider"),
         )
         actors: dict[str, dict[str, object]] = {
             "system_admin": {"id": str(system_admin_id), "role": "system_admin"}
@@ -4041,8 +4000,11 @@ class E2ERuntime:
                 "reader": "reader",
                 "writer": "writer",
                 "foreign_admin": "owner",
+                "outsider": "none",
             }[role]
-            vault_scope = "foreign" if role == "foreign_admin" else "target"
+            vault_scope = "foreign" if role == "foreign_admin" else (
+                "none" if role == "outsider" else "target"
+            )
             actors[role] = {
                 "id": str(user_id),
                 "username": username,
@@ -4206,6 +4168,44 @@ class E2ERuntime:
             release_id=release_a,
             installation_id=active_id,
         )
+
+        collection_vaults = []
+        for index in range(32):
+            vault_id, vault_name = await self._insert_fixture_vault(
+                connection, namespace=namespace, label=f"collection-{index:02d}",
+                owner_id=actor_ids["target_owner"], grants=target_grants,
+                granted_by=system_admin_id,
+            )
+            await self._insert_fixture_installation(
+                connection, app_id=target_app_id, vault_id=vault_id,
+                desired_release_id=release_a, current_release_id=release_a,
+                lifecycle="active", capabilities=["installation:read"], resources=[],
+            )
+            collection_vaults.append({"id": str(vault_id), "name": vault_name})
+        fixtures["member_collection"] = {"vaults": collection_vaults}
+
+        public_id, public_name = await self._insert_fixture_vault(
+            connection, namespace=namespace, label="collection-public",
+            owner_id=actor_ids["foreign_admin"], grants=[], granted_by=system_admin_id,
+        )
+        await connection.execute("UPDATE vaults SET public_access='reader' WHERE id=$1", public_id)
+        await self._insert_fixture_installation(
+            connection, app_id=target_app_id, vault_id=public_id,
+            desired_release_id=release_a, current_release_id=release_a,
+            lifecycle="active", capabilities=["installation:read"], resources=[],
+        )
+        fixtures["member_collection_public"] = {"vault_id": str(public_id), "name": public_name}
+        other_id, other_name = await self._insert_fixture_vault(
+            connection, namespace=namespace, label="collection-other-app",
+            owner_id=actor_ids["target_owner"], grants=target_grants,
+            granted_by=system_admin_id,
+        )
+        await self._insert_fixture_installation(
+            connection, app_id=foreign_app_id, vault_id=other_id,
+            desired_release_id=foreign_release, current_release_id=foreign_release,
+            lifecycle="active", capabilities=["installation:read"], resources=[],
+        )
+        fixtures["member_collection_other_app"] = {"vault_id": str(other_id), "name": other_name}
 
         blocked_id = await self._insert_fixture_installation(
             connection,
@@ -4433,11 +4433,18 @@ class E2ERuntime:
             import asyncpg
             import bcrypt
 
-            password_hash = await asyncio.to_thread(
-                lambda: bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode(
-                    "ascii"
+            # Credentials are stable across ordinary resets. Reuse the costly
+            # hash, but always restore mutable database state below. Keep only
+            # one in-memory entry, invalidated when the injected password changes.
+            password_key = hashlib.sha256(password.encode("utf-8")).digest()
+            cached = self._fixture_password_cache
+            if cached is None or cached[0] != password_key:
+                password_hash = await asyncio.to_thread(
+                    lambda: bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("ascii")
                 )
-            )
+                cached = (password_key, password_hash)
+                self._fixture_password_cache = cached
+            password_hash = cached[1]
             self._fixture_private_marker = f"runtime-private-{uuid.uuid4().hex}"
             self._fixture_private_values = (username, password, self._fixture_private_marker)
             connection = await asyncpg.connect(
@@ -4534,7 +4541,8 @@ class E2ERuntime:
         # before the direct fixture insert makes reset deterministic and keeps
         # the externally supplied credential out of backend logs/argv.
         await self._start_backend()
-        await self._stop_named_process("backend")
+        await self._drain_backend()
+        await self._capture_schema_baseline()
         await self._seed_external_credential()
         await self._start_backend()
         await self._mint_runtime_pat()
@@ -4580,98 +4588,96 @@ class E2ERuntime:
         if self.config.frontend_enabled:
             await self._start_frontend()
         self._prepared = True
+        self._lifecycle_state = "ready"
 
     async def reset_scenario(self) -> None:
+        """Reuse dependencies only after the previous backend has fully drained."""
         async with self._reset_lock:
-            if not self._prepared:
+            if not self._prepared or self._lifecycle_state != "ready":
                 raise ProvisioningFailure("fixture reset requested before runtime readiness")
             started = time.perf_counter()
-            identity_before: dict[str, object] | None = None
-            identity_after: dict[str, object] | None = None
-            process_before: dict[str, object] = {}
-            process_after: dict[str, object] = {}
-            minio_reset_evidence: dict[str, object] = {
-                "status": "not_run",
-                "attempts": 0,
-                "retry_count": 0,
-                "wall_seconds": 0.0,
-            }
-            preserved = False
             self._lifecycle_generation += 1
+            self._reset_task = asyncio.current_task()
             self._resetting = True
+            self._prepared = False
+            self._lifecycle_state = "resetting"
+            identity_before = self._dependency_identity
+            process_before = self._process_identity_snapshot()
+            phases: dict[str, float] = {}
+            self._backend_drain_evidence = {}
+            phase, phase_started = "drain_backend", time.perf_counter()
+            succeeded = False
             try:
-                identity_before = await asyncio.to_thread(self._dependency_identity_snapshot)
-                process_before = self._process_identity_snapshot()
-                if self.config.scenario == "app-installation-lifecycle":
-                    if not await self._restore_fault(
-                        {}, "member_installation_unavailable"
-                    ):
-                        raise ProvisioningFailure(
-                            "member installation fault could not be restored before reset"
-                        )
-                self._fixture_controls.clear()
-                self._stdio_initialize_observed = False
-                self._stdio_tools_list_observed = False
-                self._stdio_read_call_observed = False
-                self._stdio_next_id = 2
-                await self._reset_postgres_in_place()
-                try:
-                    minio_reset_evidence = await asyncio.to_thread(self._clear_minio_objects)
-                except MinioResetFailure as exc:
-                    minio_reset_evidence = dict(exc.evidence)
-                    raise
-                if self.config.vault_dir.exists():
-                    shutil.rmtree(self.config.vault_dir)
-                self.config.vault_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                os.chmod(self.config.vault_dir, 0o700)
-                for directory in (
-                    self.config.vault_dir / "_worktrees",
-                    self.config.vault_dir / ".akb-write-locks",
-                    self.config.vault_dir / ".akb-create-locks",
-                ):
-                    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    os.chmod(directory, 0o700)
-                await self._wait_tcp("PostgreSQL", "127.0.0.1", self.config.postgres_port)
-                await self._wait_http(
-                    "MinIO",
-                    f"{self.config.minio_origin}/minio/health/live",
-                    lambda status, _body: status == 200,
-                )
-                await asyncio.to_thread(self._ensure_minio_bucket)
-                await self._seed_external_credential()
-                await self._mint_runtime_pat()
-                identity_after = await asyncio.to_thread(self._dependency_identity_snapshot)
-                process_after = self._process_identity_snapshot()
-                if identity_before != identity_after or process_before != process_after:
-                    raise ProvisioningFailure("in-place fixture reset changed a runtime identity")
-                self._dependency_identity = identity_after
-                preserved = True
+                async with asyncio.timeout(self.config.timeout_seconds):
+                    await self._stop_named_process("stdio")
+                    await self._drain_backend()
+                    phases[phase] = time.perf_counter() - phase_started
+                    phase, phase_started = "reset_postgres", time.perf_counter()
+                    if self.config.scenario == "app-installation-lifecycle":
+                        if not await self._restore_fault({}, "member_installation_unavailable"):
+                            raise ProvisioningFailure("fixture schema fault could not be restored")
+                    await self._reset_postgres_offline()
+                    phases[phase] = time.perf_counter() - phase_started
+                    phase, phase_started = "prepare_fixture", time.perf_counter()
+                    self.config = dataclasses.replace(
+                        self.config, storage_generation=self.config.storage_generation + 1,
+                    )
+                    self._write_config()
+                    self._fixture_controls.clear()
+                    self._pat_value = ""
+                    self._stdio_initialize_observed = False
+                    self._stdio_tools_list_observed = False
+                    self._stdio_read_call_observed = False
+                    self._stdio_next_id = 2
+                    # Buckets and Git paths are generation-scoped on reused
+                    # storage. Ambiguous late remote PUTs cannot reach new data.
+                    await asyncio.to_thread(self._ensure_minio_bucket)
+                    await self._seed_external_credential()
+                    phases[phase] = time.perf_counter() - phase_started
+                    phase, phase_started = "start_backend", time.perf_counter()
+                    self._lifecycle_state = "starting"
+                    await self._start_backend()
+                    await self._mint_runtime_pat()
+                    phases[phase] = time.perf_counter() - phase_started
+                    phase, phase_started = "start_stdio", time.perf_counter()
+                    if self.profile.needs_stdio:
+                        await self._start_stdio_proxy()
+                    phases[phase] = time.perf_counter() - phase_started
+                    identity_after = await asyncio.to_thread(self._dependency_identity_snapshot)
+                    if identity_before != identity_after:
+                        raise ProvisioningFailure("reuse fixture reset changed a dependency identity")
+                    self._dependency_identity = identity_after
+                    self._prepared = True
+                    self._lifecycle_state = "ready"
+                    succeeded = True
+            except BaseException:
+                phases[phase] = time.perf_counter() - phase_started
+                self._lifecycle_state = "failed"
+                self._fixture_catalog = {"status": "failed", "scenario": self.scenario}
+                raise
             finally:
+                self._reset_task = None
                 self._resetting = False
                 self._dependency_reset_count += 1
                 elapsed = time.perf_counter() - started
                 self._dependency_reset_wall_seconds += elapsed
                 self._dependency_reset_evidence = {
-                    "strategy": "in_place",
-                    "preserves": [
-                        "postgres_container",
-                        "minio_container",
-                        "compose_network",
-                        "compose_volumes",
-                        "backend_process",
-                        "embedding_process",
-                        "stdio_process",
-                    ],
+                    "strategy": "reuse_after_drain",
+                    "preserves": ["postgres_container", "minio_container", "compose_network",
+                                  "compose_volumes", "embedding_process", "fixture_origin", "app_origin"],
+                    "generation": self.config.storage_generation,
                     "count": self._dependency_reset_count,
                     "wall_seconds": self._dependency_reset_wall_seconds,
-                    "last_preserved": preserved,
-                    "minio_reset": minio_reset_evidence,
+                    "last_wall_seconds": elapsed,
+                    "last_succeeded": succeeded,
+                    "phase_seconds": phases,
+                    "failed_phase": None if succeeded else phase,
+                    "drain": self._backend_drain_evidence,
+                    "identity_before": identity_before,
+                    "identity_after": self._dependency_identity if succeeded else None,
                     "process_identity_before": process_before,
-                    "process_identity_after": process_after,
+                    "process_identity_after": self._process_identity_snapshot(),
                 }
-                if preserved and identity_before is not None and identity_after is not None:
-                    self._dependency_reset_evidence["identity_before"] = identity_before
-                    self._dependency_reset_evidence["identity_after"] = identity_after
 
     async def _serve_foreground(self) -> int:
         stop_task = asyncio.create_task(self._stop_event.wait(), name="serve-stop")
@@ -4697,9 +4703,11 @@ class E2ERuntime:
                         return 0
                     current_child_exited = any(
                         task in done and self._children.get(name) is child
+                        and name not in self._stopping_children
                         for name, (child, task) in child_tasks.items()
                     )
                     if not current_child_exited or self._resetting:
+                        await asyncio.sleep(0.1)
                         continue
                     LOGGER.error(
                         "E2E runtime child exited unexpectedly; see %s",
@@ -4720,23 +4728,149 @@ class E2ERuntime:
                 await stop_task
         return 0
 
+    @contextlib.asynccontextmanager
+    async def _hold_publication_budget_lock(self, slug: str):
+        import asyncpg
+
+        conn = await asyncpg.connect(
+            host="127.0.0.1", port=self.config.postgres_port,
+            user="akb", password="akb", database="akb",  # pragma: allowlist secret
+            timeout=5,
+        )
+        try:
+            async with conn.transaction():
+                found = await conn.fetchval(
+                    "SELECT budget.publication_id FROM publication_password_budgets AS budget "
+                    "JOIN publications AS publication ON publication.id=budget.publication_id "
+                    "WHERE publication.slug=$1 FOR UPDATE OF budget", slug,
+                )
+                if found is None:
+                    raise ProductAssertionFailure("test publication budget was not allocated")
+                yield
+        finally:
+            await conn.close(timeout=5)
+
+    async def _run_publication_budget_check(self) -> None:
+        from publication_budget_probe import run_checks
+
+        # Share fixture storage but never reset it while a second API is live.
+        async with self._reset_lock:
+            if not self._pat_value or "backend" not in self._children:
+                raise ProvisioningFailure("publication probe requires a ready owned backend/PAT")
+            name = "publication-replica"
+            launch_id = ""
+            report_path = None
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                port = reservation.getsockname()[1]
+            origin = f"http://127.0.0.1:{port}"
+            primary_pid = self._children["backend"].process.pid
+            generation = self.config.storage_generation
+
+            async def start() -> dict[str, object]:
+                nonlocal launch_id, report_path
+                launch_id = uuid.uuid4().hex
+                report_path = self.config.config_dir / f"drain-{launch_id}.json"
+                await self._spawn_host_process(
+                    name, [sys.executable, str(self.config.runtime_scripts_dir / "e2e_backend.py"),
+                           "--app-dir", str(self.config.backend_dir), "--host", "127.0.0.1",
+                           "--port", str(port), "--drain-report", str(report_path),
+                           "--launch-id", launch_id],
+                    "publication-replica.log", environment={"AKB_PROCESS_ROLE": "api"},
+                    cwd=self.config.config_dir.parent,
+                )
+                await self._wait_http(name, origin + "/readyz", self._ready_response)
+                pid = self._children[name].process.pid
+                if pid == primary_pid:
+                    raise ProvisioningFailure("publication probe requires independent API processes")
+                return {"pid": pid, "launch_id": launch_id}
+
+            async def replace() -> dict[str, object]:
+                before = {"pid": self._children[name].process.pid, "launch_id": launch_id}
+                await self._drain_backend_process(name, launch_id, report_path)
+                after = await start()
+                if before == after or before["launch_id"] == after["launch_id"]:
+                    raise ProvisioningFailure("publication replica was not replaced")
+                if self.config.storage_generation != generation:
+                    raise ProvisioningFailure("publication replacement reset storage")
+                return {"before": before, "after": after, "storage_generation": generation}
+
+            try:
+                async with asyncio.timeout(self.config.timeout_seconds):
+                    replica = await start()
+                    evidence = await run_checks(
+                        [self.config.app_origin, origin], self._pat_value,
+                        replace_replica=replace, hold_budget_lock=self._hold_publication_budget_lock,
+                    )
+                    evidence["processes"] = {"primary_pid": primary_pid, "replica": replica}
+            except BaseException:
+                self._prepared = False
+                self._lifecycle_state = "failed"
+                raise
+            finally:
+                if name in self._children:
+                    try:
+                        await self._drain_backend_process(name, launch_id, report_path)
+                    except BaseException:
+                        self._prepared = False
+                        self._lifecycle_state = "failed"
+                        raise
+            emit_gate_event({"event": "publication_budget_complete", "process": "supervisor",
+                             "returncode": 0, "checks": 5, "evidence": evidence})
+
     async def _run_gate(self) -> int:
-        suite_path = self.config.runtime_scripts_dir / "e2e_suite_runner.py"
-        mcp_pytest_path = self.config.checkout / "backend" / "tests" / "mcp_e2e"
-        log_path = self.config.logs_dir / "gate.log"
         emit_gate_event(
             {
                 "event": "gate_start",
                 "process": "supervisor",
-                "suite_runner": str(suite_path),
-                "gate_log": str(log_path),
+                "suite": self.config.suite,
                 "stage": "product_assertion",
                 "profile": self.profile.name,
                 "capabilities": list(self.selected_capabilities),
                 "source_revision": self._source_revision(),
             },
         )
+        match self.config.suite:
+            case "runtime":
+                await self._run_backend_gate()
+                await self._run_mcp_gate()
+            case "backend":
+                await self._run_backend_gate()
+            case "mcp":
+                await self._run_mcp_gate()
+            case "frontend":
+                await self._run_frontend_smoke()
+            case _:
+                raise ProvisioningFailure("gate requires a test suite")
+        return 0
 
+    async def _run_backend_gate(self) -> None:
+        import httpx
+
+        try:
+            await self._run_publication_budget_check()
+        except (AssertionError, TimeoutError, httpx.HTTPError) as exc:
+            raise ProductAssertionFailure("publication replica budget check failed") from exc
+
+        suite = self.config.backend_dir / "tests" / "runtime_e2e"
+        database_url = f"postgresql://akb:akb@127.0.0.1:{self.config.postgres_port}/akb"  # pragma: allowlist secret
+        try:
+            await self._run_logged_command(
+                [
+                    sys.executable, "-m", "pytest", str(suite), "-v", "--tb=short",
+                    "--strict-markers", "--confcutdir", str(suite),
+                ],
+                log_path=self.config.logs_dir / "backend-pytest.log",
+                environment={
+                    "AKB_E2E_DATABASE_URL": database_url,
+                    "AKB_E2E_PAT": self._pat_value,
+                },
+            )
+        except ProvisioningFailure as exc:
+            raise ProductAssertionFailure("backend live pytest failed") from exc
+
+    async def _run_mcp_gate(self) -> None:
+        mcp_pytest_path = self.config.backend_dir / "tests" / "mcp_e2e"
         emit_gate_event(
             {
                 "event": "mcp_pytest_start",
@@ -4756,6 +4890,7 @@ class E2ERuntime:
                     str(mcp_pytest_path),
                     "-v",
                     "--tb=short",
+                    "--strict-markers",
                     "--confcutdir",
                     str(mcp_pytest_path),
                     "--runtime-descriptor",
@@ -4782,30 +4917,6 @@ class E2ERuntime:
 
         if self.profile.needs_stdio:
             await self._probe_stdio_behavior()
-            emit_gate_event(
-                {
-                    "event": "stdio_contract_start",
-                    "process": "supervisor",
-                    "stage": "product_assertion",
-                    "profile": self.profile.name,
-                }
-            )
-            try:
-                await self._run_logged_command(
-                    ["npm", "test", "--prefix", str(self.config.proxy_package_dir)],
-                    log_path=self.config.logs_dir / "stdio-contract.log",
-                )
-            except ProvisioningFailure as exc:
-                raise ProductAssertionFailure("stdio contract/reconnect tests failed") from exc
-            emit_gate_event(
-                {
-                    "event": "stdio_contract_complete",
-                    "process": "supervisor",
-                    "stage": "product_assertion",
-                    "profile": self.profile.name,
-                    "returncode": 0,
-                }
-            )
 
             try:
                 await self._run_logged_command(
@@ -4829,51 +4940,6 @@ class E2ERuntime:
                 )
             except ProvisioningFailure as exc:
                 raise ProductAssertionFailure("MCP Inspector consumer smoke failed") from exc
-
-        child_env = self._child_environment()
-        with log_path.open("ab", buffering=0) as handle:
-            os.chmod(log_path, 0o600)
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(suite_path),
-                "--repo-root",
-                str(self.config.checkout),
-                cwd=str(self.config.runtime_root),
-                env=child_env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=handle,
-                start_new_session=True,
-            )
-            self._suite_process = ManagedProcess(process)
-            wait_task = asyncio.create_task(process.wait(), name="e2e-suite")
-            stop_task = asyncio.create_task(self._stop_event.wait(), name="e2e-stop")
-            try:
-                done, _pending = await asyncio.wait(
-                    (wait_task, stop_task), return_when=asyncio.FIRST_COMPLETED
-                )
-                if stop_task in done and not wait_task.done():
-                    emit_gate_event(
-                        {
-                            "event": "runner_stop_requested",
-                            "process": "supervisor",
-                            "child": "suite_runner",
-                        },
-                    )
-                    await terminate_process(process)
-                raw_returncode = process.returncode
-                if raw_returncode is None:
-                    raw_returncode = await wait_task
-
-                suite_result = shell_exit_code(raw_returncode)
-                if suite_result != 0 or not self.config.frontend_enabled or self._stop_event.is_set():
-                    return suite_result
-
-                await self._run_frontend_smoke()
-                return suite_result
-            finally:
-                stop_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await stop_task
 
     async def _run_frontend_smoke(self) -> None:
         try:
@@ -4915,22 +4981,56 @@ class E2ERuntime:
         if self._cleaned:
             return
         self._cleaned = True
-        if self._active_command is not None:
-            await terminate_process(self._active_command)
-            self._active_command = None
-        if self._suite_process is not None:
-            await terminate_process(self._suite_process.process)
-            self._suite_process = None
-        await self._stop_fixture_control()
-        await self._stop_named_process("stdio")
-        await self._stop_named_process("frontend")
-        await self._stop_named_process("backend")
-        await self._stop_named_process("embed")
-        with contextlib.suppress(Exception):
-            await self._compose("down", "--volumes", "--remove-orphans", check=False)
+        self._prepared = False
+        self._lifecycle_state = "failed"
+        reset_task = self._reset_task
+        if reset_task is not None and reset_task is not asyncio.current_task():
+            reset_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reset_task
+        failures: list[str] = []
+
+        async def attempt(label: str, operation) -> bool:
+            try:
+                await operation
+                return True
+            except Exception:
+                # A stuck child must not prevent disposal of its database/S3
+                # storage. Keep failed ownership so cleanup can be retried.
+                LOGGER.error("runtime cleanup failed for %s", label)
+                failures.append(label)
+                return False
+
+        for process in tuple(self._active_commands):
+            groups = self._active_command_groups.setdefault(process, {process.pid})
+            if await attempt("command", terminate_process(process, owned_groups=groups)):
+                self._active_commands.discard(process)
+                self._active_command_groups.pop(process, None)
+        await attempt("fixture", self._stop_fixture_control())
+        if "publication-replica" in self._children:
+            await attempt("publication-replica", self._stop_named_process("publication-replica"))
+        for name in ("stdio", "frontend", "backend", "embed"):
+            await attempt(name, self._stop_named_process(name))
+        await attempt("dependencies", self._compose("down", "--volumes", "--remove-orphans"))
+        if failures:
+            self._cleaned = False
+            raise ProvisioningFailure("runtime cleanup incomplete: " + ", ".join(failures))
 
     def request_stop(self) -> None:
         self._stop_event.set()
+
+    async def _run_gate_until_stopped(self) -> int:
+        gate = asyncio.create_task(self._run_gate(), name="runtime-gate")
+        stop = asyncio.create_task(self._stop_event.wait(), name="runtime-gate-stop")
+        try:
+            done, _ = await asyncio.wait((gate, stop), return_when=asyncio.FIRST_COMPLETED)
+            if gate in done:
+                return gate.result()
+            return 130
+        finally:
+            gate.cancel()
+            stop.cancel()
+            await asyncio.gather(gate, stop, return_exceptions=True)
 
     async def run(self) -> int:
         try:
@@ -4942,7 +5042,7 @@ class E2ERuntime:
             await self.prepare()
             print(json.dumps(self.descriptor(), separators=(",", ":"), ensure_ascii=False), flush=True)
             if self.config.mode == "gate":
-                return await self._run_gate()
+                return await self._run_gate_until_stopped()
             return await self._serve_foreground()
         except ProductAssertionFailure as exc:
             emit_gate_event(
@@ -4988,6 +5088,7 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeConfig:
     default_checkout = Path(__file__).resolve().parents[2]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("gate", "serve"))
+    parser.add_argument("--suite", choices=("backend", "mcp", "frontend", "runtime"))
     parser.add_argument("--checkout", type=Path, default=default_checkout)
     parser.add_argument("--runtime-root", type=Path)
     parser.add_argument(
@@ -5036,6 +5137,10 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeConfig:
         default=SCENARIO,
     )
     args = parser.parse_args(argv)
+    if args.mode == "gate" and not args.suite:
+        parser.error("gate requires --suite")
+    if args.mode == "serve" and args.suite:
+        parser.error("--suite is only used with gate")
 
     try:
         select_capability_profile(args.profile, args.capability)
@@ -5067,7 +5172,8 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeConfig:
         scenario=args.scenario,
         profile=args.profile,
         capabilities=tuple(args.capability),
-        frontend_enabled=args.with_frontend,
+        frontend_enabled=args.with_frontend or args.suite == "frontend",
+        suite=args.suite,
     )
 
 

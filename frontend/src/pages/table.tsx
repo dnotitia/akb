@@ -1,3 +1,4 @@
+import { readWithAccessBoundary } from "@/lib/query-access-boundary";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -8,6 +9,7 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -43,7 +45,7 @@ import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
-import { LoadingState } from "@/components/ui/loading-state";
+import { InlineLoadingState, LoadingState } from "@/components/ui/loading-state";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TooltipText } from "@/components/ui/tooltip-text";
 import { ResourceActionsMenu } from "@/components/resource-actions-menu";
@@ -58,6 +60,8 @@ import {
 } from "@/components/table-column-resize";
 import { TablePublishDialog } from "@/components/table-publish-dialog";
 import { TableRowDialog } from "@/components/table-row-dialog";
+import { TableSchemaOverlay } from "@/components/table-schema-overlay";
+import { DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import {
   TableFilterBar,
   TableFilterDialog,
@@ -138,16 +142,21 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     setWidth: setColumnWidth,
     resetWidth: resetColumnWidth,
   } = useTableColumnWidths(vault, table);
+  // The grid's one tab stop: arrow keys move it from cell to cell.
+  const [activeCell, setActiveCell] = useState({ row: 0, column: 0 });
+  const recordsRef = useRef<HTMLDivElement | null>(null);
   const schemaToggleRef = useRef<HTMLButtonElement | null>(null);
   const schemaCloseRef = useRef<HTMLButtonElement | null>(null);
-  const recordsRef = useRef<HTMLDivElement | null>(null);
+  const schemaAnchorRef = useRef<HTMLDivElement | null>(null);
+  const rowDialogReturnFocusRef = useRef<HTMLElement | null>(null);
   const loadedAccessRevision = useRef(accessRevision);
   const queryState = useMemo(() => parseTableQueryState(searchParams), [searchParams]);
 
   // Cells showing their full value in place, keyed by tableCellKey(). Several
   // can be open at once. They belong to the records on screen: another page,
-  // page size, sort or filter set collapses them all, while a refresh or a row
-  // edit of the same view keeps them open.
+  // page size, sort or filter set collapses them all, while a refresh, a row
+  // edit or an access check of the same view keeps them open, as it keeps
+  // those records on screen.
   const recordView = JSON.stringify([
     queryState.pageIndex,
     queryState.pageSize,
@@ -160,11 +169,12 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     setExpandedCellsView(recordView);
     setExpandedCells(NO_EXPANDED_CELLS);
   }
-  const focusRecords = useCallback(() => recordsRef.current?.focus({ preventScroll: true }), []);
 
   const setQueryState = useCallback(
-    (next: TableQueryState) => {
-      setSearchParams(writeTableQueryState(searchParams, next), { replace: true });
+    (next: TableQueryState, replace = false) => {
+      const params = writeTableQueryState(searchParams, next);
+      if (params.toString() !== searchParams.toString()) setSearchParams(params, { replace });
+      setActiveCell({ row: 0, column: 0 });
     },
     [searchParams, setSearchParams],
   );
@@ -176,8 +186,8 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     staleTime: 0,
   });
   const catalogQuery = useQuery({
-    queryKey: ["vault-tables", vault, accountScope],
-    queryFn: async () => ({ ...await listVaultTables(vault!), queryAccessRevision: accessRevision }),
+    queryKey: ["vault-tables", vault, accountScope, "schema-only"],
+    queryFn: ({ queryKey, signal }) => readWithAccessBoundary(queryClient, queryKey, async () => ({ ...await listVaultTables(vault!, { includeRowCounts: false }), queryAccessRevision: accessRevision }), signal),
     enabled: Boolean(vault) && !accessChecking,
     staleTime: 0,
   });
@@ -187,6 +197,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
       vault,
       table,
       accountScope,
+      accessRevision,
       queryState.pageIndex,
       queryState.pageSize,
       queryState.sort,
@@ -194,10 +205,11 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     ],
     queryFn: async ({ signal }) => {
       const result = await listVaultTableRows(vault!, table!, {
-        limit: queryState.pageSize,
+        limit: queryState.pageSize + 1,
         offset: queryState.pageIndex * queryState.pageSize,
         order: tableOrder(queryState.sort),
         filters: queryState.filters.map(compileTableFilter),
+        countExact: false,
         signal,
       });
       return {
@@ -210,11 +222,30 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     placeholderData: keepPreviousData,
   });
 
-  const info: VaultTableInfo | null =
+  // Counting is an explicit operation, independent of page navigation. Never
+  // treat the no-count response's page-length `total` as a corpus count.
+  const countQueryKey = ["vault-table-count", vault, table, accountScope, accessRevision, queryState.filters];
+  const countQuery = useQuery({
+    queryKey: countQueryKey,
+    queryFn: ({ queryKey, signal }) => readWithAccessBoundary(queryClient, queryKey, async () => (await listVaultTableRows(vault!, table!, {
+      limit: 0,
+      filters: queryState.filters.map(compileTableFilter),
+      countExact: true,
+      signal,
+    })).total, signal),
+    enabled: false,
+    gcTime: 0,
+    retry: false,
+  });
+
+  const catalogDenied = catalogQuery.error instanceof ApiError && [401, 403, 404].includes(catalogQuery.error.status);
+  const info: VaultTableInfo | null = catalogDenied ? null :
     catalogQuery.data?.items.find((item) => item.name === table) || null;
-  const rows = rowsQuery.data?.items || [];
+  const displayPageSize = rowsQuery.data?.queryPageSize ?? queryState.pageSize;
+  const rows = rowsQuery.data?.items.slice(0, displayPageSize) || [];
   const cols = rowsQuery.data?.columns || [];
-  const total = rowsQuery.data?.total ?? 0;
+  const total = countQuery.data ?? null;
+  const hasNext = (rowsQuery.data?.items.length ?? 0) > displayPageSize;
   const roleRank = ROLE_RANK[vaultInfoQuery.data?.role as Role] ?? 0;
   const accessRefreshing = accessChecking || (
     !vaultInfoQuery.isError && vaultInfoQuery.data?.queryAccessRevision !== accessRevision
@@ -227,7 +258,8 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     : accessRefreshing
       ? "Permissions are being refreshed. Row changes will be available once access is verified."
       : rowWriteRestriction(vaultInfoQuery.data, roleRank);
-  const canManageRows = writeRestriction === null;
+  const schemaReady = Boolean(info?.columns?.length) && !catalogQuery.isError;
+  const canManageRows = writeRestriction === null && schemaReady;
   const canPublish = roleRank >= ROLE_RANK.writer && !writeRestriction;
   const canDelete = roleRank >= ROLE_RANK.admin && !writeRestriction;
 
@@ -241,7 +273,6 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
 
   const closeSchema = useCallback(() => {
     setSchemaOpen(false);
-    window.requestAnimationFrame(() => schemaToggleRef.current?.focus());
   }, []);
 
   useEffect(() => {
@@ -251,25 +282,14 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
   }, [rowNotice]);
 
   useEffect(() => {
-    if (!schemaOpen) return;
-    const focusFrame = window.requestAnimationFrame(() => schemaCloseRef.current?.focus());
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      closeSchema();
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.cancelAnimationFrame(focusFrame);
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [closeSchema, schemaOpen]);
-
-  useEffect(() => {
-    if (!rowsQuery.data || rowsQuery.isPlaceholderData) return;
+    // A previously counted total can be stale after concurrent writes. Only
+    // correct an actually empty current page, never discard observed rows or
+    // turn the sentinel response's page length into a corpus count.
+    if (total === null || !rowsQuery.data || rowsQuery.isPlaceholderData
+      || rowsQuery.data.queryPageIndex !== queryState.pageIndex || rowsQuery.data.items.length > 0) return;
     const pageCount = Math.max(1, Math.ceil(total / queryState.pageSize));
     if (queryState.pageIndex < pageCount) return;
-    setQueryState({ ...queryState, pageIndex: pageCount - 1 });
+    setQueryState({ ...queryState, pageIndex: pageCount - 1 }, true);
   }, [queryState, rowsQuery.data, rowsQuery.isPlaceholderData, setQueryState, total]);
 
   const columnByName = useMemo(
@@ -283,29 +303,35 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     [info?.columns],
   );
 
-  const rowCount = info?.row_count ?? total;
+  // A filtered count is not the number of rows destroyed by deleting a table.
+  const rowCount = queryState.filters.length === 0 ? total ?? undefined : undefined;
   const schemaColumnCount = info?.columns?.length || Math.max(0, cols.length - 4);
   const visibleColumnCount = cols.length || schemaColumnCount;
   const primaryKeyCount = info?.columns?.filter((column) => column.primary_key).length || 0;
   const requiredCount =
     info?.columns?.filter((column) => column.required || column.primary_key).length || 0;
   const displayPageIndex = rowsQuery.data?.queryPageIndex ?? queryState.pageIndex;
-  const displayPageSize = rowsQuery.data?.queryPageSize ?? queryState.pageSize;
   const activeSort = queryState.sort || DEFAULT_TABLE_SORT;
   const availableColumns = Array.from(columnByName.values());
   const queryError = tableRowsError(rowsQuery.error, Boolean(info));
   const resolvedLocation = vault && info && !accessRefreshing && catalogQuery.data?.queryAccessRevision === accessRevision
       && !vaultInfoQuery.isError && !catalogQuery.isError && !rowsQuery.isError && !rowsQuery.isPending
-      ? { vault, title: info.name, kind: "Table" as const, collectionPath: info.collection || undefined }
+      ? { vault, title: info.name, kind: "Table" as const, collectionPath: info.collection || undefined, resourceRef: info.name }
       : null;
   usePublishResourceLocation(resolvedLocation);
 
-  if (vaultInfoQuery.isPending || catalogQuery.isPending || rowsQuery.isPending) {
+  if (vaultInfoQuery.isPending || rowsQuery.isPending) {
     return <TablePageLoading />;
   }
 
   async function refreshTableData() {
+    await resetCount();
     await Promise.all([rowsQuery.refetch(), catalogQuery.refetch()]);
+  }
+
+  async function resetCount() {
+    await queryClient.cancelQueries({ queryKey: ["vault-table-count", vault, table] });
+    await queryClient.resetQueries({ queryKey: ["vault-table-count", vault, table] });
   }
 
   function updatePage(pageIndex: number) {
@@ -330,6 +356,34 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
     writeWrapTextPreference(next);
   }
 
+  // The cell holding the grid's one tab stop, kept on the records on screen.
+  const activeRow = Math.min(activeCell.row, rows.length - 1);
+  const activeColumn = Math.min(activeCell.column, cols.length - 1);
+
+  // Focus inside an expanded cell (its value, Copy value, Collapse) also
+  // lands here, so the tab stop follows the person into that cell.
+  function focusCell(row: number, column: number) {
+    setActiveCell((current) =>
+      current.row === row && current.column === column ? current : { row, column },
+    );
+  }
+
+  /** Arrow keys and Home/End (with Ctrl, also the first and last row) move between cells. */
+  function moveCellFocus(event: ReactKeyboardEvent<HTMLTableCellElement>, rowIndex: number, columnIndex: number) {
+    let nextRow = rowIndex, nextColumn = columnIndex;
+    if (event.key === "ArrowDown") nextRow++;
+    else if (event.key === "ArrowUp") nextRow--;
+    else if (event.key === "ArrowRight") nextColumn++;
+    else if (event.key === "ArrowLeft") nextColumn--;
+    else if (event.key === "Home") { nextColumn = 0; if (event.ctrlKey) nextRow = 0; }
+    else if (event.key === "End") { nextColumn = cols.length - 1; if (event.ctrlKey) nextRow = rows.length - 1; }
+    else return;
+    event.preventDefault();
+    nextRow = Math.max(0, Math.min(rows.length - 1, nextRow));
+    nextColumn = Math.max(0, Math.min(cols.length - 1, nextColumn));
+    recordsRef.current?.querySelector<HTMLElement>(`[data-cell-row="${nextRow}"][data-cell-column="${nextColumn}"]`)?.focus();
+  }
+
   return (
     <ResourceWorkspace label="Table workspace" variant="reading">
       <h1 className="sr-only">{info?.name || "Table"}</h1>
@@ -342,11 +396,11 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
             <div className="hidden shrink-0 items-center gap-3 text-xs text-foreground-muted xl:flex">
               <span className="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums">
                 <Rows3 className="h-3.5 w-3.5" aria-hidden />
-                {rowCount} rows
+                {rowCount === undefined ? "Row total not counted" : `${rowCount.toLocaleString()} ${rowCount === 1 ? "row" : "rows"} counted`}
               </span>
               <span className="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums">
                 <Columns3 className="h-3.5 w-3.5" aria-hidden />
-                {visibleColumnCount} columns
+                {visibleColumnCount || catalogQuery.isSuccess ? `${visibleColumnCount} columns` : "Columns unavailable"}
               </span>
             </div>
             {info?.description && (
@@ -363,7 +417,8 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
               size="sm"
               className="min-h-11 sm:min-h-0"
               aria-label="Add row"
-              onClick={() => {
+              onClick={(event) => {
+                rowDialogReturnFocusRef.current = event.currentTarget;
                 setSelectedRow(null);
                 setRowDialogMode("create");
               }}
@@ -414,7 +469,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
         />
       )}
 
-      <div className="relative min-h-0 flex-1 overflow-hidden">
+      <div ref={schemaAnchorRef} data-testid="table-workspace-canvas" className="relative min-h-0 flex-1 overflow-hidden">
         <ResourceCanvas variant="reading">
           {writeRestriction && (
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2 text-xs text-foreground-muted">
@@ -444,7 +499,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                 }
                 onClear={() => setQueryState({ ...queryState, pageIndex: 0, filters: [] })}
                 onRefresh={() => void refreshTableData()}
-                refreshing={rowsQuery.isFetching}
+                refreshing={rowsQuery.isFetching || catalogQuery.isFetching}
                 wrapText={wrapText}
                 onWrapTextChange={updateWrapText}
               />
@@ -490,7 +545,8 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                       variant="accent"
                       size="sm"
                       className="mt-5"
-                      onClick={() => {
+                      onClick={(event) => {
+                        rowDialogReturnFocusRef.current = event.currentTarget;
                         setSelectedRow(null);
                         setRowDialogMode("create");
                       }}
@@ -506,10 +562,12 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                   ref={recordsRef}
                   role="region"
                   aria-label={`Records for ${table}`}
+                  aria-describedby="table-cell-keyboard-help"
                   aria-busy={rowsQuery.isFetching || undefined}
                   tabIndex={0}
                   className="relative min-h-0 flex-1 overflow-auto focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 >
+                  <p id="table-cell-keyboard-help" className="sr-only">Focus a cell, use arrow keys to move, and press Enter or Space to read and copy its full value in place. Escape collapses it again.</p>
                   <table className="min-w-full border-separate border-spacing-0 text-sm">
                     <thead>
                       <tr>
@@ -549,26 +607,17 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                                 type="button"
                                 className="flex min-h-11 w-full cursor-pointer items-center justify-between gap-3 px-3 py-2 text-left hover:bg-surface-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                                 onClick={() => updateSort(columnName)}
+                                title={`${columnName}${columnByName.get(columnName)?.type ? ` · ${columnByName.get(columnName)?.type}` : ""}. View Schema for constraints.`}
                                 aria-label={`Sort by ${columnName}, ${
                                   sorted ? activeSort.direction : "not currently sorted"
                                 }`}
                               >
-                                {/* A narrowed column truncates the name and the type; the sort
-                                    icon stays. A cut name shows in full on hover, portaled so
-                                    the tooltip never lands inside the sort button. */}
+                                {/* A narrowed column truncates the name; the sort icon stays,
+                                    and the button's title still shows the name in full. */}
                                 <span className="min-w-0">
-                                  <TooltipText
-                                    tip={columnName}
-                                    portal
-                                    className="block truncate whitespace-nowrap font-mono text-xs font-medium text-foreground"
-                                  >
+                                  <span className="block truncate whitespace-nowrap font-mono text-xs font-medium text-foreground">
                                     {columnName}
-                                  </TooltipText>
-                                  {columnByName.get(columnName)?.type && (
-                                    <span className="mt-0.5 block truncate whitespace-nowrap text-xs font-normal text-foreground-muted">
-                                      {columnByName.get(columnName)?.type}
-                                    </span>
-                                  )}
+                                  </span>
                                 </span>
                                 <SortIcon
                                   className={cn(
@@ -635,6 +684,11 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                                   value={value}
                                   columnName={columnName}
                                   rowNumber={rowNumber}
+                                  gridRow={rowIndex}
+                                  gridColumn={columnIndex}
+                                  tabStop={activeRow === rowIndex && activeColumn === columnIndex}
+                                  onFocusCell={() => focusCell(rowIndex, columnIndex)}
+                                  onNavigate={(event) => moveCellFocus(event, rowIndex, columnIndex)}
                                   numeric={typeof value === "number" || isNumericColumnType(columnType)}
                                   width={columnWidths.get(columnName)}
                                   resizeHandle={
@@ -657,7 +711,6 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                                       return next;
                                     })
                                   }
-                                  focusRecords={focusRecords}
                                 />
                               );
                             })}
@@ -672,7 +725,8 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                               >
                                 <RowActionsMenu
                                   rowNumber={rowNumber}
-                                  onEdit={() => {
+                                  onEdit={(trigger) => {
+                                    rowDialogReturnFocusRef.current = trigger;
                                     setSelectedRow(row);
                                     setRowDialogMode("edit");
                                   }}
@@ -689,12 +743,19 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                 </div>
                 </TableColumnResize>
               )}
-              {rowsQuery.data && total > 0 && (
+              {countQuery.isError && (
+                <Alert variant="destructive">Could not count rows. Use Count rows to retry; record browsing is still available.</Alert>
+              )}
+              {rowsQuery.data && (
                 <TablePagination
                   pageIndex={displayPageIndex}
                   pageSize={displayPageSize}
                   total={total}
                   itemCount={rows.length}
+                  hasNext={hasNext}
+                  busy={rowsQuery.isFetching}
+                  counting={countQuery.isFetching}
+                  onCountRows={() => void countQuery.refetch()}
                   onPageChange={updatePage}
                   onPageSizeChange={updatePageSize}
                 />
@@ -703,28 +764,23 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
           </section>
         </ResourceCanvas>
 
-        {schemaOpen && (
-          <button
-            type="button"
-            aria-label="Close table schema"
-            onClick={closeSchema}
-            className="absolute inset-0 z-[var(--z-raised)] bg-black/40 lg:hidden"
-          />
-        )}
+        <TableSchemaOverlay
+          open={schemaOpen}
+          onOpenChange={setSchemaOpen}
+          anchorRef={schemaAnchorRef}
+          returnFocusRef={schemaToggleRef}
+          closeFocusRef={schemaCloseRef}
+        >
         <aside
           id="table-schema-panel"
           aria-label="Table schema"
-          aria-hidden={!schemaOpen}
-          inert={!schemaOpen}
-          className={cn(
-            "absolute inset-y-0 right-0 z-[var(--z-overlay)] flex w-full max-w-xl flex-col overflow-hidden border-l border-border bg-surface transition-transform duration-[var(--duration-base)] ease-[var(--ease-out)] lg:w-[30rem]",
-            schemaOpen ? "translate-x-0 shadow-xl" : "pointer-events-none translate-x-full",
-          )}
+          aria-busy={catalogQuery.isFetching}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden bg-surface"
         >
           <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-4">
             <div>
-              <h2 className="text-sm font-semibold text-foreground">Table schema</h2>
-              <p className="text-xs text-foreground-muted">Columns and constraints</p>
+              <DialogTitle className="text-sm">Table schema</DialogTitle>
+              <DialogDescription className="text-xs">Columns and constraints</DialogDescription>
             </div>
             <Button
               ref={schemaCloseRef}
@@ -738,8 +794,14 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
             </Button>
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto p-4 rail-scroll">
+            {catalogQuery.isFetching && catalogQuery.data && <InlineLoadingState label="Updating table schema" />}
+            {catalogQuery.isError && <Alert variant="destructive" title="Schema could not be loaded">
+              <Button size="sm" variant="outline" loading={catalogQuery.isFetching} onClick={() => void catalogQuery.refetch()}>Retry schema</Button>
+            </Alert>}
             {info?.description && <p className="mb-4 text-sm text-foreground-muted">{info.description}</p>}
-            {info?.columns?.length ? (
+            {catalogQuery.isPending ? <LoadingState label="Loading table schema" className="space-y-3">
+              <Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" />
+            </LoadingState> : info?.columns?.length ? (
               <>
                 <section aria-labelledby="schema-overview-title">
                   <div className="mb-2 flex items-center justify-between gap-3">
@@ -803,13 +865,14 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                   </div>
                 </section>
               </>
-            ) : (
+            ) : catalogQuery.isError ? null : (
               <Alert variant="info" title="Schema unavailable">
                 Column metadata was not included in the table catalog response.
               </Alert>
             )}
           </div>
         </aside>
+        </TableSchemaOverlay>
       </div>
       <ResourceDeleteDialog
         open={deleteOpen}
@@ -846,6 +909,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
         }
       />
       <TableRowDialog
+        returnFocusRef={rowDialogReturnFocusRef}
         open={rowDialogMode !== null}
         onOpenChange={(open) => {
           if (open) return;
@@ -876,9 +940,10 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
                 : "Row added",
             );
             if (queryState.filters.length === 0 && queryState.pageIndex !== 0) {
-              setQueryState({ ...queryState, pageIndex: 0 });
+              setQueryState({ ...queryState, pageIndex: 0 }, true);
             }
           }
+          await resetCount();
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ["vault-table-rows", vault, table] }),
             queryClient.invalidateQueries({ queryKey: ["vault-tables", vault] }),
@@ -916,6 +981,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
             if (!latest) {
               setRowNotice("Row was already deleted");
               setRowToDelete(null);
+              await resetCount();
               await queryClient.invalidateQueries({
                 queryKey: ["vault-table-rows", vault, table],
               });
@@ -927,6 +993,7 @@ function TablePageContent({ accountScope, accessChecking, accessRevision }: {
               { cause: caught },
             );
           }
+          await resetCount();
           await Promise.all([
             queryClient.invalidateQueries({ queryKey: ["vault-table-rows", vault, table] }),
             queryClient.invalidateQueries({ queryKey: ["vault-tables", vault] }),
@@ -967,15 +1034,17 @@ function RowActionsMenu({
   onDelete,
 }: {
   rowNumber: number;
-  onEdit: () => void;
+  onEdit: (trigger: HTMLButtonElement | null) => void;
   onDelete: () => void;
 }) {
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const itemClass =
     "flex cursor-pointer select-none items-center gap-2 rounded-[var(--radius-sm)] px-3 py-2 text-sm text-foreground outline-none data-[highlighted]:bg-surface-hover";
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger asChild>
         <Button
+          ref={triggerRef}
           type="button"
           variant="ghost"
           size="icon"
@@ -991,7 +1060,7 @@ function RowActionsMenu({
           sideOffset={6}
           className="z-[var(--z-popover)] min-w-40 overflow-hidden rounded-[var(--radius-md)] border border-border bg-surface p-1 shadow-md"
         >
-          <DropdownMenu.Item onSelect={onEdit} className={itemClass}>
+          <DropdownMenu.Item onSelect={() => onEdit(triggerRef.current)} className={itemClass}>
             <Pencil className="h-4 w-4 text-foreground-muted" aria-hidden />
             Edit row
           </DropdownMenu.Item>
@@ -1175,21 +1244,27 @@ const CELL_WRAP_DISPLAY_LIMIT = 600;
 const LINE_BREAK = /[\r\n]/;
 
 /**
- * One data cell. While part of its value is hidden, the content is a button
- * that expands the cell in place: the full value, Copy value and Collapse
- * appear inside the cell and the row grows. Only those cells are buttons and
- * tab stops, so a large grid does not become one tab stop per cell, and a
- * fully visible value stays plain, selectable text. Hidden means cut by the
- * display limit, or by the column as TooltipText measures it: its width on a
- * single line, and also the six-line clamp when wrapped. A single line also
- * collapses line breaks, so a multi-line string never shows in full there.
- * The tooltip is portaled so it never becomes part of the button. Every
- * variant positions the column's resize handle on the cell's right border.
+ * One data cell, and one stop of the grid's single roving tab stop: arrow
+ * keys move between cells, and Enter or Space expands the focused cell in
+ * place. The full value, Copy value and Collapse then appear inside the cell
+ * and the row grows; nothing covers the grid. A press expands a cell only
+ * while part of its value is hidden, so a fully visible value stays plain,
+ * selectable text. Hidden means cut by the display limit, or by the column as
+ * TooltipText measures it: its width on a single line, and also the six-line
+ * clamp when wrapped. A single line also collapses line breaks, so a
+ * multi-line string never shows in full there. The tooltip is portaled so it
+ * never lands inside the cell. The column's resize handle sits on the cell's
+ * right border, expanded or not.
  */
 function TableDataCell({
   value,
   columnName,
   rowNumber,
+  gridRow,
+  gridColumn,
+  tabStop,
+  onFocusCell,
+  onNavigate,
   numeric,
   width,
   resizeHandle,
@@ -1198,16 +1273,24 @@ function TableDataCell({
   expanded,
   onExpand,
   onCollapse,
-  focusRecords,
 }: {
   value: unknown;
   columnName: string;
   /** 1-based row number as shown in the grid's `#` column. */
   rowNumber: number;
+  /** The cell's place among the records on screen, for keyboard movement. */
+  gridRow: number;
+  gridColumn: number;
+  /** This cell holds the grid's one tab stop. */
+  tabStop: boolean;
+  /** Focus reached the cell or something inside it. */
+  onFocusCell: () => void;
+  /** A key the cell itself does not use, pressed on the cell. */
+  onNavigate: (event: ReactKeyboardEvent<HTMLTableCellElement>) => void;
   numeric: boolean;
   /** The width chosen for the column; undefined keeps the automatic width. */
   width: number | undefined;
-  /** The column's resize handle. It comes last, after the cell's content box. */
+  /** The column's resize handle. It comes last, after the cell's content. */
   resizeHandle: ReactNode;
   /** Wrap the value onto up to six lines instead of truncating one line. */
   wrap: boolean;
@@ -1217,168 +1300,142 @@ function TableDataCell({
   expanded: boolean;
   onExpand: () => void;
   onCollapse: () => void;
-  /** Focuses the records region, for a collapsed cell left without a button. */
-  focusRecords: () => void;
 }) {
   const [overflow, setOverflow] = useState(false);
-  const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const cellRef = useRef<HTMLTableCellElement | null>(null);
   const valueRef = useRef<HTMLDivElement | null>(null);
-  // Where focus goes once this cell's own control has toggled it. Set only by
-  // those controls, so a sort or page change that collapses every cell at once
-  // moves focus nowhere. "cell" waits for the collapsed text to be measured;
-  // "measured cell" has been.
-  const focusAfterToggle = useRef<"value" | "cell" | "measured cell" | null>(null);
-  // Counts the measurements a waiting "cell" received, so the focus effect
-  // runs once the button or plain box that measurement leaves is in place,
-  // even when the measurement matches the last one.
-  const [collapseMeasurements, setCollapseMeasurements] = useState(0);
-  const reportOverflow = useCallback((next: boolean) => {
-    setOverflow(next);
-    if (focusAfterToggle.current !== "cell") return;
-    focusAfterToggle.current = "measured cell";
-    setCollapseMeasurements((count) => count + 1);
-  }, []);
+  // Where focus goes once this cell has expanded or collapsed. Set only by the
+  // cell's own controls, so a sort or page change that collapses every cell
+  // at once moves focus nowhere.
+  const focusAfterToggle = useRef<"value" | "cell" | null>(null);
   const full = formatCellFull(value);
   const limit = wrap ? CELL_WRAP_DISPLAY_LIMIT : CELL_DISPLAY_LIMIT;
   const capped = full.length > limit;
   const display = capped ? `${full.slice(0, limit)}…` : full;
   const collapsedLines = !wrap && typeof value === "string" && LINE_BREAK.test(value);
-  // Cut whatever the column's width: the cell is a button without measuring.
-  const cutAtAnyWidth = capped || collapsedLines;
-  const truncated = cutAtAnyWidth || overflow;
+  const truncated = capped || collapsedLines || overflow;
   const valueTypography = cn(
     numeric && "text-right tabular-nums",
     value !== null && typeof value === "object" && "font-mono text-xs",
     value === null && "italic text-foreground-muted",
   );
 
-  // The control the person used is replaced, so focus would fall to the page:
-  // expanding moves it to the value, collapsing back to the cell. Nothing is
-  // measured while the cell is expanded, so by the time it collapses the last
-  // measurement may be out of date (a refresh shortened the value, the column
-  // was widened). Unless the cell is cut at any width, collapsing therefore
-  // waits for the collapsed text's own measurement, then focuses the button it
-  // leaves, or the records region when the value now shows in full.
+  // Expanding moves focus to the value. Collapsing removes the control the
+  // person used, so focus would fall to the page: it returns to the cell,
+  // which stays focusable whether or not its value is still cut.
   useLayoutEffect(() => {
     const target = focusAfterToggle.current;
-    if (target === "value") {
+    if (target === "value" && expanded) {
       focusAfterToggle.current = null;
       valueRef.current?.focus({ preventScroll: true });
-    } else if (target === "measured cell" || (target === "cell" && cutAtAnyWidth)) {
+    } else if (target === "cell" && !expanded) {
       focusAfterToggle.current = null;
-      if (buttonRef.current) buttonRef.current.focus({ preventScroll: true });
-      else focusRecords();
+      cellRef.current?.focus({ preventScroll: true });
     }
-  }, [expanded, collapseMeasurements, cutAtAnyWidth, focusRecords]);
+  }, [expanded]);
 
   function expand() {
     focusAfterToggle.current = "value";
     onExpand();
   }
 
-  if (expanded) {
-    return (
-      <td
-        data-wrap={wrap ? "true" : "false"}
-        style={columnWidthStyle(width)}
-        className="relative h-px max-w-md border-b border-r border-border p-0 align-top last:border-r-0"
-      >
-        <TableCellExpanded
-          ref={valueRef}
-          value={value}
-          columnName={columnName}
-          rowNumber={rowNumber}
-          onCollapse={() => {
-            focusAfterToggle.current = "cell";
-            onCollapse();
-          }}
-        />
-        {/* Holds the column at the width of the collapsed text, so showing a
-            value in a narrower shape (indented JSON, the lines of a note)
-            never narrows its column. Never painted or announced. */}
-        <div
-          aria-hidden
-          className={cn(
-            "invisible h-0 overflow-hidden px-3",
-            wrap ? "whitespace-pre" : "whitespace-nowrap",
-            valueTypography,
-          )}
-        >
-          {display}
-        </div>
-        {resizeHandle}
-      </td>
-    );
+  function collapse() {
+    focusAfterToggle.current = "cell";
+    onCollapse();
   }
 
-  // The button and the plain container share this box exactly, so turning one
-  // into the other cannot change the width the text is measured in. A growing
-  // row aligns to the top, and the vertical padding moves to the box so a
-  // clamped text box ends at its last shown line: padding inside it would
-  // expose the top of the next, hidden line.
-  const box = cn("flex min-h-full w-full text-start", alignTop ? "items-start py-2" : "items-center");
-  const content = (
-    <>
-      <TooltipText
-        tip={full}
-        onOverflowChange={reportOverflow}
-        overflowAxis={wrap ? "both" : "x"}
-        portal
-        className={cn(
-          "min-w-0 flex-1 px-3 text-foreground",
-          // Wrapped: w-max still sizes the column from the value's single-line
-          // width, as truncation does, and max-w-full wraps it inside that
-          // column. Wrapping alone would let every column shrink to its minimum.
-          wrap
-            ? "w-max max-w-full line-clamp-6 whitespace-pre-wrap [overflow-wrap:anywhere]"
-            : cn("block truncate whitespace-nowrap", !alignTop && "py-2"),
-          valueTypography,
-        )}
-      >
-        {display}
-      </TooltipText>
-      {display === "" && <span className="sr-only">Empty</span>}
-    </>
-  );
+  function handleKeyDown(event: ReactKeyboardEvent<HTMLTableCellElement>) {
+    // Keys pressed inside an expanded cell belong to its value and buttons.
+    if (event.target !== event.currentTarget) return;
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      // Any cell, not only a cut one: this is how the keyboard copies a value.
+      if (expanded) valueRef.current?.focus({ preventScroll: true });
+      else expand();
+    } else if (event.key === "Escape" && expanded) {
+      event.preventDefault();
+      collapse();
+    } else {
+      onNavigate(event);
+    }
+  }
+
   return (
     // h-px gives the cell a specified height, so the min-h-full box can fill a
     // row made taller by another cell; without it the box keeps its own height.
     // Firefox resolves the percentage against that 1px instead: there the box
-    // keeps its own height (h-full would shrink it below its text), and a press
-    // on the rest of a cut cell lands on the <td> itself, which therefore
-    // expands it too. Pointer only: the button stays the cell's one tab stop.
+    // keeps its own height (h-full would shrink it below its text), so a press
+    // on a cut cell is taken on the <td> itself, wherever it lands.
     <td
+      ref={cellRef}
       data-wrap={wrap ? "true" : "false"}
+      data-cell-row={gridRow}
+      data-cell-column={gridColumn}
+      tabIndex={tabStop ? 0 : -1}
+      aria-label={`Row ${rowNumber}, ${columnName}. Press Enter to inspect full value.`}
       style={columnWidthStyle(width)}
-      onClick={(event) => {
-        if (truncated && event.target === event.currentTarget) expand();
+      onFocus={onFocusCell}
+      onKeyDown={handleKeyDown}
+      onClick={() => {
+        // A press inside an expanded cell selects or copies; it never collapses.
+        if (truncated && !expanded) expand();
       }}
       className={cn(
-        "relative h-px max-w-md border-b border-r border-border p-0 last:border-r-0",
+        "relative h-px max-w-md border-b border-r border-border p-0 last:border-r-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
         // In a row that grows, Firefox's box keeps its own height (see above),
         // so the cell itself must sit at the top, level with the row number.
-        alignTop && "align-top",
-        truncated && "cursor-pointer",
+        (alignTop || expanded) && "align-top",
+        truncated && !expanded && "cursor-pointer",
       )}
     >
-      {truncated ? (
-        <button
-          ref={buttonRef}
-          type="button"
-          tabIndex={0}
-          aria-expanded={false}
-          onClick={expand}
-          className={cn(
-            box,
-            "cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-          )}
-        >
-          {content}
-          {/* The space is its own text node: name computation trims element text. */}
-          {" "}<span className="sr-only">(show full value)</span>
-        </button>
+      {expanded ? (
+        <>
+          <TableCellExpanded
+            ref={valueRef}
+            value={value}
+            columnName={columnName}
+            rowNumber={rowNumber}
+            onCollapse={collapse}
+          />
+          {/* Holds the column at the width of the collapsed text, so showing a
+              value in a narrower shape (indented JSON, the lines of a note)
+              never narrows its column. Never painted or announced. */}
+          <div
+            aria-hidden
+            className={cn(
+              "invisible h-0 overflow-hidden px-3",
+              wrap ? "whitespace-pre" : "whitespace-nowrap",
+              valueTypography,
+            )}
+          >
+            {display}
+          </div>
+        </>
       ) : (
-        <div className={box}>{content}</div>
+        // A growing row aligns to the top, and the vertical padding moves to
+        // the box so a clamped text box ends at its last shown line: padding
+        // inside it would expose the top of the next, hidden line.
+        <div className={cn("flex min-h-full w-full text-start", alignTop ? "items-start py-2" : "items-center")}>
+          <TooltipText
+            tip={full}
+            onOverflowChange={setOverflow}
+            overflowAxis={wrap ? "both" : "x"}
+            portal
+            className={cn(
+              "min-w-0 flex-1 px-3 text-foreground",
+              // Wrapped: w-max still sizes the column from the value's single-line
+              // width, as truncation does, and max-w-full wraps it inside that
+              // column. Wrapping alone would let every column shrink to its minimum.
+              wrap
+                ? "w-max max-w-full line-clamp-6 whitespace-pre-wrap [overflow-wrap:anywhere]"
+                : cn("block truncate whitespace-nowrap", !alignTop && "py-2"),
+              valueTypography,
+            )}
+          >
+            {display}
+          </TooltipText>
+          {display === "" && <span className="sr-only">Empty</span>}
+        </div>
       )}
       {resizeHandle}
     </td>

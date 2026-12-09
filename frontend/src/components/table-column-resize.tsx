@@ -399,7 +399,8 @@ export function TableColumnResizeSeparator({
  * header separator. `edge="end"` covers a body cell's right border.
  * `edge="start"` is a header cell's share of the previous column's border:
  * the 3px past that border, which the previous header cell's separator cannot
- * reach because this cell paints over it.
+ * reach because this cell paints over it. Its clicks stay with it, so a press
+ * on a border never acts on the cell it borders.
  */
 export function TableColumnResizeHandle({
   column,
@@ -421,6 +422,7 @@ export function TableColumnResizeHandle({
       onPointerDown={(event) => controller.begin(event, column)}
       onPointerEnter={() => controller.hover(column)}
       onPointerLeave={() => controller.leave()}
+      onClick={(event) => event.stopPropagation()}
       onDoubleClick={() => controller.reset(column)}
       className={cn(
         HANDLE,

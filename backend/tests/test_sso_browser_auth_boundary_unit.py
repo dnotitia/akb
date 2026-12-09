@@ -94,8 +94,9 @@ async def test_enabled_provider_login_sets_only_a_bound_transient_cookie(monkeyp
     control = _Control()
 
     class OIDC:
-        async def begin_browser_login(self, redirect_path, *, provider_alias):
+        async def begin_browser_login(self, redirect_path, *, provider_alias, allowed_provider_aliases):
             assert (redirect_path, provider_alias) == ("/vaults?one=1", "workforce")
+            assert allowed_provider_aliases is None
             return BrowserAuthorizationRequest(
                 location="https://id.example/authorize?state=server-owned",
                 browser_binding="browser-binding-value-that-is-long-enough",
@@ -245,9 +246,10 @@ async def test_callback_projects_access_token_but_returns_only_opaque_cookies(
 
     captured: dict[str, object] = {}
 
-    async def project(value, *, provider_alias=None):
+    async def project(value, *, provider_alias, sync_profile):
         assert value is principal
         assert provider_alias == "workforce"
+        assert sync_profile is True
         # The boundary carries a reason alongside the account now, so the callback
         # can tell "not a member" apart from every other refusal. Success carries
         # none.

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { StrictMode } from "react";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -7,10 +8,8 @@ import { VaultRefreshProvider } from "@/contexts/vault-refresh-context";
 import { CurrentUserProvider } from "@/contexts/current-user-context";
 import DocumentPage from "@/pages/document";
 import { readRecentDocumentViews } from "@/lib/recent-document-views";
-import { listDocumentEditDrafts } from "@/lib/document-draft";
+import { documentEditDraftStorageKey, listDocumentEditDrafts } from "@/lib/document-draft";
 import { ResourceNavigationProvider, useResourceNavigation } from "@/contexts/resource-navigation-context";
-import { VaultHeaderActionsProvider } from "@/components/vault-header-actions";
-import { VaultSectionNavigation } from "@/components/vault-navigation-menu";
 
 const editorAssetIds = vi.hoisted(() => ({ value: [] as readonly string[] }));
 const editorCallbacks = vi.hoisted(() => ({
@@ -250,6 +249,7 @@ function LocationProbe() {
     <>
       <div data-testid="location-pathname">{loc.pathname}</div>
       <div data-testid="location-search">{loc.search}</div>
+      <div data-testid="location-hash">{loc.hash}</div>
       <div data-testid="location-state">{JSON.stringify(loc.state)}</div>
     </>
   );
@@ -260,21 +260,19 @@ function GuardedSearchLink() {
   return <Link to="/vault/v/search" onClick={(event) => { if (!requestNavigation("/vault/v/search")) event.preventDefault(); }}>Search destination</Link>;
 }
 
-function renderAt(url: string, withNavigation = false) {
+function renderAt(url: string, withNavigation = false, initialState?: unknown) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const contents = (access: { user?: typeof CURRENT_USER; checking?: boolean; revision?: number } = {}) => (
     <QueryClientProvider client={qc}>
-      <MemoryRouter initialEntries={[url]}>
+      <MemoryRouter initialEntries={[{ pathname: url.split(/[?#]/)[0], search: new URL(url, "https://akb.example").search, hash: new URL(url, "https://akb.example").hash, state: initialState }]}>
         <CurrentUserProvider user={access.user ?? CURRENT_USER} checking={access.checking} revision={access.revision}>
           <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
             <ResourceNavigationProvider>
-            <VaultHeaderActionsProvider>
-            {withNavigation && <GuardedSearchLink />}
+            {withNavigation && <><GuardedSearchLink /><Link to="/vault/v/doc/notes%2Fsecond.md">Second document</Link></>}
             <Routes>
-              <Route path="/vault/:name/doc/:id" element={<><VaultSectionNavigation vault="v" /><DocumentPage /></>} />
+              <Route path="/vault/:name/doc/:id" element={<DocumentPage />} />
               <Route path="/vault/:name/search" element={<div>Vault search destination</div>} />
             </Routes>
-            </VaultHeaderActionsProvider>
             </ResourceNavigationProvider>
           </VaultRefreshProvider>
         </CurrentUserProvider>
@@ -312,18 +310,71 @@ function renderPreviewAt(url: string) {
       >
         <CurrentUserProvider user={CURRENT_USER}>
           <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
+            <ResourceNavigationProvider>
             <Routes>
               <Route
                 path="/vault/:name/doc/:id"
                 element={<DocumentPage presentation="preview" />}
               />
             </Routes>
+            </ResourceNavigationProvider>
           </VaultRefreshProvider>
         </CurrentUserProvider>
         <LocationProbe />
       </MemoryRouter>
     </QueryClientProvider>,
   );
+}
+
+// The application shell renders every routed page inside its one
+// `<main id="main">`, the skip-link and navigation focus target.
+function renderInShellAt(url: string) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter initialEntries={[url]}>
+        <CurrentUserProvider user={CURRENT_USER}>
+          <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
+            <ResourceNavigationProvider>
+              <main id="main" tabIndex={-1}>
+                <Routes>
+                  <Route path="/vault/:name/doc/:id" element={<DocumentPage />} />
+                </Routes>
+              </main>
+            </ResourceNavigationProvider>
+          </VaultRefreshProvider>
+        </CurrentUserProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+async function openDocumentDetails(user: ReturnType<typeof userEvent.setup>, section?: "Properties" | "Version history" | "Related documents") {
+  const connection = section === "Related documents";
+  const name = connection ? "Connections" : "Details";
+  let panel = screen.queryByRole("dialog", { name });
+  if (!panel) {
+    if (connection) {
+      if (!screen.queryByRole("region", { name: "Document references" })) await user.click(await screen.findByRole("button", { name: "Open contents" }));
+      await user.click(screen.getByRole("button", { name: "Connection details" }));
+    } else {
+      const contents = screen.queryByRole("dialog", { name: "Contents" });
+      if (contents) await user.click(within(contents).getByRole("button", { name: "Close contents" }));
+      await user.click(await screen.findByRole("button", { name }));
+    }
+    panel = await screen.findByRole("dialog", { name });
+  }
+  if (section && !connection) await user.click(within(panel).getByRole("tab", { name: section }));
+  return panel;
+}
+
+async function publicationAction(user: ReturnType<typeof userEvent.setup>) {
+  await user.click(await screen.findByRole("button", { name: "Actions for DocTitle" }));
+  return screen.getByRole("menuitem", { name: "Publish" });
+}
+
+async function openVersionHistory(user: ReturnType<typeof userEvent.setup>) {
+  return openDocumentDetails(user, "Version history");
 }
 
 beforeEach(() => {
@@ -394,6 +445,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -496,6 +548,22 @@ describe("DocumentPage resource navigation", () => {
     expect(await screen.findByText("Vault search destination")).toBeVisible();
   });
 
+  it("masks private document content during proof before revision changes and preserves its same-account draft", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    const rendered = renderAt("/vault/v/doc/notes%2Fhello.md?view=edit", true);
+    await user.clear(await screen.findByRole("textbox", { name: "Document title" }));
+    await user.type(screen.getByRole("textbox", { name: "Document title" }), "Private draft title");
+    await user.clear(screen.getByRole("textbox", { name: "Document body (markdown)" }));
+    await user.type(screen.getByRole("textbox", { name: "Document body (markdown)" }), "Private draft body");
+    rendered.rerenderAccess({ checking: true, revision: 0 });
+    expect(screen.queryByDisplayValue("Private draft title")).not.toBeInTheDocument();
+    expect(screen.queryByDisplayValue("Private draft body")).not.toBeInTheDocument();
+    rendered.rerenderAccess({ checking: false, revision: 1 });
+    expect(await screen.findByRole("textbox", { name: "Document title" })).toHaveValue("Private draft title");
+    expect(await screen.findByRole("textbox", { name: "Document body (markdown)" })).toHaveValue("Private draft body");
+  });
+
   it("keeps navigation confirmation available when access revalidation removes document data", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
@@ -509,7 +577,11 @@ describe("DocumentPage resource navigation", () => {
     expect(screen.getByTestId("location-search")).toHaveTextContent("view=edit");
     getDocumentMock.mockRejectedValue(new ApiError("Access denied", 403, {}));
     rendered.rerenderAccess({ checking: false, revision: 1 });
-    await screen.findByText("Access denied");
+    await screen.findByRole("heading", { name: "You don’t have access to this document" });
+    await user.click(screen.getByRole("link", { name: "Browse Vaults" }));
+    dialog = await screen.findByRole("dialog", { name: "Leave this document?" });
+    await user.click(within(dialog).getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByTestId("location-search")).toHaveTextContent("view=edit");
     await user.click(screen.getByRole("link", { name: "Search destination" }));
     dialog = await screen.findByRole("dialog", { name: "Leave this document?" });
     await user.click(within(dialog).getByRole("button", { name: "Leave document" }));
@@ -562,49 +634,51 @@ describe("DocumentPage view toggle", () => {
     expect(markdownBody).not.toBeNull();
     const renderedHeadings = within(markdownBody as HTMLElement)
       .getAllByRole("heading")
+      .filter(heading => !heading.closest("[data-markdown-leading-adornment]"))
       .map((heading) => heading.textContent?.trim());
     expect(renderedHeadings).toEqual(expectedHeadings);
+    expect(screen.getByRole("heading", { level: 1, name: "Synthetic operations guide" })).toBeVisible();
     expect(screen.getByText("Opening synthetic paragraph before the subsections.")).toBeVisible();
     expect(screen.getByText("Synthetic closing paragraph before the separator.")).toBeVisible();
     expect(screen.getByText("Synthetic retained timeline entry.")).toBeVisible();
 
-    await user.click(screen.getByRole("button", { name: "Table of contents" }));
+    await user.click(await screen.findByRole("button", { name: "Open contents" }));
     const outline = await screen.findByRole("navigation", { name: "Document outline" });
     expect(within(outline).getAllByRole("link").map(link => link.textContent?.trim())).toEqual(expectedHeadings);
-    await user.click(screen.getByRole("button", { name: "Close document panel" }));
+    await user.click(screen.getByRole("button", { name: "Close contents" }));
 
-    await user.click(screen.getByRole("tab", { name: "Raw" }));
+    await user.click(screen.getByRole("radio", { name: "Raw markdown" }));
     expect((await screen.findByTestId("doc-raw")).textContent).toBe(content);
-    await user.click(screen.getByRole("tab", { name: "Preview" }));
+    await user.click(screen.getByRole("radio", { name: "Preview" }));
     expect(await screen.findByRole("heading", { name: "Synthetic Operations Guide" })).toBeVisible();
     expect(screen.getByText("Synthetic retained timeline entry.")).toBeVisible();
     expect(updateDocumentMock).not.toHaveBeenCalled();
   });
-  it("discloses publication options from the toolbar without creating a public link", async () => {
+  it("discloses publication options from the overflow without creating a public link", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
     renderAt("/vault/v/doc/notes%2Fhello.md");
-    const publish = await screen.findByRole("button", { name: "Publish" });
+    const publish = await publicationAction(user);
     await waitFor(() => expect(publish).not.toHaveAttribute("aria-disabled", "true"));
     await user.click(publish);
-    const dialog = screen.getByRole("dialog", { name: "Publish document" });
+    const dialog = await screen.findByRole("dialog", { name: "Publish document" });
     expect(within(dialog).getByText(/without signing in/)).toBeVisible();
     expect(createPublication).not.toHaveBeenCalled();
     await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(publish).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Actions for DocTitle" })).toHaveFocus());
     expect(createPublication).not.toHaveBeenCalled();
   });
 
   it.each([
     [{ role: "reader" }, "", "Writer access or higher is required to publish."],
-    [{ role: "owner", is_archived: true }, "", "Restore this Vault before managing public links."],
+    [{ role: "owner", is_archived: true }, "", "Restore this Vault before managing publications."],
     [{ role: "writer", is_external_git: true }, "", "External Git vaults are read-only."],
-    [{ role: "owner" }, "?view=diff&commit=abcdef1234567", "Open the latest document to manage public links."],
+    [{ role: "owner" }, "?view=diff&commit=abcdef1234567", "Open the latest document to manage publications."],
   ])("keeps publishing restrictions visible for %j %s", async (vault, query, reason) => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue(vault);
     renderAt(`/vault/v/doc/notes%2Fhello.md${query}`);
-    const publish = await screen.findByRole("button", { name: "Publish" });
+    const publish = await publicationAction(user);
     await waitFor(() => expect(publish).toHaveAccessibleDescription(reason));
     expect(publish).toHaveAttribute("aria-disabled", "true");
     await user.click(publish);
@@ -613,12 +687,14 @@ describe("DocumentPage view toggle", () => {
   });
 
   it("does not conflate guide editing permissions with publication permissions", async () => {
+    const user = userEvent.setup();
     getDocumentMock.mockResolvedValue(makeDoc({ path: "overview/vault-skill.md" }));
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
     renderPreviewAt("/vault/v/doc/overview%2Fvault-skill.md");
-    const publish = await screen.findByRole("button", { name: "Publish" });
-    await waitFor(() => expect(publish).not.toHaveAttribute("aria-disabled", "true"));
+    await screen.findByRole("heading", { name: "DocTitle" });
     expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
+    const publish = await publicationAction(user);
+    await waitFor(() => expect(publish).not.toHaveAttribute("aria-disabled", "true"));
   });
 
   it("keeps human-readable document information without a technical file-details disclosure", async () => {
@@ -626,11 +702,11 @@ describe("DocumentPage view toggle", () => {
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
     const heading = await screen.findByRole("heading", { level: 1, name: "DocTitle" });
-    expect(heading).toHaveClass("sr-only");
+    expect(heading).toBeVisible();
+    expect(heading).not.toHaveClass("sr-only");
     expect(screen.queryByText("hello.md")).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Document info" }));
-    const info = screen.getByRole("dialog", { name: "Document info" });
+    const info = await openDocumentDetails(user, "Properties");
     expect(within(info).getByText("DocTitle", { exact: true })).toBeVisible();
     expect(within(info).getByText("Collection", { exact: true })).toBeVisible();
     expect(within(info).queryByText("Technical details")).not.toBeInTheDocument();
@@ -638,7 +714,56 @@ describe("DocumentPage view toggle", () => {
     expect(within(info).queryByText("notes/hello.md")).not.toBeInTheDocument();
   });
 
-  it("shows the latest edit in the toolbar and exact edit and creation dates in Document info", async () => {
+  it.each(["route", "preview"])("shows the verified creator and edit time in the %s byline", async presentation => {
+    const updated = "2026-09-14T09:42:30Z";
+    const author = "홍길동 — Platform knowledge team";
+    getDocumentMock.mockResolvedValue(makeDoc({
+      created_by: "0c37e906-6db0-48c2-ac5d-576d0797b3f7", created_by_name: author, updated_at: updated,
+    }));
+    if (presentation === "preview") renderPreviewAt("/vault/v/doc/notes%2Fhello.md");
+    else renderAt("/vault/v/doc/notes%2Fhello.md");
+    const byline = await screen.findByRole("group", { name: "Document metadata" });
+    expect(within(byline).getByText("Author", { exact: true })).toBeVisible();
+    expect(within(byline).getByText(author)).toBeVisible();
+    expect(byline.querySelectorAll("time")).toHaveLength(1);
+    expect(byline.querySelector("time")).toHaveAttribute("datetime", new Date(updated).toISOString());
+    expect(byline).not.toHaveTextContent("Last edited by");
+    expect(screen.queryByText("0c37e906-6db0-48c2-ac5d-576d0797b3f7")).not.toBeInTheDocument();
+    expect(screen.getAllByText(author)).toHaveLength(1);
+    expect(screen.getByRole("group", { name: "Document reading tools" })).toContainElement(byline);
+  });
+
+  it.each([
+    { created_by_name: "  ", created_by: "legacy-author", expected: "legacy-author" },
+    { created_by_name: "Unknown", created_by: "0c37e906-6db0-48c2-ac5d-576d0797b3f7", expected: null },
+    { created_by_name: null, created_by: "unknown", expected: null },
+    { created_by_name: "0c37e906-6db0-48c2-ac5d-576d0797b3f7", created_by: null, expected: null },
+    { created_by_name: null, created_by: null, expected: null },
+  ])("uses only an available author identity in the byline: %j", async ({ expected, ...identity }) => {
+    getDocumentMock.mockResolvedValue(makeDoc({ ...identity, updated_at: "2026-09-14T09:42:30Z" }));
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+    const byline = await screen.findByRole("group", { name: "Document metadata" });
+    if (expected) expect(within(byline).getByText(expected)).toBeVisible();
+    else expect(within(byline).queryByText("Author", { exact: true })).not.toBeInTheDocument();
+    expect(byline.querySelector("time")).toBeInTheDocument();
+    expect(byline).not.toHaveTextContent(/Unknown|0c37e906|Document Reader/);
+  });
+
+  it("reveals the exact byline time from the keyboard without moving focus", async () => {
+    const user = userEvent.setup();
+    const updated = "2026-09-14T09:42:30Z";
+    getDocumentMock.mockResolvedValue(makeDoc({ created_by_name: "Knowledge author", updated_at: updated }));
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+    const byline = await screen.findByRole("group", { name: "Document metadata" });
+    await user.tab();
+    expect(byline.querySelector("time")).toHaveFocus();
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(`Last edited: ${exactTimestamp(updated)}`);
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(byline.querySelector("time")).toHaveFocus();
+  });
+
+  it("shows the latest edit in the byline and exact edit and creation dates in Document info", async () => {
     const user = userEvent.setup();
     const updated = "2026-09-14T09:42:30Z";
     const created = "2026-08-25T01:05:00Z";
@@ -654,8 +779,7 @@ describe("DocumentPage view toggle", () => {
     expect(timestamp).not.toHaveAttribute("aria-label");
     expect(timestamp.closest('[data-slot="resource-command-row"]')).not.toBeNull();
 
-    await user.click(screen.getByRole("button", { name: "Document info" }));
-    const panel = screen.getByRole("dialog", { name: "Document info" });
+    const panel = await openDocumentDetails(user, "Properties");
     const editValue = within(panel).getByText("Last edited", { exact: true }).nextElementSibling;
     const createdValue = within(panel).getByText("Created", { exact: true }).nextElementSibling;
     expect(editValue?.querySelector("time")).toHaveAttribute("datetime", new Date(updated).toISOString());
@@ -672,8 +796,7 @@ describe("DocumentPage view toggle", () => {
     expect(screen.queryByText(/^Last edited:/)).not.toBeInTheDocument();
     expect(document.querySelector('[data-slot="resource-command-row"] time')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole("button", { name: "Document info" }));
-    const panel = screen.getByRole("dialog", { name: "Document info" });
+    const panel = await openDocumentDetails(user, "Properties");
     expect(within(panel).getByText("Last edited", { exact: true }).nextElementSibling).toHaveTextContent("Not available");
     expect(within(panel).getByText("Created", { exact: true }).nextElementSibling).toHaveTextContent("Not available");
   });
@@ -705,10 +828,33 @@ describe("DocumentPage view toggle", () => {
     })); });
     const exactText = await screen.findByText(`Last edited: ${exactTimestamp(savedDate)}`);
     expect(exactText.closest("time")).toHaveAttribute("datetime", new Date(savedDate).toISOString());
-    await user.click(screen.getByRole("button", { name: "Document info" }));
-    const panel = screen.getByRole("dialog", { name: "Document info" });
+    const panel = await openDocumentDetails(user, "Properties");
     expect(within(panel).getByText("Last edited", { exact: true }).nextElementSibling?.querySelector("time"))
       .toHaveAttribute("datetime", new Date(savedDate).toISOString());
+  });
+
+  it("refreshes a renamed title after saving the body in the same reader", async () => {
+    const user = userEvent.setup();
+    let current = makeDoc();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    getDocumentMock.mockImplementation(async () => current);
+    updateDocumentMock.mockImplementation(async (_vault, _ref, patch: Record<string, unknown>) => {
+      current = makeDoc({ ...current, ...patch, current_commit: UPDATED_COMMIT });
+      return { current_commit: UPDATED_COMMIT };
+    });
+    const { queryClient } = renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    const editor = await screen.findByRole("textbox", { name: "Document body (markdown)" });
+    await user.clear(editor);
+    await user.type(editor, "Saved body remains readable");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByRole("button", { name: "Actions for DocTitle" });
+
+    // A sidebar rename refreshes the shared reader query after a title-only write.
+    current = makeDoc({ ...current, title: "Renamed from the sidebar", current_commit: "opaque-renamed-revision" });
+    await act(async () => { await queryClient.invalidateQueries({ queryKey: ["document", "v"] }); });
+    expect(await screen.findByRole("button", { name: "Actions for Renamed from the sidebar" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Renamed from the sidebar", level: 1 })).toBeInTheDocument();
+    expect(screen.getByText("Saved body remains readable")).toBeVisible();
   });
 
   it("refreshes the edit timestamp after a metadata save even while a saved body override remains", async () => {
@@ -731,15 +877,14 @@ describe("DocumentPage view toggle", () => {
     await user.type(editor, "Saved body remains readable");
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     await screen.findByText(`Last edited: ${exactTimestamp(bodyDate)}`);
-    await user.click(screen.getByRole("button", { name: "Document info" }));
+    await openDocumentDetails(user, "Properties");
     await user.click(screen.getByRole("button", { name: "Edit properties" }));
     await user.type(screen.getByRole("textbox", { name: "Summary" }), "A revised summary");
     await user.click(screen.getByRole("button", { name: "Save changes" }));
-    await user.click(await screen.findByRole("button", { name: "Document info" }));
-    const panel = screen.getByRole("dialog", { name: "Document info" });
+    const panel = await openDocumentDetails(user, "Properties");
     await waitFor(() => expect(within(panel).getByText("Last edited", { exact: true }).nextElementSibling?.querySelector("time"))
       .toHaveAttribute("datetime", new Date(metadataDate).toISOString()));
-    await user.click(within(panel).getByRole("button", { name: "Close document panel" }));
+    await user.click(within(panel).getByRole("button", { name: "Close details" }));
     expect(await screen.findByText(`Last edited: ${exactTimestamp(metadataDate)}`)).toHaveClass("sr-only");
     expect(screen.getByText("Saved body remains readable")).toBeVisible();
     expect(updateDocumentMock).toHaveBeenCalledTimes(2);
@@ -751,13 +896,13 @@ describe("DocumentPage view toggle", () => {
     const latestDate = "2026-09-14T09:42:30Z";
     const versionDate = "2026-09-01T00:00:00Z";
     const historicalCommit = "1234567abcdef"; // pragma: allowlist secret — synthetic Git commit
-    getDocumentMock.mockResolvedValue(makeDoc({ updated_at: latestDate }));
+    getDocumentMock.mockResolvedValue(makeDoc({ created_by_name: "Original author", updated_at: latestDate }));
     getDocumentHistoryMock.mockResolvedValue({
       kind: "document_history",
       source: "document",
       history: [
         { hash: "abcdef1234567", message: "Latest edit", author: "user-1", date: latestDate },
-        { hash: historicalCommit, message: "Earlier version", author: "user-1", date: versionDate },
+        { hash: historicalCommit, message: "Earlier version", author: "later-editor", author_name: "Later editor", date: versionDate },
       ],
     });
     renderAt(`/vault/v/doc/notes%2Fhello.md?commit=${historicalCommit.slice(0, 7)}${suffix}`);
@@ -767,9 +912,18 @@ describe("DocumentPage view toggle", () => {
     expect(exactText).toHaveClass("sr-only");
     expect(timestamp).not.toHaveAttribute("aria-label");
     expect(screen.queryByText(/^Last edited:/)).not.toBeInTheDocument();
+    if (suffix) {
+      const revision = screen.getByRole("group", { name: "Revision metadata" });
+      expect(revision).toHaveTextContent("Later editor");
+      expect(screen.queryByRole("group", { name: "Document metadata" })).not.toBeInTheDocument();
+      expect(timestamp?.querySelector('[aria-hidden="true"]')).not.toHaveTextContent("Version saved");
+    } else {
+      const byline = screen.getByRole("group", { name: "Document metadata" });
+      expect(byline).toHaveTextContent("Original author");
+      expect(byline).not.toHaveTextContent("Later editor");
+    }
 
-    await user.click(screen.getByRole("button", { name: "Document info" }));
-    const panel = screen.getByRole("dialog", { name: "Document info" });
+    const panel = await openDocumentDetails(user, "Properties");
     expect(within(panel).getByText("Latest edit", { exact: true }).nextElementSibling?.querySelector("time"))
       .toHaveAttribute("datetime", new Date(latestDate).toISOString());
     expect(within(panel).getByText("Version saved", { exact: true }).nextElementSibling?.querySelector("time"))
@@ -843,6 +997,30 @@ describe("DocumentPage view toggle", () => {
     expect(screen.getByTestId("location-state")).toHaveTextContent('"documentPreview":true');
   });
 
+  it("persists Summary and Domain removal through a save and server re-read", async () => {
+    const user = userEvent.setup();
+    let current = makeDoc({ summary: "Existing summary", domain: "engineering" });
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    getDocumentMock.mockImplementation(async () => current);
+    updateDocumentMock.mockImplementation(async (_vault, _ref, patch) => {
+      // Both legacy Git and Native APIs treat null as a no-op.
+      current = { ...current, ...Object.fromEntries(Object.entries(patch).filter(([, value]) => value !== null)), current_commit: UPDATED_COMMIT };
+      return { current_commit: UPDATED_COMMIT };
+    });
+    const first = renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    await user.clear(await screen.findByRole("textbox", { name: "Summary" }));
+    await user.clear(screen.getByRole("textbox", { name: "Domain" }));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByRole("button", { name: "Edit" });
+    expect(updateDocumentMock).toHaveBeenCalledWith("v", "notes/hello.md", {
+      summary: "", domain: "", expected_commit: "abcdef1234567",
+    });
+    first.unmount();
+    renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    expect(await screen.findByRole("textbox", { name: "Summary" })).toHaveValue("");
+    expect(screen.getByRole("textbox", { name: "Domain" })).toHaveValue("");
+  });
+
   it("protects and recovers details-only changes and discards them on confirmed Cancel", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
@@ -886,18 +1064,107 @@ describe("DocumentPage view toggle", () => {
     expect(updateDocumentMock).toHaveBeenLastCalledWith("v", "notes/hello.md", { summary: "Local summary", expected_commit: "bbbbbbbbbbbbb" });
   });
 
-  it("starts previews at the available width and still allows a narrower reading measure", async () => {
+  it("uses the automatic reading measure in previews without exposing a width preference", async () => {
     const user = userEvent.setup();
     renderPreviewAt("/vault/v/doc/notes%2Fhello.md");
     const actions = await screen.findByRole("button", { name: "Actions for DocTitle" });
-    expect(document.querySelector(".document-reading-wide")).toBeInTheDocument();
-    await user.click(actions);
-    expect(screen.getByRole("menuitemradio", { name: "Wide" })).toHaveAttribute("aria-checked", "true");
-    await user.click(screen.getByRole("menuitemradio", { name: "Standard" }));
+    expect(document.querySelector(".document-reading-flow")).toBeInTheDocument();
     expect(document.querySelector(".document-reading-wide")).not.toBeInTheDocument();
+    await user.click(actions);
+    expect(screen.queryByText("Reading width", { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitemradio", { name: /Wide|Standard/ })).not.toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(actions).toHaveFocus());
   });
 
-  it("keeps preview history state across view tabs and clears it for full-page reading", async () => {
+  it("autosaves new edits after explicitly discarding an expired recovered draft", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    const first = renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    await user.type(await screen.findByRole("textbox", { name: "Document title" }), " expired edit");
+    await screen.findByText("Draft saved locally");
+    first.unmount();
+    const draft = listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")[0];
+    localStorage.setItem(documentEditDraftStorageKey(draft.userId, draft.vault, draft.document, draft.tabId, draft.draftId), JSON.stringify({
+      ...draft, expiresAt: new Date(Date.now() - 60_000).toISOString(),
+    }));
+    renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    await screen.findByText("This draft has expired");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const confirmation = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
+    await user.click(within(confirmation).getByRole("button", { name: "Discard changes" }));
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.clear(screen.getByRole("textbox", { name: "Document title" }));
+    await user.type(screen.getByRole("textbox", { name: "Document title" }), "Fresh title after discard");
+    await screen.findByText("Draft saved locally");
+    expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")[0]).toEqual(
+      expect.objectContaining({ title: "Fresh title after discard" }),
+    );
+  });
+
+  it("retains a recovered draft when StrictMode replays hydration with a cached document", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    const first = renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    const title = await screen.findByRole("textbox", { name: "Document title" });
+    await user.clear(title);
+    await user.type(title, "Recovered cached title");
+    await user.clear(screen.getByRole("textbox", { name: "Document body (markdown)" }));
+    await user.type(screen.getByRole("textbox", { name: "Document body (markdown)" }), "Recovered cached body");
+    await user.type(screen.getByRole("textbox", { name: "Summary" }), "Recovered summary");
+    await screen.findByText("Draft saved locally");
+    first.unmount();
+
+    render(<StrictMode>
+      <QueryClientProvider client={first.queryClient}>
+        <MemoryRouter initialEntries={["/vault/v/doc/notes%2Fhello.md?view=edit"]}>
+          <CurrentUserProvider user={CURRENT_USER}>
+            <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
+              <ResourceNavigationProvider>
+                <Routes><Route path="/vault/:name/doc/:id" element={<DocumentPage />} /></Routes>
+              </ResourceNavigationProvider>
+            </VaultRefreshProvider>
+          </CurrentUserProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    </StrictMode>);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("Recovered cached title"));
+    expect(screen.getByRole("textbox", { name: "Document body (markdown)" })).toHaveValue("Recovered cached body");
+    expect(screen.getByRole("textbox", { name: "Summary" })).toHaveValue("Recovered summary");
+    expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")[0]).toEqual(
+      expect.objectContaining({ title: "Recovered cached title" }),
+    );
+  });
+
+  it("promotes a dirty preview only after confirmation without intercepting the approved replacement again", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    renderPreviewAt("/vault/v/doc/notes%2Fhello.md");
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const title = screen.getByRole("textbox", { name: "Document title" });
+    await user.clear(title);
+    await user.type(title, "Unsaved preview title");
+
+    await user.click(screen.getByRole("button", { name: "Open document in vault" }));
+    let confirmation = await screen.findByRole("dialog", { name: "Leave this document?" });
+    await user.click(within(confirmation).getByRole("button", { name: "Keep editing" }));
+    expect(title).toHaveValue("Unsaved preview title");
+    expect(screen.getByTestId("location-state")).toHaveTextContent('"documentPreview":true');
+
+    await user.click(screen.getByRole("button", { name: "Open document in vault" }));
+    confirmation = await screen.findByRole("dialog", { name: "Leave this document?" });
+    await user.click(within(confirmation).getByRole("button", { name: "Leave document" }));
+    await waitFor(() => expect(screen.getByTestId("location-state")).toHaveTextContent("null"));
+    expect(screen.getByTestId("location-search")).toHaveTextContent("view=edit");
+    expect(screen.queryByRole("dialog", { name: "Leave this document?" })).not.toBeInTheDocument();
+    expect(updateDocumentMock).not.toHaveBeenCalled();
+    expect(discardAssetMock).not.toHaveBeenCalled();
+    expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")[0]).toEqual(
+      expect.objectContaining({ title: "Unsaved preview title" }),
+    );
+  });
+
+  it("keeps preview history state across reading modes and clears it for full-page reading", async () => {
     const user = userEvent.setup();
     renderPreviewAt("/vault/v/doc/notes%2Fhello.md");
 
@@ -909,7 +1176,7 @@ describe("DocumentPage view toggle", () => {
       '"documentPreview":true',
     );
 
-    await user.click(screen.getByRole("tab", { name: "Raw" }));
+    await user.click(screen.getByRole("radio", { name: "Raw markdown" }));
     expect(await screen.findByTestId("doc-raw")).toBeInTheDocument();
     expect(screen.getByTestId("location-state")).toHaveTextContent(
       '"documentPreview":true',
@@ -943,88 +1210,61 @@ describe("DocumentPage view toggle", () => {
     );
   });
 
-  it("keeps context views on the reader edge and opens a named overlay on a narrow canvas", async () => {
+  it("keeps the reading toolbar light and opens one named details overlay on a narrow canvas", async () => {
     const user = userEvent.setup();
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
     const heading = await screen.findByRole("heading", { level: 1, name: "DocTitle" });
     expect(screen.getByRole("region", { name: "Document workspace" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "Document content" })).toBeInTheDocument();
-    expect(heading).toHaveClass("sr-only");
+    expect(heading).toBeVisible();
+    expect(heading).not.toHaveClass("sr-only");
     expect(document.querySelectorAll('[data-slot="resource-command-row"]')).toHaveLength(1);
-
     const article = screen.getByRole("article");
     expect(article).toHaveClass("w-full", "min-h-full");
-    expect(article).not.toHaveClass("p-2", "sm:p-3");
-    expect(article).not.toHaveClass("max-w-6xl");
+    expect(article).not.toHaveClass("p-2", "sm:p-3", "max-w-6xl");
     expect(article.querySelector(".document-reading-flow")).toBeInTheDocument();
-    const documentViewTabs = screen.getByRole("tablist", { name: "Document view" });
-    expect(screen.getByRole("group", { name: "Document reading tools" })).toContainElement(documentViewTabs);
-    expect(
-      screen.getByLabelText("Document statistics: 3 lines, 20 Bytes"),
-    ).toBeInTheDocument();
-    const copyMarkdown = screen.getByRole("button", { name: "Copy markdown" });
-    expect(copyMarkdown).toBeVisible();
-    const documentActions = screen.getByRole("group", { name: "Document actions" });
-    expect(screen.getByRole("group", { name: "Document reading tools" })).toContainElement(documentActions);
-    expect(documentActions).toContainElement(copyMarkdown);
-    const information = screen.getByRole("group", { name: "More document options" });
-    const publish = screen.getByRole("button", { name: "Publish" });
-    expect(screen.getByRole("navigation", { name: "Vault sections" }).parentElement).toContainElement(publish);
-    expect(screen.getByRole("group", { name: "Document reading tools" })).not.toContainElement(publish);
-    expect(screen.queryByRole("button", { name: "Open document info" })).not.toBeInTheDocument();
-    expect(information).toContainElement(screen.getByRole("button", { name: "Actions for DocTitle" }));
-    expect(document.getElementById("document-reading-canvas")).not.toHaveClass(
-      "lg:pr-80",
-      "xl:pr-88",
-    );
-
-    const context = screen.getByRole("group", { name: "Document context" });
-    const infoTrigger = within(context).getByRole("button", { name: "Document info" });
-    const outlineTrigger = within(context).getByRole("button", { name: "Table of contents" });
-    const historyTrigger = within(context).getByRole("button", { name: "Version history" });
-    expect(within(context).getAllByRole("button").map(button => button.getAttribute("aria-label"))).toEqual([
-      "Document info", "Table of contents", "Relations", "Version history",
-    ]);
-    expect(infoTrigger).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-
-    await user.click(infoTrigger);
-    const details = screen.getByRole("dialog", { name: "Document info" });
-    expect(details).toHaveAttribute("data-mode", "overlay");
-    expect(within(details).getByRole("heading", { name: "Document info" })).toBeVisible();
-    expect(within(details).getByRole("region", { name: "Document properties" })).toBeVisible();
-    expect(screen.queryByRole("tablist", { name: "Document detail views" })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("group", { name: "Document context" })).toHaveLength(1);
-    expect(within(details).getByRole("button", { name: "Document info" })).toHaveAttribute("aria-expanded", "true");
-
-    await user.click(within(details).getByRole("button", { name: "Table of contents" }));
-    expect(screen.getByRole("dialog", { name: "On this page" })).toBeVisible();
-    expect(within(details).getByRole("button", { name: "Table of contents" })).toHaveAttribute("aria-expanded", "true");
-    await user.click(within(details).getByRole("button", { name: "Close document panel" }));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await waitFor(() => expect(outlineTrigger).toHaveFocus());
-
-    await user.click(historyTrigger);
-    expect(screen.getByRole("dialog", { name: "Version history" })).toBeVisible();
+    const mode = screen.getByRole("radiogroup", { name: "Document view mode" });
+    const readingTools = screen.getByRole("group", { name: "Document reading tools" });
+    expect(readingTools).toContainElement(mode);
+    expect(readingTools).toContainElement(screen.getByRole("button", { name: "Actions for DocTitle" }));
+    expect(screen.queryByLabelText("Document statistics: 3 lines, 20 Bytes")).not.toBeInTheDocument();
+    expect(within(readingTools).getByRole("button", { name: "Copy markdown" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Publish" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Vault sections" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("group", { name: "Document context" })).not.toBeInTheDocument();
+    const trigger = screen.getByRole("button", { name: "Details" });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(within(readingTools).queryByRole("button", { name: "Table of contents" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open contents" })).toBeVisible();
+    await user.click(trigger);
+    const details = screen.getByRole("dialog", { name: "Details" });
+    expect(details).toHaveAttribute("data-mode", "dialog");
+    expect(trigger).toHaveAttribute("aria-controls", details.id);
+    expect(within(details).getByRole("tab", { name: "Properties" })).toHaveAttribute("aria-selected", "true");
+    expect(within(details).queryByRole("navigation", { name: "Document outline" })).not.toBeInTheDocument();
+    expect(within(details).getByText("Size", { exact: true }).nextElementSibling).toHaveTextContent("3 lines · 20 Bytes");
+    await user.click(within(details).getByRole("tab", { name: "Version history" }));
+    expect(within(details).getByRole("tabpanel", { name: "Version history" })).toBeVisible();
+    expect(within(details).queryByRole("tabpanel", { name: "Properties" })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await waitFor(() => expect(historyTrigger).toHaveFocus());
+    await waitFor(() => expect(trigger).toHaveFocus());
   });
 
-  it("keeps context entries out of overflow and restores Actions after reading-width changes and dismissal", async () => {
+  it("offers secondary document actions in overflow without a reading-width preference", async () => {
     const user = userEvent.setup();
     renderAt("/vault/v/doc/notes%2Fhello.md");
     const actions = await screen.findByRole("button", { name: "Actions for DocTitle" });
     await user.click(actions);
-    for (const name of ["Document info", "Table of contents", "Relations", "History", "Version history"]) {
+    expect(screen.queryByRole("menuitem", { name: "Version history" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Copy markdown" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy document link" })).toBeVisible();
+    expect(screen.queryByText("Reading width", { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitemradio", { name: /Wide|Standard/ })).not.toBeInTheDocument();
+    for (const name of ["Document info", "Table of contents", "Relations"]) {
       expect(screen.queryByRole("menuitem", { name })).not.toBeInTheDocument();
     }
-    await user.click(screen.getByRole("menuitemradio", { name: "Wide" }));
-    await waitFor(() => expect(actions).toHaveFocus());
-    expect(document.querySelector(".document-reading-wide")).toBeInTheDocument();
-
-    await user.click(actions);
     await user.keyboard("{Escape}");
     await waitFor(() => expect(actions).toHaveFocus());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -1034,31 +1274,27 @@ describe("DocumentPage view toggle", () => {
     const user = userEvent.setup();
     renderAt("/vault/v/doc/notes%2Fhello.md?view=raw");
     await screen.findByTestId("doc-raw");
-    await user.click(screen.getByRole("button", { name: "Table of contents" }));
-    const outline = screen.getByRole("dialog", { name: "On this page" });
-    expect(outline).toHaveTextContent("Headings are available in the rendered document.");
+    await user.click(await screen.findByRole("button", { name: "Open contents" }));
+    const outline = screen.getByRole("dialog", { name: "Contents" });
+    expect(outline).toHaveTextContent("Switch to Preview to navigate the document’s headings.");
     expect(within(outline).queryByRole("navigation", { name: "Document outline" })).not.toBeInTheDocument();
-    expect(within(outline).queryByRole("link")).not.toBeInTheDocument();
     await user.click(within(outline).getByRole("button", { name: "Show rendered document" }));
-    expect(await within(outline).findByRole("link", { name: "BodyHeading" })).toBeVisible();
+    const headingLink = await within(outline).findByRole("link", { name: "BodyHeading" });
     expect(screen.queryByTestId("doc-raw")).not.toBeInTheDocument();
     expect(screen.getByTestId("location-search")).not.toHaveTextContent("view=raw");
-    const headingLink = within(outline).getByRole("link", { name: "BodyHeading" });
     await user.click(headingLink);
-    expect(outline).toBeVisible();
-    expect(headingLink).toHaveFocus();
+    expect(screen.queryByRole("dialog", { name: "Contents" })).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("heading", { name: "BodyHeading" })).toHaveFocus());
   });
 
   it("explains why the Diff outline is unavailable without inactive links or a second navigation action", async () => {
     const user = userEvent.setup();
     renderAt("/vault/v/doc/notes%2Fhello.md?commit=abcdef1234567&view=diff");
     await screen.findByRole("table", { name: /unified document changes/i });
-    await user.click(screen.getByRole("button", { name: "Table of contents" }));
-    const outline = screen.getByRole("dialog", { name: "On this page" });
-    expect(outline).toHaveTextContent("Return to the document to navigate its headings. The table of contents is not available in a change comparison.");
-    expect(within(outline).queryByRole("navigation", { name: "Document outline" })).not.toBeInTheDocument();
-    expect(within(outline).queryByRole("link")).not.toBeInTheDocument();
-    expect(within(outline).queryByRole("button", { name: /Show rendered|Back to/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open contents" })).not.toBeInTheDocument();
+    await openDocumentDetails(user, "Properties");
+    const details = screen.getByRole("dialog", { name: "Details" });
+    expect(within(details).queryByRole("navigation", { name: "Document outline" })).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "Back to version" })).toBeVisible();
   });
@@ -1082,18 +1318,17 @@ describe("DocumentPage view toggle", () => {
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
     const edit = await screen.findByRole("button", { name: "Edit" });
-    expect(edit).toHaveAttribute("data-reader-icon");
-    expect(edit).toHaveTextContent("");
+    expect(edit.textContent).toBe("");
     expect(edit).not.toHaveClass("bg-primary", "shadow-sm");
-    expect(screen.getAllByRole("tab").map((tab) => tab.getAttribute("aria-label") || tab.textContent)).toEqual([
+    expect(screen.getAllByRole("radio").map((radio) => radio.getAttribute("aria-label"))).toEqual([
       "Preview",
-      "Raw",
+      "Raw markdown",
     ]);
 
     await user.click(edit);
     expect(await screen.findByText("No changes")).toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("DocTitle");
-    expect(screen.queryByRole("tablist", { name: "Document view" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Document view mode" })).not.toBeInTheDocument();
 
     const cancel = screen.getByRole("button", { name: "Cancel" });
     expect(cancel).toBeEnabled();
@@ -1167,49 +1402,46 @@ describe("DocumentPage view toggle", () => {
     ).toBeInTheDocument();
   });
 
-  it("keeps document context and actions together while keeping summary disclosure accessible", async () => {
+  it("keeps the summary in the rendered article without duplicating it in the toolbar or properties", async () => {
+    const user = userEvent.setup();
     getDocumentMock.mockResolvedValue(
       makeDoc({ summary: "A concise orientation to the document before the full body begins." }),
     );
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
-    const summary = await screen.findByRole("button", { name: "Read document summary" });
-    expect(summary).toHaveTextContent(
-      "A concise orientation to the document before the full body begins.",
-    );
-    const statistics = screen.getByLabelText("Document statistics: 3 lines, 20 Bytes");
-    const copyMarkdown = screen.getByRole("button", { name: "Copy markdown" });
-    expect(summary).toHaveTextContent("Summary:");
+    const summary = await screen.findByRole("region", { name: "Document summary" });
+    expect(summary).toHaveTextContent("A concise orientation to the document before the full body begins.");
     const readingTools = screen.getByRole("group", { name: "Document reading tools" });
-    expect(readingTools).toContainElement(statistics);
-    expect(readingTools).toContainElement(copyMarkdown);
-    expect(within(readingTools).getByRole("tab", { name: "Preview" })).toHaveAttribute("aria-selected", "true");
-    expect(readingTools).toContainElement(summary);
-    const context = summary.closest('[data-slot="resource-command-row"]');
-    expect(context).toContainElement(statistics);
-    expect(context).not.toContainElement(screen.getByRole("button", { name: "Publish" }));
-    expect(screen.queryByRole("region", { name: "Document summary" })).not.toBeInTheDocument();
+    expect(within(readingTools).getByRole("radio", { name: "Preview" })).toHaveAttribute("aria-checked", "true");
+    expect(readingTools).not.toContainElement(summary);
+    expect(screen.getByRole("article")).toContainElement(summary);
+    const bodyHeading = screen.getByRole("heading", { name: "BodyHeading", level: 2 });
+    const title = screen.getByRole("heading", { name: "DocTitle", level: 1 });
+    expect(title.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(summary.compareDocumentPosition(bodyHeading) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(readingTools).queryByRole("button", { name: "Read document summary" })).not.toBeInTheDocument();
+    expect(within(readingTools).queryByRole("button", { name: "Reading settings" })).not.toBeInTheDocument();
+    expect(within(readingTools).queryByLabelText(/^Document statistics:/)).not.toBeInTheDocument();
     expect(document.querySelector('[data-slot="document-context-panel"]')).not.toBeInTheDocument();
-    await userEvent.setup().click(summary);
-    expect(await screen.findByRole("dialog", { name: "Document summary" })).toHaveTextContent("A concise orientation");
-    await userEvent.setup().keyboard("{Escape}");
-    await waitFor(() => expect(summary).toHaveFocus());
+    const details = await openDocumentDetails(user, "Properties");
+    expect(within(details).getByText("Size", { exact: true }).nextElementSibling).toHaveTextContent("3 lines · 20 Bytes");
+    expect(within(details).queryByText("A concise orientation to the document before the full body begins.")).not.toBeInTheDocument();
   });
 
   it("omits the reading summary when the backend does not provide one", async () => {
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
     await screen.findByRole("heading", { level: 2, name: "BodyHeading" });
-    expect(screen.queryByRole("note", { name: "Document summary" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Document summary" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Read document summary" })).not.toBeInTheDocument();
   });
 
   it("counts logical lines and UTF-8 bytes", async () => {
     getDocumentMock.mockResolvedValue(makeDoc({ content: "가\n나" }));
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
-    expect(
-      await screen.findByLabelText("Document statistics: 2 lines, 7 Bytes"),
-    ).toBeInTheDocument();
+    const panel = await openDocumentDetails(userEvent.setup(), "Properties");
+    expect(within(panel).getByText("Size", { exact: true }).nextElementSibling).toHaveTextContent("2 lines · 7 Bytes");
   });
 
   it("loads relations keyed by the document path (not a nonexistent id)", async () => {
@@ -1220,6 +1452,58 @@ describe("DocumentPage view toggle", () => {
     await waitFor(() =>
       expect(getRelationsMock).toHaveBeenCalledWith("v", "notes/hello.md"),
     );
+  });
+
+  it("preserves query, heading hash and preview history state on canonical replacement", async () => {
+    const state = { documentPreview: true, backgroundLocation: { pathname: "/search", search: "?q=hello", hash: "", state: null, key: "search" } };
+    renderAt("/vault/v/doc/d-oldref?commit=abcdef1234567&view=raw#bodyheading", false, state);
+    await screen.findByTestId("doc-raw");
+    await waitFor(() => expect(screen.getByTestId("location-pathname")).toHaveTextContent("/vault/v/doc/notes%2Fhello.md"));
+    expect(screen.getByTestId("location-search")).toHaveTextContent("?commit=abcdef1234567&view=raw");
+    expect(screen.getByTestId("location-hash")).toHaveTextContent("#bodyheading");
+    expect(screen.getByTestId("location-state")).toHaveTextContent(JSON.stringify(state));
+    expect(getDocumentMock).toHaveBeenCalledWith("v", "notes/hello.md", "abcdef1234567");
+  });
+
+  it.each(["resolve", "reject"])("ignores an old Relations request that completes with %s in a new access scope", async (completion) => {
+    const user = userEvent.setup();
+    let finishOld!: (result: unknown) => void;
+    let rejectOld!: (error: Error) => void;
+    getRelationsMock.mockReturnValueOnce(new Promise((resolve, reject) => { finishOld = resolve; rejectOld = reject; }));
+    const rendered = renderAt("/vault/v/doc/notes%2Fhello.md");
+    await waitFor(() => expect(getRelationsMock).toHaveBeenCalledOnce());
+    rendered.rerenderAccess({ user: { ...CURRENT_USER, user_id: "another-reader" }, revision: 2 });
+    await waitFor(() => expect(getRelationsMock).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      if (completion === "resolve") finishOld({ relations: [{ direction: "outgoing", relation: "references", uri: "akb://v/coll/notes/doc/old-private.md", resource_type: "doc", kind: "explicit" }] });
+      else rejectOld(new Error("Old request failed"));
+    });
+    const panel = await openDocumentDetails(user, "Related documents");
+    expect(within(panel).queryByText(/old-private|Failed to load relations/)).not.toBeInTheDocument();
+  });
+
+  it("clears an earlier Relations error after a successful refresh", async () => {
+    const user = userEvent.setup();
+    getRelationsMock.mockRejectedValueOnce(new Error("temporary failure"));
+    const { queryClient } = renderAt("/vault/v/doc/notes%2Fhello.md");
+    await openDocumentDetails(user, "Related documents");
+    expect(await screen.findByText("Failed to load relations.")).toBeVisible();
+    await act(async () => { await queryClient.refetchQueries({ queryKey: ["document-relations"] }); });
+    await waitFor(() => expect(screen.queryByText("Failed to load relations.")).not.toBeInTheDocument());
+  });
+
+  it("ignores a delayed Relations response after moving from document A to B", async () => {
+    const user = userEvent.setup();
+    let finishFirst!: (result: unknown) => void;
+    getRelationsMock.mockReturnValueOnce(new Promise((resolve) => { finishFirst = resolve; }));
+    getDocumentMock.mockImplementation(async (_vault, ref) => makeDoc({ path: ref, title: ref === "notes/second.md" ? "Second document" : "DocTitle" }));
+    renderAt("/vault/v/doc/notes%2Fhello.md", true);
+    await waitFor(() => expect(getRelationsMock).toHaveBeenCalledWith("v", "notes/hello.md"));
+    await user.click(screen.getByRole("link", { name: "Second document" }));
+    await waitFor(() => expect(getRelationsMock).toHaveBeenCalledWith("v", "notes/second.md"));
+    await act(async () => { finishFirst({ relations: [{ direction: "outgoing", relation: "references", uri: "akb://v/coll/notes/doc/first-only.md", resource_type: "doc", kind: "explicit" }] }); });
+    await openDocumentDetails(user, "Related documents");
+    expect(screen.queryByText(/first-only/)).not.toBeInTheDocument();
   });
 
   it("does not include a foreign endpoint in the relation panel or its count", async () => {
@@ -1245,8 +1529,7 @@ describe("DocumentPage view toggle", () => {
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: "Relations" }));
-    const panel = screen.getByRole("dialog", { name: "Relations" });
+    const panel = await openDocumentDetails(user, "Related documents");
     expect(within(panel).getByText("1 relation", { exact: true })).toBeVisible();
     expect(within(panel).getByRole("link", { name: /local/ })).toBeVisible();
     expect(within(panel).queryByText(/hidden|private/)).not.toBeInTheDocument();
@@ -1265,8 +1548,16 @@ describe("DocumentPage view toggle", () => {
     );
   });
 
-  it("opens a History revision as a full-canvas Diff and restores History focus", async () => {
+  it.each([600, 1200])("opens a History revision as a full-canvas Diff and restores History focus after a delayed read at %ipx", async width => {
     const user = userEvent.setup();
+    const originalBounds = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (!this.querySelector(":scope > #document-reading-canvas")) return originalBounds.call(this);
+      return { width, height: 800, x: 0, y: 0, top: 0, bottom: 800, left: 0, right: width, toJSON: () => ({}) };
+    });
+    let resolveVersion!: (value: ReturnType<typeof makeDoc>) => void;
+    const versionRead = new Promise<ReturnType<typeof makeDoc>>(resolve => { resolveVersion = resolve; });
+    getDocumentMock.mockImplementation((_vault, _ref, version) => version ? versionRead : Promise.resolve(makeDoc()));
     getDocumentHistoryMock.mockResolvedValue({
       kind: "document_history",
       uri: "akb://v/coll/notes/doc/hello.md",
@@ -1290,7 +1581,9 @@ describe("DocumentPage view toggle", () => {
     });
     renderAt("/vault/v/doc/notes%2Fhello.md");
 
-    await user.click(await screen.findByRole("button", { name: "Version history" }));
+    await openVersionHistory(user);
+    const panelRole = "dialog";
+    expect(await screen.findByRole(panelRole, { name: "Details" })).toBeVisible();
     const changes = await screen.findByRole("button", {
       name: "View changes in version abcdef1",
     });
@@ -1300,21 +1593,39 @@ describe("DocumentPage view toggle", () => {
     expect(screen.getByTestId("location-search")).toHaveTextContent(
       "commit=abcdef1234567&view=diff",
     );
-    expect(screen.queryByRole("dialog", { name: "Version history" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("tablist", { name: "Document view" })).toBeNull();
+    expect(screen.queryByRole(panelRole, { name: "Details" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Document view mode" })).toBeNull();
 
     await user.click(screen.getByRole("button", { name: "Back to version" }));
+    await waitFor(() => expect(getDocumentMock).toHaveBeenCalledWith("v", "notes/hello.md", "abcdef1234567"));
+    // Keep the document (and inspector) unmounted beyond the old double-frame
+    // restore, then allow the historical response to mount the History buttons.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 120)); });
+    expect(screen.queryByRole(panelRole, { name: "Details" })).not.toBeInTheDocument();
+    await act(async () => { resolveVersion(makeDoc()); });
     await screen.findByRole("heading", { level: 2, name: "BodyHeading", hidden: true });
     expect(screen.getByTestId("location-search")).toHaveTextContent(
       "commit=abcdef1234567",
     );
     expect(screen.getByTestId("location-search")).not.toHaveTextContent("view=diff");
-    expect(screen.getByRole("dialog", { name: "Version history" })).toBeVisible();
+    expect(screen.getByRole(panelRole, { name: "Details" })).toBeVisible();
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "View changes in version abcdef1" }),
       ).toHaveFocus(),
     );
+    // Focus must stay on Changes through the panel's own opening lifecycle.
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+    expect(screen.getByRole("button", { name: "View changes in version abcdef1" })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "View version 1234567: Create document" })).toHaveFocus();
+
+    await user.click(screen.getByRole("button", { name: "View changes in version abcdef1" }));
+    await screen.findByRole("table", { name: /unified document changes/i });
+    await user.click(screen.getByRole("button", { name: "Back to latest" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "View changes in version abcdef1" })).toHaveFocus());
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
+    expect(screen.getByRole("button", { name: "View changes in version abcdef1" })).toHaveFocus();
   });
 
   it("keeps Search preview route state while entering Diff", async () => {
@@ -1331,7 +1642,7 @@ describe("DocumentPage view toggle", () => {
     });
     renderPreviewAt("/vault/v/doc/notes%2Fhello.md");
 
-    await user.click(await screen.findByRole("button", { name: "Version history" }));
+    await openVersionHistory(user);
     await user.click(await screen.findByRole("button", {
       name: "View changes in version abcdef1",
     }));
@@ -1384,10 +1695,10 @@ describe("DocumentPage view toggle", () => {
     // Wait for the page to settle in rendered mode.
     await screen.findByRole("heading", { level: 2, name: "BodyHeading" });
 
-    const rawTab = screen.getByRole("tab", { name: "Raw" });
-    const renderedTab = screen.getByRole("tab", { name: "Preview" });
-    expect(rawTab).toHaveAttribute("aria-selected", "false");
-    expect(renderedTab).toHaveAttribute("aria-selected", "true");
+    const rawTab = screen.getByRole("radio", { name: "Raw markdown" });
+    const renderedTab = screen.getByRole("radio", { name: "Preview" });
+    expect(rawTab).toHaveAttribute("aria-checked", "false");
+    expect(renderedTab).toHaveAttribute("aria-checked", "true");
     await user.click(rawTab);
 
     // Pre appears now.
@@ -1395,11 +1706,42 @@ describe("DocumentPage view toggle", () => {
     expect(pre).toBeInTheDocument();
 
     // Selection flips on the segmented control.
-    expect(screen.getByRole("tab", { name: "Raw" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("tab", { name: "Preview" })).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByRole("radio", { name: "Raw markdown" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("radio", { name: "Preview" })).toHaveAttribute("aria-checked", "false");
 
     // The URL search now contains view=raw.
     expect(screen.getByTestId("location-search")).toHaveTextContent("view=raw");
+  });
+
+  it("keeps one accessible icon copy action before Edit across Preview and Raw, including manual recovery", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error("Clipboard unavailable"));
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+    const edit = await screen.findByRole("button", { name: "Edit" });
+    const copy = screen.getByRole("button", { name: "Copy markdown" });
+    const tools = screen.getByRole("group", { name: "Document reading tools" });
+    expect(tools).toContainElement(copy);
+    expect(copy.textContent).toBe("");
+    expect(edit.textContent).toBe("");
+    expect(copy.compareDocumentPosition(edit) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    await user.click(copy);
+    await waitFor(() => expect(copy).toHaveAccessibleName("Markdown copied"));
+    expect(writeText).toHaveBeenCalledWith(SAMPLE_CONTENT);
+
+    await user.click(screen.getByRole("radio", { name: "Raw markdown" }));
+    await screen.findByTestId("doc-raw");
+    expect(within(tools).getByRole("button", { name: /^(Copy markdown|Markdown copied)$/ })).toBe(copy);
+    expect(screen.getAllByRole("button", { name: /^(Copy markdown|Markdown copied)$/ })).toHaveLength(1);
+    await user.click(copy);
+    const manual = await screen.findByRole("dialog", { name: "Copy markdown" });
+    expect(within(manual).getByRole("textbox", { name: "Markdown to copy" })).toHaveValue(SAMPLE_CONTENT);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(copy).toHaveFocus());
+    await user.click(screen.getByRole("radio", { name: "Preview" }));
+    expect(within(tools).getByRole("button", { name: /^(Copy markdown|Markdown copied)$/ })).toBe(copy);
+    expect(copy).toBeVisible();
   });
 
   it("Copy button writes raw content to the clipboard and flips to COPIED", async () => {
@@ -1429,6 +1771,50 @@ describe("DocumentPage view toggle", () => {
       expect(copy).toHaveAccessibleName("Markdown copied");
     });
     expect(copy).toHaveAccessibleName(/markdown copied/i);
+  });
+
+  it.each([
+    ["Copy markdown", SAMPLE_CONTENT, "Markdown copied"],
+    ["Copy document link", "akb://v/coll/notes/doc/hello.md", "Link copied"],
+  ])("uses %s from the Preview overflow without changing the reading mode", async (label, expected, confirmation) => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+    const actions = await screen.findByRole("button", { name: "Actions for DocTitle" });
+    if (label === "Copy document link") expect(screen.queryByRole("button", { name: label })).not.toBeInTheDocument();
+    else expect(screen.getByRole("button", { name: label })).toBeVisible();
+    await user.click(actions);
+    await user.click(screen.getByRole("menuitem", { name: label }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expected));
+    const feedback = await screen.findByText(confirmation, { exact: true });
+    expect(feedback).toBeVisible();
+    const announcement = feedback.closest('[role="status"]');
+    expect(screen.getAllByRole("status")).toContain(announcement);
+    expect(announcement).toHaveAttribute("aria-live", "polite");
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Preview" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("location-search")).not.toHaveTextContent("view=raw");
+    await waitFor(() => expect(actions).toHaveFocus());
+  });
+
+  it.each([
+    ["Copy markdown", "Markdown to copy", SAMPLE_CONTENT],
+    ["Copy document link", "Document link to copy", "akb://v/coll/notes/doc/hello.md"],
+  ])("keeps the %s fallback mounted after the overflow closes and restores Actions focus", async (label, textboxLabel, expected) => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard unavailable"));
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+    const actions = await screen.findByRole("button", { name: "Actions for DocTitle" });
+    await user.click(actions);
+    await user.click(screen.getByRole("menuitem", { name: label }));
+    const fallback = await screen.findByRole("dialog", { name: label });
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    expect(within(fallback).getByRole("textbox", { name: textboxLabel })).toHaveValue(expected);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(actions).toHaveFocus());
+    expect(screen.getByRole("radio", { name: "Preview" })).toHaveAttribute("aria-checked", "true");
   });
 
   it("returns an edited HEAD-pinned URL to the live document cache", async () => {
@@ -1654,7 +2040,7 @@ describe("DocumentPage view toggle", () => {
     getDocumentMock.mockImplementation(async () =>
       makeDoc(
         saved
-          ? { title: "API contract", content: "Updated contract body" }
+          ? { title: "API contract", content: "Updated contract body", current_commit: UPDATED_COMMIT }
           : {},
       ),
     );
@@ -1681,7 +2067,11 @@ describe("DocumentPage view toggle", () => {
         },
       ),
     );
-    expect(await screen.findByRole("heading", { level: 1, name: "API contract" })).toBeInTheDocument();
+    // Saving can replace the reader's heading host as its queries settle.
+    // Assert against the current DOM instead of retaining the first host.
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { level: 1, name: "API contract" })).toBeInTheDocument(),
+    );
     expect(screen.getByTestId("location-pathname")).toHaveTextContent(
       "/vault/v/doc/notes%2Fhello.md",
     );
@@ -1818,5 +2208,88 @@ describe("DocumentPage view toggle", () => {
     );
     expect(movedStatus).toHaveTextContent("title, links, and version history were preserved");
     expect(movedStatus).not.toHaveTextContent("archive/hello.md");
+  });
+});
+
+it("recovers an initial document failure with an explicit retry", async () => {
+  getDocumentMock.mockRejectedValueOnce(new Error("Temporary read failure")).mockResolvedValue(makeDoc());
+  renderAt("/vault/v/doc/notes%2Fhello.md");
+  await screen.findByRole("heading", { name: "Couldn’t load this document" });
+  await userEvent.setup().click(screen.getByRole("button", { name: "Retry document" }));
+  await screen.findByRole("heading", { name: "DocTitle", level: 1 });
+});
+
+it("retains the document after a transient background read failure", async () => {
+  const { queryClient } = renderAt("/vault/v/doc/notes%2Fhello.md");
+  await screen.findByRole("heading", { name: "DocTitle", level: 1 });
+  getDocumentMock.mockRejectedValue(new Error("Temporary read failure"));
+  await queryClient.refetchQueries({ queryKey: ["document"] });
+  expect(await screen.findByText(/Document could not be updated/)).toBeInTheDocument();
+  expect(screen.getByRole("heading", { name: "DocTitle", level: 1 })).toBeInTheDocument();
+});
+
+it("retains version history after a failed refresh", async () => {
+  const user = userEvent.setup();
+  getDocumentHistoryMock.mockResolvedValue({
+    kind: "document_history", source: "document", uri: "akb://v/coll/notes/doc/hello.md",
+    history: [{ hash: "abcdef1234567", message: "Saved version", author: "user-1", author_name: "Kim", date: "2026-09-02T00:00:00Z" }],
+  });
+  const { queryClient } = renderAt("/vault/v/doc/notes%2Fhello.md");
+  await screen.findByRole("heading", { name: "DocTitle", level: 1 });
+  await openVersionHistory(user);
+  await screen.findByText("Saved version");
+  getDocumentHistoryMock.mockRejectedValue(new Error("History unavailable"));
+  await act(async () => { await queryClient.refetchQueries({ queryKey: ["document-history"] }); });
+  expect(await screen.findByText("Couldn't load version history")).toBeInTheDocument();
+  expect(screen.getByText("Saved version")).toBeInTheDocument();
+});
+
+it("does not resurrect a denied document after a later transient error", async () => {
+  const { queryClient } = renderAt("/vault/v/doc/notes%2Fhello.md");
+  await screen.findByRole("heading", { name: "DocTitle", level: 1 });
+  getDocumentMock.mockRejectedValue(new ApiError("Read denied", 403, {}));
+  await act(async () => { await queryClient.refetchQueries({ queryKey: ["document"] }); });
+  await screen.findByRole("heading", { name: "You don’t have access to this document" });
+  expect(screen.queryByRole("heading", { name: "DocTitle", level: 1 })).not.toBeInTheDocument();
+  getDocumentMock.mockRejectedValue(new ApiError("Temporary failure", 503, {}));
+  await userEvent.setup().click(screen.getByRole("button", { name: "Check access again" }));
+  await screen.findByRole("heading", { name: "Couldn’t load this document" });
+  expect(screen.queryByRole("heading", { name: "DocTitle", level: 1 })).not.toBeInTheDocument();
+  getDocumentMock.mockResolvedValue(makeDoc({ title: "Fresh document" }));
+  await userEvent.setup().click(screen.getByRole("button", { name: "Retry document" }));
+  expect(await screen.findByRole("heading", { name: "Fresh document", level: 1 })).toBeInTheDocument();
+});
+
+describe("DocumentPage landmarks", () => {
+  it("reads inside the shell's only main landmark and keeps the canvas focusable", async () => {
+    renderInShellAt("/vault/v/doc/notes%2Fhello.md");
+    await screen.findByRole("heading", { name: "DocTitle", level: 1 });
+    expect(screen.getAllByRole("main")).toHaveLength(1);
+    const main = screen.getByRole("main");
+    expect(main).toHaveAttribute("id", "main");
+    const canvas = document.getElementById("document-reading-canvas");
+    expect(main).toContainElement(canvas);
+    act(() => canvas?.focus());
+    expect(canvas).toHaveFocus();
+  });
+
+  it("adds no main landmark of its own as a route preview", async () => {
+    renderPreviewAt("/vault/v/doc/notes%2Fhello.md");
+    await screen.findByRole("heading", { name: "DocTitle", level: 1 });
+    expect(screen.queryAllByRole("main")).toHaveLength(0);
+  });
+
+  it("starts editing at the top of the reading canvas", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    renderInShellAt("/vault/v/doc/notes%2Fhello.md");
+    const edit = await screen.findByRole("button", { name: "Edit" });
+    const canvas = document.getElementById("document-reading-canvas");
+    if (!canvas) throw new Error("Missing reading canvas");
+    canvas.scrollTop = 480;
+    await user.click(edit);
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Document title" })).toHaveFocus());
+    expect(document.getElementById("document-reading-canvas")).toBe(canvas);
+    expect(canvas.scrollTop).toBe(0);
   });
 });

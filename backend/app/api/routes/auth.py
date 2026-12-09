@@ -2,6 +2,7 @@
 
 import uuid
 from collections.abc import Mapping
+from typing import Literal, TypedDict
 from datetime import datetime, timezone
 from urllib.parse import quote, urlsplit
 
@@ -10,7 +11,9 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import ConfigDict, Field, StrictInt, field_validator
 
 from app.api.deps import get_credential_change_user, get_current_user
+from app.api.routes.monitoring_auth import MONITORING_PAGE, set_monitoring_cookie
 from app.config import settings
+from app.sso.runtime_identity import IdentityCapabilitiesResponse
 from app.exceptions import (
     AuthenticationError,
     BrowserSessionNotReadyError,
@@ -19,6 +22,7 @@ from app.exceptions import (
     ConflictError,
 )
 from app.models.pat_issuance import NAME_MAX_LENGTH, PATIssuanceRequest
+from app.models.user_avatar import CurrentUserProfile
 from app.services.token_issuer_policy import require_issuer_carrier, validate_locked_issuer
 from app.services.access_service import VALID_WRITE_ACTIONS, check_vault_access
 from app.services.auth_service import (
@@ -33,8 +37,16 @@ from app.services.auth_service import (
     update_profile,
     project_verified_principal_with_reason,
 )
-from app.services.auth_policy import require_local_auth_enabled, sso_browser_session_ready
-from app.services.keycloak_oidc import get_keycloak_oidc
+from app.services.monitoring_auth import MonitoringSsoProof, login_monitoring_sso
+from app.services.auth_policy import (
+    require_local_auth_enabled,
+    require_pat_enabled,
+    sso_browser_session_ready,
+)
+from app.services.keycloak_oidc import (
+    browser_login_provider_aliases,
+    get_keycloak_oidc,
+)
 from app.services.sso_browser_session_service import (
     IssuedSsoBrowserSession,
     SSO_BROWSER_CSRF_HEADER,
@@ -209,7 +221,7 @@ async def auth_config(response: Response):
                 }
             )
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "auth_mode": mode,
         "local_auth": {
             "enabled": mode == "local",
@@ -222,6 +234,8 @@ async def auth_config(response: Response):
         "mcp_oauth": {
             "enabled": settings.mcp_oauth_enabled,
         },
+        "personal_access_tokens": {"enabled": settings.pat_enabled},
+        "mcp_endpoint_url": settings.mcp_endpoint_url,
     }
 
 
@@ -358,7 +372,7 @@ def _clear_sso_session_cookies(response: Response) -> None:
     )
 
 
-async def _require_enabled_provider(alias: str) -> str:
+async def _require_enabled_provider(alias: str, *, force_refresh: bool = False) -> str:
     try:
         alias = validate_alias(alias)
     except ProviderDefinitionError:
@@ -383,7 +397,8 @@ async def _require_enabled_provider(alias: str) -> str:
             "SSO provider catalog is unavailable",
         )
     try:
-        catalog = await control.list_providers(allow_stale=False)
+        refresh = {"force_refresh": True} if force_refresh else {}
+        catalog = await control.list_providers(allow_stale=False, **refresh)
     except ProviderControlError as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -395,6 +410,29 @@ async def _require_enabled_provider(alias: str) -> str:
             "SSO provider is not enabled",
         )
     return alias
+
+
+async def _browser_provider_choices(alias: str) -> list[str]:
+    """Snapshot choices actually offered by a workspace browser login.
+
+    The native form is also a broker chooser. Its grant comes from this fresh
+    catalog, not from the browser or a returned token. A catalog outage leaves
+    the independent native-account path usable with a native-only snapshot.
+    """
+    if not local_realm.is_local_alias(alias):
+        return [alias]
+    try:
+        control = get_keycloak_provider_control()
+        if control.control_mode != "direct":
+            return [alias]
+        catalog = await control.list_providers(allow_stale=False)
+    except ProviderControlError:
+        return [alias]
+    choices = [alias, *(provider.alias for provider in catalog if provider.state == "enabled")]
+    try:
+        return list(browser_login_provider_aliases(alias, choices))
+    except AuthenticationError:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "SSO provider catalog is invalid") from None
 
 
 def _require_signed_provider(
@@ -421,19 +459,38 @@ def _require_signed_provider(
         raise AuthenticationError("SSO sign-in failed")
 
 
+class _BrowserLoginOptions(TypedDict, total=False):
+    monitoring: bool
+    login_challenge_id: str
+
+
 @router.get(
     "/auth/sso/{alias}/login",
     summary="Start an enabled SSO login",
     status_code=status.HTTP_303_SEE_OTHER,
     response_class=RedirectResponse,
 )
-async def sso_provider_login(alias: str, redirect: str = "/"):
+async def sso_provider_login(
+    alias: str, redirect: str = "/", login_challenge: str | None = None,
+    purpose: Literal["monitoring"] | None = None,
+):
     _require_sso_browser_session()
-    redirect_path = _safe_redirect_path(redirect)
+    redirect_path = MONITORING_PAGE if purpose == "monitoring" else _safe_redirect_path(redirect)
     provider_alias = await _require_enabled_provider(alias)
+    challenge_options: _BrowserLoginOptions = {"monitoring": True} if purpose == "monitoring" else {}
+    if login_challenge is not None:
+        if purpose == "monitoring":
+            raise AuthenticationError()
+        from app.sso.callback_evidence import browser_challenge
+        challenge_options["login_challenge_id"] = await browser_challenge(login_challenge, provider_alias)
     issued = await get_keycloak_oidc().begin_browser_login(
         redirect_path,
         provider_alias=provider_alias,
+        allowed_provider_aliases=(
+            await _browser_provider_choices(provider_alias)
+            if local_realm.is_local_alias(provider_alias) else None
+        ),
+        **challenge_options,
     )
     response = RedirectResponse(issued.location, status_code=status.HTTP_303_SEE_OTHER)
     _set_sso_oidc_binding_cookie(response, issued.browser_binding)
@@ -485,6 +542,13 @@ def _sso_sign_in_failed(reason: str | None = None) -> RedirectResponse:
     )
 
 
+def _monitoring_sign_in_failed() -> RedirectResponse:
+    return RedirectResponse(
+        f"{MONITORING_PAGE}?auth_error=sign_in_failed",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 @router.get(
     "/auth/keycloak/callback",
     summary="Complete an ordinary Keycloak SSO browser login",
@@ -505,7 +569,7 @@ async def keycloak_callback(
         state,
         request.cookies.get(_sso_oidc_binding_cookie_name(), ""),
     )
-    if not isinstance(transient, dict) or set(transient) - {"login_sequence"} != {
+    if not isinstance(transient, dict) or set(transient) - {"login_sequence", "allowed_provider_aliases", "login_challenge_id", "purpose"} != {
         "redirect_path",
         "provider_alias",
         "client_id",
@@ -513,65 +577,116 @@ async def keycloak_callback(
         "nonce",
     }:
         return _sso_sign_in_failed()
+    refuse_login = _monitoring_sign_in_failed if transient.get("purpose") == "monitoring" else _sso_sign_in_failed
     login_sequence = None
     if "login_sequence" in transient:
         raw_sequence = transient["login_sequence"]
         if not isinstance(raw_sequence, str) or not raw_sequence.isascii() or not raw_sequence.isdecimal() or len(raw_sequence) > 19:
-            return _sso_sign_in_failed()
+            return refuse_login()
         login_sequence = int(raw_sequence)
         if not 0 < login_sequence < 2**63:
-            return _sso_sign_in_failed()
+            return refuse_login()
     if transient.get("client_id") != settings.keycloak_client_id:
-        return _sso_sign_in_failed()
+        return refuse_login()
     provider_alias = transient.get("provider_alias")
     if not isinstance(provider_alias, str):
-        return _sso_sign_in_failed()
+        return refuse_login()
     try:
         validate_alias(provider_alias)
-    except ProviderDefinitionError:
-        return _sso_sign_in_failed()
-    redirect_path = _safe_redirect_path(transient.get("redirect_path"))
+        allowed_aliases = (
+            browser_login_provider_aliases(provider_alias, transient["allowed_provider_aliases"])
+            if "allowed_provider_aliases" in transient else (provider_alias,)
+        )
+    except (ProviderDefinitionError, AuthenticationError):
+        return refuse_login()
+    try:
+        redirect_path = _safe_redirect_path(transient.get("redirect_path"))
+    except AuthenticationError:
+        return refuse_login()
     verifier = transient.get("code_verifier")
     nonce = transient.get("nonce")
     if not isinstance(verifier, str) or not isinstance(nonce, str):
-        return _sso_sign_in_failed()
-    tokens = await oidc.exchange_browser_code(code, verifier)
+        return refuse_login()
+    try:
+        tokens = await oidc.exchange_browser_code(code, verifier)
+    except AuthenticationError:
+        return refuse_login()
     access_token = tokens.get("access_token")
     id_token = tokens.get("id_token")
     if tokens.get("token_type") != "Bearer" or not isinstance(access_token, str) or not isinstance(id_token, str):
-        return _sso_sign_in_failed()
+        return refuse_login()
     principal = await oidc.verify_access_token(
         access_token,
         settings.api_oauth_audience_effective,
         route_profile="api",
     )
     if principal is None:
-        return _sso_sign_in_failed()
-    _require_signed_provider(principal.claims, provider_alias)
-    id_claims = await oidc.verify_browser_id_token(
-        id_token,
-        expected_nonce=nonce,
-        access_token=access_token,
-        expected_provider_alias=provider_alias,
+        return refuse_login()
+    try:
+        claim_alias = principal.claims.get("identity_provider")
+        if claim_alias is not None and not isinstance(claim_alias, str):
+            return refuse_login()
+        actual_alias = local_realm.ALIAS if claim_alias is None else validate_alias(claim_alias)
+        if actual_alias not in allowed_aliases:
+            return refuse_login()
+        _require_signed_provider(principal.claims, actual_alias)
+        if "allowed_provider_aliases" in transient:
+            # A broker disabled since the chooser opened must not be admitted
+            # from an otherwise valid old snapshot. Native login stays usable
+            # without consulting the external catalog.
+            await _require_enabled_provider(actual_alias, force_refresh=True)
+        id_claims = await oidc.verify_browser_id_token(
+            id_token,
+            expected_nonce=nonce,
+            access_token=access_token,
+            expected_provider_alias=actual_alias,
+        )
+        _require_signed_provider(id_claims, actual_alias)
+    except (AuthenticationError, ProviderDefinitionError, HTTPException):
+        return refuse_login()
+    if "purpose" in transient:
+        if transient["purpose"] != "monitoring" or "login_challenge_id" in transient:
+            return refuse_login()
+        if redirect_path != MONITORING_PAGE:
+            return refuse_login()
+        try:
+            proof = MonitoringSsoProof.from_verified_tokens(principal.claims, id_claims)
+            monitoring_session = await login_monitoring_sso(proof)
+        except AuthenticationError:
+            return refuse_login()
+        response = RedirectResponse(MONITORING_PAGE, status_code=status.HTTP_303_SEE_OTHER)
+        set_monitoring_cookie(response, monitoring_session)
+        _clear_sso_oidc_binding_cookie(response)
+        return response
+
+    challenge_id = None
+    if "login_challenge_id" in transient:
+        from app.sso.callback_evidence import verify_callback
+        from app.exceptions import AKBError
+        try:
+            challenge_id = uuid.UUID(transient["login_challenge_id"])
+            await verify_callback(challenge_id, issuer=principal.issuer, subject=principal.subject, provider_alias=actual_alias)
+        except (AKBError, ValueError, TypeError, AttributeError):
+            return _sso_sign_in_failed()
+    # State grants the choice; both signed tokens prove which one was used.
+    # Admission and authoritative-domain policy must use that actual provider.
+    outcome = await project_verified_principal_with_reason(
+        principal, provider_alias=actual_alias, sync_profile=True,
     )
-    _require_signed_provider(id_claims, provider_alias)
-    # The alias below is the provider this flow selected (transient) and both
-    # tokens vouched for (biconditional claim check above) — never a value
-    # taken from one token alone. It is the only key the
-    # authority-domain decision reads.
-    outcome = await project_verified_principal_with_reason(principal, provider_alias=provider_alias)
     user = outcome.user
     if user is None:
         # The one place the reason is repeated, and only for the refusal the
         # allowlist above admits.
         return _sso_sign_in_failed(outcome.refusal_code)
     try:
+        evidence_options = {"callback_challenge_id": challenge_id} if challenge_id is not None else {}
         issued = await create_sso_browser_session(
             user,
             principal,
             id_claims,
             tokens,
             login_sequence=login_sequence,
+            **evidence_options,
         )
     except AuthenticationError:
         return _sso_sign_in_failed()
@@ -660,8 +775,9 @@ async def keycloak_backchannel_logout(logout_token: str = Form(...)):
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/auth/me", summary="Get current user info")
+@router.get("/auth/me", summary="Get current user info", response_model=CurrentUserProfile)
 async def me(user: AuthenticatedUser = Depends(get_current_user)):
+    from app.services.user_avatar_service import profile_metadata
     return {
         "user_id": user.user_id,
         "username": user.username,
@@ -671,6 +787,7 @@ async def me(user: AuthenticatedUser = Depends(get_current_user)):
         "auth_method": user.auth_method,
         "account_kind": user.account_kind,
         "key_class": user.key_class,
+        **await profile_metadata(user),
     }
 
 
@@ -712,6 +829,7 @@ async def create_token(req: CreatePATRequest, user: AuthenticatedUser = Depends(
 async def token_issuance_capabilities(response: Response, user: AuthenticatedUser = Depends(get_current_user)):
     from app.db.postgres import get_pool
     require_issuer_carrier(user)
+    require_pat_enabled()
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -849,3 +967,10 @@ async def revoke_my_sessions(user: AuthenticatedUser = Depends(get_current_user)
     require_local_auth_enabled()
     revoked_at = await revoke_all_sessions(user.user_id)
     return {"revoked_before": revoked_at.isoformat()}
+
+
+@router.get("/auth/identity-capabilities", response_model=IdentityCapabilitiesResponse)
+async def identity_capabilities():
+    from app.sso.runtime_identity import BASE_CAPABILITIES, source_tuple
+
+    return {"schema_version": 1, **source_tuple(), "capabilities": BASE_CAPABILITIES}

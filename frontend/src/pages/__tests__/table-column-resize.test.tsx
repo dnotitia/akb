@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -42,11 +42,10 @@ const vaultInfoMock = getVaultInfo as unknown as ReturnType<typeof vi.fn>;
 const listTablesMock = listVaultTables as unknown as ReturnType<typeof vi.fn>;
 const listRowsMock = listVaultTableRows as unknown as ReturnType<typeof vi.fn>;
 
-// Longer than the grid's 120-character display limit, so its cell is a button.
+// Longer than the grid's 120-character display limit, so a press expands its cell.
 const notes =
   "Root cause: the gateway retried every failed request until the connection pool was exhausted, " +
   "so new sessions queued behind stale ones and the health check timed out before failover began.";
-const CAPPED_NOTES = /^Root cause:.*\(show full value\)$/;
 const COLUMNS = ["id", "title", "notes", "steps", "created_at"];
 const reader = { role: "reader", is_archived: false, is_external_git: false };
 const writer = { role: "writer", is_archived: false, is_external_git: false };
@@ -153,28 +152,6 @@ function headerRect(cell: HTMLTableCellElement): DOMRect {
     height: 44,
     toJSON: () => ({}),
   } as DOMRect;
-}
-
-/** The element whose text is `text` is wider than its box; every other element fits. */
-function stubOverflowingText(text: string) {
-  const sizes = { scrollWidth: 320, clientWidth: 120 };
-  const originals = Object.keys(sizes).map(
-    (name) => [name, Object.getOwnPropertyDescriptor(HTMLElement.prototype, name)] as const,
-  );
-  for (const [name, size] of Object.entries(sizes)) {
-    Object.defineProperty(HTMLElement.prototype, name, {
-      configurable: true,
-      get(this: HTMLElement) {
-        return this.textContent === text ? size : 0;
-      },
-    });
-  }
-  return () => {
-    for (const [name, descriptor] of originals) {
-      if (descriptor) Object.defineProperty(HTMLElement.prototype, name, descriptor);
-      else Reflect.deleteProperty(HTMLElement.prototype, name);
-    }
-  };
 }
 
 /** The records region, given a visible width and a horizontal scroll position. */
@@ -487,10 +464,11 @@ describe("table column resizing", () => {
     const user = userEvent.setup();
     renderTable();
     await gridReady();
-    const notesButton = screen.getAllByRole("button", { name: CAPPED_NOTES })[0];
+    const notesCell = columnCells("notes")[0];
     const sortTitle = screen.getByRole("button", { name: /^Sort by title/ });
-    // Siblings, never inside the buttons they border.
-    expect(notesButton).not.toContainElement(bodyHandle("notes"));
+    expect(notesCell).toHaveClass("cursor-pointer");
+    // Beside the cell's content and the sort button, never inside them.
+    expect(notesCell.firstElementChild).not.toContainElement(bodyHandle("notes"));
     expect(sortTitle).not.toContainElement(separator("title"));
     const requests = listRowsMock.mock.calls.length;
 
@@ -500,7 +478,7 @@ describe("table column resizing", () => {
     fireEvent.pointerDown(bodyHandle("notes"), { pointerId: 1, clientX: 100 });
     fireEvent.pointerUp(bodyHandle("notes"), { pointerId: 1, clientX: 160 });
     expect(screen.queryByRole("region", { name: "notes, row 1" })).not.toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: CAPPED_NOTES })[0]).toHaveAttribute("aria-expanded", "false");
+    expect(notesCell).toHaveClass("cursor-pointer");
 
     await user.click(separator("title"));
     await user.click(headerGrip("notes"));
@@ -602,32 +580,18 @@ describe("table column resizing", () => {
     expect(screen.getByRole("columnheader", { name: "Row actions" })).toBeInTheDocument();
   });
 
-  it("shows a column name cut by a narrow column in full on hover", async () => {
-    const restore = stubOverflowingText("created_at");
-    try {
-      const user = userEvent.setup();
-      renderTable();
-      await gridReady();
+  it("keeps a narrowed column's full name and type in its sort button's title", async () => {
+    const user = userEvent.setup();
+    renderTable();
+    await gridReady();
+    separator("created_at").focus();
+    for (let step = 0; step < 4; step += 1) await user.keyboard("{Shift>}{ArrowLeft}{/Shift}");
+    expectColumnWidth("created_at", 80);
 
-      // A name that fits shows nothing, even once its hover delay has passed.
-      const fits = within(headerCell("title")).getByText("title");
-      await user.hover(fits);
-      await waitFor(() => expect(fits.getAttribute("data-state")).toMatch(/open$/));
-      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
-
-      const cut = within(headerCell("created_at")).getByText("created_at");
-      await user.hover(cut);
-      const tooltip = await screen.findByRole("tooltip");
-      expect(tooltip).toHaveTextContent("created_at");
-      // Portaled: never inside the sort button, whose name stays its own.
-      expect(headerCell("created_at")).not.toContainElement(tooltip);
-      expect(within(headerCell("created_at")).getByRole("button", { name: "Sort by created_at, desc" }))
-        .toBeInTheDocument();
-      // The type line is unchanged.
-      expect(within(headerCell("created_at")).getByText("timestamp")).toHaveClass("truncate");
-    } finally {
-      restore();
-    }
+    const sort = within(headerCell("created_at")).getByRole("button", { name: "Sort by created_at, desc" });
+    // The name truncates inside the narrow column; the title still has all of it.
+    expect(within(sort).getByText("created_at")).toHaveClass("truncate");
+    expect(sort).toHaveAttribute("title", "created_at · timestamp. View Schema for constraints.");
   });
 
   it("shows one guide on the column's border on hover and while dragging", async () => {
@@ -698,7 +662,7 @@ describe("table column resizing", () => {
     await user.keyboard("{Shift>}{ArrowRight}{/Shift}");
     expectColumnWidth("notes", 264);
 
-    await user.click(screen.getAllByRole("button", { name: CAPPED_NOTES })[0]);
+    await user.click(columnCells("notes")[0]);
     expect(screen.getByRole("region", { name: "notes, row 1" })).toBeInTheDocument();
     expectColumnWidth("notes", 264);
     // The expanded cell keeps its handle.

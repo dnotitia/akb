@@ -11,6 +11,7 @@ from app.api.control_plane_models import (
     InstallationActiveStatus,
     InstallationCommandRequest,
     InstallationProjection,
+    MemberInstallationVaults,
 )
 
 from app.api.deps import get_current_app, get_current_user, request_correlation_id
@@ -19,7 +20,8 @@ from app.services.app_installation_service import (
     command_installation,
     get_admin_installation_status,
     get_app_installation_status,
-    get_member_installation_active_status,
+    get_installation_active_status,
+    list_member_active_installation_vaults,
     approve_initial_installation_grant,
     uninstall_installation,
 )
@@ -121,20 +123,40 @@ async def get_installation(
 
 
 @router.get(
+    "/apps/{app_id}/installations/active/vaults",
+    response_model=MemberInstallationVaults,
+    operation_id="appsListMemberActiveInstallationVaults",
+    tags=["app-member-installations"],
+    summary="List member Vaults with an active app installation",
+)
+async def list_active_vaults(
+    app_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    user: AuthenticatedUser = Depends(get_current_user),
+):
+    result = await list_member_active_installation_vaults(
+        app_id, user=user, correlation_id=request_correlation_id(request)
+    )
+    _mark_no_store(response)
+    return result
+
+
+@router.get(
     "/apps/{app_id}/installations/{vault_id}/active",
     response_model=InstallationActiveStatus,
     operation_id="appsGetInstallationActive",
     tags=["app-member-installations"],
-    summary="Read the canonical active status of an app installation as a Vault member",
+    summary="Read whether an app installation is active as a Vault member or system administrator",
 )
-async def get_member_installation_active(
+async def get_installation_active(
     app_id: uuid.UUID,
     vault_id: uuid.UUID,
     request: Request,
     response: Response,
     user: AuthenticatedUser = Depends(get_current_user),
 ):
-    result = await get_member_installation_active_status(
+    result = await get_installation_active_status(
         app_id,
         vault_id,
         user=user,

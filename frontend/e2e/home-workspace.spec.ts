@@ -14,7 +14,7 @@ test("Personal navigation imports favorites and restores a browser draft", async
   await page.route("**/health/**", route => route.fulfill({ json: {} }));
   await page.route("**/api/v1/**", route => {
     const path = new URL(route.request().url()).pathname;
-    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 2, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false } } });
+    if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 3, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/" } });
     if (path.endsWith("/auth/me")) return route.fulfill({ json: { user_id: "personal-user", username: "personal", display_name: "Personal User", is_admin: false, auth_method: "local" } });
     if (path.endsWith("/vaults")) return route.fulfill({ json: { vaults: [{ id: "team-id", name: "team", role: "owner" }] } });
     if (path.endsWith("/info")) return route.fulfill({ json: { name: "team", role: "owner", document_count: 0 } });
@@ -36,7 +36,7 @@ test("Personal navigation imports favorites and restores a browser draft", async
   await sidebar.locator("summary").filter({ hasText: "Pinned" }).click();
   await expect(sidebar.getByRole("link", { name: "Guides", exact: true })).toHaveAttribute("href", "/vault/team?collection=guides");
   await sidebar.getByRole("button", { name: "Help", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "Getting around AKB" })).toBeVisible();
+  await expect(page.getByRole("dialog", { name: "Help" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(sidebar.getByRole("button", { name: "Help", exact: true })).toBeFocused();
   await sidebar.locator("summary").filter({ hasText: "Drafts" }).click();
@@ -72,7 +72,7 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
     await page.route("**/health/**", route => route.fulfill({ json: {} }));
     await page.route("**/api/v1/**", async route => {
       const path = new URL(route.request().url()).pathname;
-      if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 2, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false } } });
+      if (path.endsWith("/auth/config")) return route.fulfill({ json: { schema_version: 3, auth_mode: "local", local_auth: { enabled: true }, keycloak: { enabled: false, browser_session_ready: false }, providers: [], mcp_oauth: { enabled: false }, personal_access_tokens: { enabled: true }, mcp_endpoint_url: "https://akb.example.test/mcp/" } });
       if (path.endsWith("/auth/me")) return route.fulfill({ json: { user_id: "workspace-user", username: "fixture", display_name: "임근우", email: "fixture@example.invalid", is_admin: false, auth_method: "local" } });
       if (path.endsWith("/vaults")) return route.fulfill({ json: { vaults: empty ? [] : vaults } });
       if (path.endsWith("/info")) return route.fulfill({ json: { document_count: 24, table_count: 2, file_count: 3, role: "writer" } });
@@ -86,6 +86,11 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
       return route.fulfill({ json: { tokens: [], templates: [], items: [], changes: [] } });
     });
     await page.goto("/");
+    const globalVaults = width >= 1024
+      ? page.getByTestId("app-sidebar").getByRole("link", { name: "Vaults", exact: true })
+      : page.getByRole("navigation", { name: "Primary mobile navigation", exact: true }).getByRole("link", { name: "Vaults", exact: true });
+    await expect(globalVaults).toHaveAttribute("href", "/vault");
+
     if (width >= 1024) {
       await expect(page.getByRole("navigation", { name: "Current page", exact: true })).toHaveText("Home");
     }
@@ -96,7 +101,14 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
     await expect(directory.getByRole("heading", { level: 3 })).toHaveCount(4);
     await expect(directory.getByText("Documents", { exact: true }).first()).toBeVisible();
     await expect(page.getByTestId("home-connection-invitation")).toHaveAttribute("data-expanded", String(width >= 1024));
-    await expect(page.getByRole("button", { name: "Connect an agent", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Connect an AI tool", exact: true })).toBeVisible();
+    // Check explicit minimization before sidebar focus and screenshot scrolling
+    // can legitimately minimize the invitation through overlap protection.
+    const connectionLauncher = page.getByRole("button", { name: "Connect an AI tool", exact: true });
+    if (width >= 1024) {
+      await page.getByRole("button", { name: "Minimize connection guide" }).click();
+      await expect(connectionLauncher).toBeFocused();
+    }
     await expect(page.getByRole("tablist", { name: "Recent updates scope" })).toHaveCount(0);
     await expect(page.getByRole("heading", { name: "Watched documents", exact: true })).toBeVisible();
     const homePaper = await page.locator("#main").evaluate(element => getComputedStyle(element.closest(".min-h-screen")!).backgroundColor);
@@ -150,26 +162,24 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
     } else expect(fourth.y).toBeGreaterThan(first.y);
     expect((await viewed.boundingBox())!.y).toBeLessThan((await directory.boundingBox())!.y);
     await page.screenshot({ path: testInfo.outputPath("home-workspace.png"), fullPage: true });
-    const connectionLauncher = page.getByRole("button", { name: "Connect an agent", exact: true });
-    if (width >= 1024) {
-      await page.getByRole("button", { name: "Minimize connection guide" }).click();
-      await expect(connectionLauncher).toBeFocused();
-    }
     await connectionLauncher.click();
-    const connection = page.getByRole("dialog", { name: "Connect an agent" });
+    const connection = page.getByRole("dialog", { name: "Connect an AI tool" });
     await expect(connection.getByRole("group", { name: "AI tool", exact: true })).toBeVisible();
-    await connection.getByRole("radio", { name: "Use a saved token" }).locator("..").click();
-    await connection.getByLabel("Full saved token").fill("akb_fixture_example_only");
-    await expect(connection.getByRole("heading", { name: "3. Try it in your agent" })).toBeVisible();
+    await connection.getByRole("button", { name: "Continue with Claude Code" }).click();
+    await connection.getByRole("radio", { name: "Use an existing key" }).locator("..").click();
+    await connection.getByLabel("Full connection key").fill("akb_fixture_example_only");
+    await connection.getByRole("button", { name: "Check in Claude Code" }).click();
+    await expect(connection.getByRole("heading", { name: "3. Check the connection" })).toBeVisible();
     await expect(connection.getByText(/This browser cannot verify/)).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath("connection-setup.png"), fullPage: true });
     await page.keyboard.press("Escape");
-    const closeConfirmation = page.getByRole("dialog", { name: "Have you saved your token?" });
+    const closeConfirmation = page.getByRole("dialog", { name: "Leave connection setup?" });
     await expect(closeConfirmation).toBeVisible();
     await closeConfirmation.getByRole("button", { name: "Keep setup open" }).click();
-    await expect(connection.getByLabel("Full saved token")).toHaveValue("akb_fixture_example_only");
+    await connection.getByRole("button", { name: "Back to setup" }).click();
+    await expect(connection.getByLabel("Full connection key")).toHaveValue("akb_fixture_example_only");
     await connection.getByRole("button", { name: "Close", exact: true }).click();
-    await closeConfirmation.getByRole("button", { name: "I've saved it — close" }).click();
+    await closeConfirmation.getByRole("button", { name: "Leave setup" }).click();
     await expect(connection).not.toBeVisible();
     await expect(connectionLauncher).toBeFocused();
     await expect(page.getByTestId("home-connection-invitation")).toHaveAttribute("data-expanded", "false");
@@ -197,9 +207,9 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
     await page.goto("/settings?tab=tokens");
     await expect(page.getByRole("dialog", { name: "Settings", exact: true })).toBeVisible();
     await page.evaluate(value => document.documentElement.classList.toggle("dark", value), dark);
-    await expect(page.getByRole("heading", { name: "Connect an agent" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "AI connections", exact: true })).toBeVisible();
     await expect(page.getByRole("group", { name: "AI tool", exact: true })).toBeVisible();
-    await expect(page.getByTestId("account-settings-dialog")).toHaveCSS("background-color", dark ? "rgb(18, 24, 33)" : "rgb(255, 255, 255)");
+    await expect(page.getByTestId("account-settings-dialog")).toHaveCSS("background-color", dark ? "rgb(11, 15, 20)" : "rgb(246, 247, 249)");
     if (width >= 1024) {
       const expectedNavigation = dark ? "rgb(18, 24, 33)" : "rgb(255, 255, 255)";
       await expect(page.getByTestId("app-sidebar")).toHaveCSS("background-color", expectedNavigation);
@@ -213,74 +223,71 @@ for (const width of [2560, 1440, 768, 375]) for (const dark of [false, true]) {
       await expect(pageLocation).toHaveText("platform/Search");
       await expect(pageLocation.getByRole("link", { name: "platform" })).toHaveAttribute("href", "/vault/platform");
       await expect(page.getByRole("navigation", { name: "Breadcrumb", exact: true })).toHaveCount(0);
-      const vaultList = page.getByRole("navigation", { name: "Vaults", exact: true });
-      await expect(page.locator('[data-slot="workspace-sidebar-heading"]')).toHaveCSS("height", "40px");
-      expect((await page.locator("#workspace-navigation").boundingBox())!.y).toBe(96);
+      const nav = page.locator("#vault-workspace-navigation");
+      await expect(nav).toBeVisible();
       await page.getByRole("button", { name: "Expand sidebar", exact: true }).click();
       await expect(page.getByTestId("app-sidebar")).toHaveAttribute("data-compact", "false");
-      if (width < 1920) {
-        // Expanded workspace navigation leaves too little reading space for
-        // two inline rails, so vault navigation becomes a dismissible drawer.
-        const navigationTrigger = page.getByRole("button", { name: "Open vault navigation", exact: true });
-        await expect(navigationTrigger).toBeVisible();
-        await navigationTrigger.click();
-        await expect(vaultList).toBeVisible();
-        await page.keyboard.press("Escape");
-        await expect(vaultList).toBeHidden();
-        await expect(navigationTrigger).toBeFocused();
-        expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-        return;
-      }
-      await expect.poll(async () => (await vaultList.boundingBox())!.x).toBe(208);
+      await expect.poll(async () => (await nav.boundingBox())!.x).toBe(208);
       await page.getByRole("button", { name: "Collapse sidebar", exact: true }).click();
-      await expect.poll(async () => (await vaultList.boundingBox())!.x).toBe(56);
-      await expect(vaultList).toBeVisible();
-      expect((await vaultList.boundingBox())!.y).toBe(0);
-      const switcher = vaultList.getByRole("button", { name: "Switch vault", exact: true });
+      await expect.poll(async () => (await nav.boundingBox())!.x).toBe(56);
+      expect((await nav.boundingBox())!.y).toBe(0);
+      const switcher = nav.getByRole("button", { name: "Switch vault: platform", exact: true });
       await expect(switcher).toHaveCSS("border-top-width", "0px");
-      await expect(switcher.locator("svg")).toHaveCount(2);
       await switcher.click();
-      await expect(page.getByRole("menuitemradio", { name: "research Favorite", exact: true })).toBeVisible();
+      const picker = page.getByRole("dialog", { name: "Vaults", exact: true });
+      await expect(picker.getByRole("region", { name: "Favorite vaults" }).getByRole("link", { name: "research", exact: true })).toBeVisible();
+      await expect(picker.getByRole("button", { name: "Create vault", exact: true })).toBeVisible();
+      await expect(picker).not.toHaveAttribute("aria-modal", "true");
+      await expect(page.locator('[data-slot="dialog-overlay"]')).toHaveCount(0);
       await page.keyboard.press("Escape");
-      const identity = (await page.locator('[data-slot="vault-identity-header"]').boundingBox())!;
-      expect((await vaultList.getByRole("button", { name: "New vault", exact: true }).boundingBox())!.y).toBeGreaterThanOrEqual(identity.y + identity.height);
-      await page.getByRole("button", { name: "Collapse collections", exact: true }).click();
-      await page.getByRole("button", { name: "Expand collections", exact: true }).click();
-      const nav = page.locator("#vault-workspace-navigation");
-      const bounds = (await nav.boundingBox())!;
-      expect(bounds.y).toBe(0);
+      await expect(switcher).toBeFocused();
+      await page.getByRole("button", { name: "Close vault navigation", exact: true }).click();
+      const open = page.getByRole("button", { name: "Open vault navigation", exact: true });
+      await expect(open).toBeFocused();
+      await expect(nav).toBeHidden();
+      await open.click();
+      await expect(nav).toBeVisible();
       await expect.poll(async () => {
         const current = (await nav.boundingBox())!;
         return Math.abs((await page.locator("header.app-header").boundingBox())!.x - (current.x + current.width + 1));
       }).toBeLessThanOrEqual(1);
-      await expect(page.getByRole("separator", { name: "Resize tree panel" })).toHaveCSS("width", "1px");
-      const handle = (await page.getByRole("separator", { name: "Resize tree panel" }).boundingBox())!;
-      await page.mouse.move(handle.x - 2, handle.y + 140);
+      const resizer = page.getByRole("separator", { name: "Resize vault navigation" });
+      await expect(resizer).toHaveCSS("width", "1px");
+      const handle = (await resizer.boundingBox())!;
+      await page.mouse.move(handle.x, handle.y + 140);
       await page.mouse.down();
-      await page.mouse.move(handle.x + 30, handle.y + 140);
+      await page.mouse.move(handle.x + 32, handle.y + 140);
       await page.mouse.up();
-      await expect.poll(async () => (await page.getByRole("separator", { name: "Resize tree panel" }).boundingBox())!.x).toBeGreaterThan(handle.x + 20);
+      await expect.poll(async () => (await resizer.boundingBox())!.x).toBeGreaterThan(handle.x + 20);
       await page.screenshot({ path: testInfo.outputPath("vault-full-height-navigation.png"), fullPage: true });
-      const titleRow = page.getByRole("navigation", { name: "Vault sections", exact: true });
-      const titleBottom = (await titleRow.boundingBox())!;
-      for (const selector of ['[data-slot="vault-management-row"]', '[data-slot="collection-management-row"]']) {
-        const row = (await page.locator(selector).boundingBox())!;
-        expect(row.y + row.height).toBe(titleBottom.y + titleBottom.height);
-      }
-      await page.getByRole("button", { name: "Minimize vault list to a rail", exact: true }).click();
-      expect((await vaultList.boundingBox())!.width).toBe(56);
-      expect((await vaultList.boundingBox())!.y).toBe(0);
-      await page.getByRole("button", { name: "Expand vault list", exact: true }).click();
-      await vaultList.getByRole("link").filter({ hasText: "research" }).first().click();
+      await expect(page.getByRole("navigation", { name: "Vault sections", exact: true })).toHaveCount(0);
+      await pageLocation.getByRole("link", { name: "platform", exact: true }).click();
+      const pages = page.getByRole("navigation", { name: "Vault pages", exact: true });
+      await expect(pages.getByRole("link")).toHaveCount(4);
+      await expect(pages.getByRole("link", { name: "Settings", exact: true })).toHaveAttribute("href", "/vault/platform/settings");
+      await expect(page.getByRole("button", { name: "Add content", exact: true })).toHaveCount(1);
+      await switcher.click();
+      await picker.getByRole("link", { name: "research", exact: true }).click();
       await expect(page).toHaveURL(/\/vault\/research$/);
-      await expect(vaultList).toBeVisible();
+      await expect(nav).toBeVisible();
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-      await page.goto("/vault");
-      await expect(vaultList).toBeVisible();
-      const unselected = (await page.locator("#vault-workspace-navigation").boundingBox())!;
-      expect(unselected.y).toBe(0);
-      expect((await page.locator("header.app-header").boundingBox())!.x).toBe(unselected.x + unselected.width);
+      await globalVaults.click();
+      await expect(page).toHaveURL(/\/vault$/);
+      await expect(page.getByRole("dialog", { name: "Vaults", exact: true })).toHaveCount(0);
+      await expect(nav).toBeVisible();
+      await expect(nav.getByRole("navigation", { name: "Vaults", exact: true })).toBeVisible();
+      await expect.poll(async () => {
+        const current = (await nav.boundingBox())!;
+        return Math.abs((await page.locator("header.app-header").boundingBox())!.x - (current.x + current.width + 1));
+      }).toBeLessThanOrEqual(1);
       await page.screenshot({ path: testInfo.outputPath("vault-unselected-lines.png"), fullPage: true });
+    } else {
+      await page.keyboard.press("Escape");
+      await globalVaults.click();
+      await expect(page).toHaveURL(/\/vault$/);
+      // This branch retains the empty-directory fixture from the first-run flow.
+      await expect(page.getByRole("heading", { name: "Create your first vault.", exact: true })).toBeVisible();
+      await expect(page.getByRole("dialog", { name: "Vaults", exact: true })).toHaveCount(0);
     }
   });
 }
