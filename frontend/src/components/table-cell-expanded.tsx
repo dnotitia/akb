@@ -29,8 +29,8 @@ export const TableCellExpanded = forwardRef<HTMLDivElement, TableCellExpandedPro
 
     function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
       if (event.key !== "Escape") return;
-      // This cell owns the key: other Escape handlers on the page (such as
-      // the schema panel's) must not act on it as well.
+      // This cell owns the key: handlers further up the page (the grid around
+      // the cell, window listeners) must not act on it as well.
       event.preventDefault();
       event.stopPropagation();
       onCollapse();

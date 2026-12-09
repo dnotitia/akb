@@ -79,8 +79,8 @@ describe("TooltipText overflow reporting", () => {
     const first = render(label);
     expect(onOverflowChange.mock.calls).toEqual([[true]]);
 
-    // A caller that swaps the element around the text remounts it. Reporting
-    // the initial, unmeasured false first would make that caller swap back.
+    // A caller can mount the text again (a table cell that collapses).
+    // Reporting the initial, unmeasured false first would mislead that caller.
     first.unmount();
     render(label);
     expect(onOverflowChange.mock.calls).toEqual([[true], [true]]);
