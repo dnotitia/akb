@@ -16,6 +16,23 @@ db_user: akb
 # keys — the deployment-layer knob for k8s / akb-platform.
 # pg_pool_min_size: 2
 # pg_pool_max_size: 30
+# Event tail streams (GET /api/v1/events/{vault}), per server process
+# (optional; defaults shown). The most open streams: past it a new stream gets
+# 503 with Retry-After. The most open streams of one account: past it that
+# account's next stream gets 429. The most pool connections the streams'
+# database work holds at once; keep it well under pg_pool_max_size. The env
+# vars AKB_EVENT_TAIL_MAX_STREAMS, AKB_EVENT_TAIL_MAX_STREAMS_PER_USER and
+# AKB_EVENT_TAIL_DB_CONCURRENCY take precedence over these keys.
+# event_tail_max_streams: 256
+# event_tail_max_streams_per_user: 48
+# event_tail_db_concurrency: 6
+# /readyz reports not ready when that pool has been saturated (every connection
+# open and checked out) for this many seconds and no acquire has completed in
+# that time. A saturated pool whose connections keep changing hands stays
+# ready. Optional; default shown. 0 fails readiness at the first saturated
+# probe, so one client burst takes every replica out of the Service at once;
+# not recommended.
+# readyz_pool_saturation_grace_secs: 30
 
 # Runtime safety budgets. Each Kiwi child holds its own model in memory, so do
 # not derive this from host CPU count. Kubernetes grants 45 seconds for pod
@@ -315,8 +332,11 @@ app_credential_overlap_seconds: 300
 # keycloak_companion_client_ids_by_origin:
 #   "https://reef.example.com": "reef-web"
 # api_oauth_audience: ""               # default: <public_base_url>/api
+# Personal access token issuance and authentication, independent of MCP OAuth.
+pat_enabled: true
 # mcp_oauth_enabled: false
-# mcp_oauth_audience: ""               # default: <public_base_url>/mcp
+# mcp_oauth_client_ids: []             # explicitly provisioned direct MCP clients
+# The OAuth audience is exactly <public_base_url>/mcp.
 # API and MCP audiences must remain distinct.
 # keycloak_client_secret, keycloak_admin_client_secret,
 # sso_browser_session_encryption_key, and the optional standalone
@@ -417,11 +437,18 @@ bm25_b: 0.75
 # events_publisher worker drains the outbox to a Redis Stream so
 # external consumers (other services, dashboards) can subscribe via
 # XREAD / consumer groups. Leave blank to disable the worker — events
-# still accumulate in PG and you can build an SSE endpoint on top of
-# the LISTEN/NOTIFY trigger without Redis.
+# are still written to PG, where the authenticated
+# GET /api/v1/events/{vault} SSE tail reads them without Redis.
 redis_url: ""              # e.g. redis://redis:6379/0
 redis_event_stream: akb:events
 redis_stream_maxlen: 100000
+# Days the outbox keeps an event before the sweeper deletes it (optional;
+# default shown). With redis_url set the period starts when the event is
+# recorded as published (written to the stream, or skipped as gardener
+# bookkeeping), and an event not recorded so is kept; without it, when the
+# event occurred. A tail client away for longer may get 410 and should
+# then reconcile.
+# event_retention_days: 7
 
 # === Personal inbox (PostgreSQL; no Redis required) ===
 notifications_enabled: true
@@ -455,6 +482,15 @@ notification_retention_days: 90
 #   region: ""
 #   upload_interval_secs: 3600
 #   local_retention_days: 2
+
+# Product-admin MCP dashboard. Collects authenticated server tool calls.
+# mcp_monitoring:
+#   enabled: true
+#   tempo_query_url: ""   # Installation-local Tempo query origin for the admin call trace dialog.
+#   tempo_retention_hours: null  # Match the Tempo tenant's retention in hours (e.g. 720 for 30 days).
+#   tempo_retention_history: []  # Previous policies in chronological order, e.g. [{ended_at: "2025-01-15T12:00:00Z", hours: 48}]
+#   export_traces: false  # Opt in to OTLP/HTTP; configure OTEL_EXPORTER_OTLP_TRACES_ENDPOINT.
+#   retention_days: 30
 
 # === MCP tool-usage analytics ==================================
 # Answers "which MCP tool is actually used, by whom, in what order, and how
