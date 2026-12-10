@@ -18,7 +18,7 @@ import pytest_asyncio
 from app.exceptions import TransientDependencyError
 from app.http_middleware import CancelDisconnectedReadMiddleware, NoStorePublicSurfacesMiddleware
 from app.services.user_sql_executor import UserSqlExecutor, user_role_name
-from tests.helpers.pg_database import database_template, temporary_database
+from tests.helpers.pg_database import database_template, initialize_application_schema, temporary_database
 
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
@@ -34,6 +34,9 @@ def _test_dsn():
 
 
 async def _initialize(conn):
+    # A raw SQL write checks the row changes it queued for events (migration
+    # 132), so the executor runs on the application schema.
+    await initialize_application_schema(conn)
     await conn.execute("CREATE TABLE fixture(id int PRIMARY KEY, value int NOT NULL)")
     await conn.execute("INSERT INTO fixture VALUES (1, 0)")
 
