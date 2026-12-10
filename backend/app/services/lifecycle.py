@@ -12,7 +12,7 @@ import logging
 import os
 from urllib.parse import urlsplit
 
-from app.db.postgres import _pool_sizes, close_pool, get_pool, init_db
+from app.db.postgres import _pool_sizes, close_pool, close_readiness_connection, get_pool, init_db
 from app.config import settings
 from app.process_role import runtime_process_role
 from app.services._backfill import request_stop_all, runner_snapshots
@@ -660,4 +660,7 @@ async def shutdown_storage() -> None:
     # The event tail listener holds its own connection outside the pool; close
     # it first. A no-op in a process that never opened an event stream.
     await close_event_tail_hub()
+    # The readiness probe's dedicated connection goes before the pool, like
+    # the other dedicated clients above. Never opened in a worker process.
+    await close_readiness_connection()
     await close_pool()
