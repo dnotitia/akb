@@ -18,6 +18,9 @@
 /* Read by the WebGL renderer at runtime, not by a Tailwind utility. */
 @theme static {
   --color-graph-edge: #526675;
+  /* Hops 4 and 5 continue the cat-1 → cat-3 ramp toward a pale green, so far resources read as farther. */
+  --color-hop-4: #7aae8f;
+  --color-hop-5: #a3c2ae;
 }
 
 @theme {
@@ -258,6 +261,8 @@
   --color-cat-4: #e3a13f;
   --color-cat-5: #f0744a;
   --color-cat-6: #9aa4af;
+  --color-hop-4: #8fdcb4;
+  --color-hop-5: #b9e3cb;
   /* Recency ramp (dark): lighter warm → light gray, AA on the dark surface. */
   --color-recency-h: #da8063;
   --color-recency-d: #c58c7c;
@@ -1877,6 +1882,14 @@ input:focus-visible + .settings-theme-option { outline: 3px solid var(--color-ri
 .connection-choice-option[data-disabled="true"] { cursor: not-allowed; opacity: .5; }
 .connection-setup { --connection-canvas: var(--color-surface); container-type: inline-size; container-name: connection-setup; font-size: 13px; line-height: 20px; }
 .connection-setup[data-layout="settings"] { --connection-canvas: var(--color-background); }
+@container connection-setup (max-width: 360px) {
+  .connection-choice-row[data-pair] > .connection-choice-option {
+    max-inline-size: calc(50% - 0.125rem);
+    padding-inline: 6px;
+    white-space: normal;
+    text-align: center;
+  }
+}
 .connection-progress { position: sticky; top: var(--connection-sticky-top, 0px); z-index: var(--z-raised); margin-bottom: 12px; border-bottom: 1px solid var(--color-border); padding: 4px 0 8px; background: var(--connection-canvas); box-shadow: 0 6px 0 var(--connection-canvas); }
 .connection-progress ol { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; }
 .connection-progress li { min-width: 0; }
@@ -2328,4 +2341,34 @@ input:focus-visible + .settings-theme-option { outline: 3px solid var(--color-ri
   .tab-manager-actions { gap: .5rem; }
   .tab-manager-current > span { display: none; }
   .tab-manager-footer > span { display: none; }
+}
+
+/* Keep the trace action in the row, including when a tool name or diagnostic wraps. */
+.mcp-operations { container: mcp-operations / inline-size; }
+.mcp-operations table { table-layout: fixed; overflow-wrap: anywhere; }
+.mcp-failed-bar {
+  background-image: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--color-surface) 34%, transparent) 4px 6px);
+}
+
+@container mcp-operations (max-width: 56rem) {
+  .mcp-operations :is(table, tbody, .mcp-expanded, .mcp-expanded > td) { display: block; }
+  .mcp-operations colgroup { display: none; }
+  .mcp-operations thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .mcp-operation-row, .mcp-call-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    gap: .5rem .75rem;
+    padding: .875rem 1rem;
+  }
+  .mcp-call-row { border-top: 1px solid var(--color-border); }
+  .mcp-operations td[data-label] { min-width: 0; padding: 0; }
+  .mcp-operations td[data-label]::before {
+    display: block; content: attr(data-label); color: var(--color-foreground-muted);
+    font-size: .75rem; line-height: 1.25rem;
+  }
+  .mcp-operations td[data-label="Tempo trace"] { grid-area: 1 / 2; justify-self: end; }
+  .mcp-operation-row td[data-label="Operation"], .mcp-call-row td[data-label="Tool"] { grid-area: 1 / 1; font-weight: 600; }
+  .mcp-operations td[data-label="Outcome"] { grid-column: 1 / -1; }
+  .mcp-operations td[data-label="Outcome"] > div { max-width: none; }
 }

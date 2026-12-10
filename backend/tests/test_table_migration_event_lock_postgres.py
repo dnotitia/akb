@@ -28,7 +28,7 @@ from tests.test_events_commit_order_postgres import (
     _make_vault,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _VAULT = "order-migration"
 

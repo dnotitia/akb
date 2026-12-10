@@ -57,6 +57,8 @@ from tests.test_events_commit_order_postgres import (
 )
 from tests.test_native_revision_cutover_pg import _FixtureVerifier, _identity
 
+pytestmark = pytest.mark.live_services
+
 _PATHS = ("notes/a.md", "notes/b.md")
 
 
