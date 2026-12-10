@@ -39,8 +39,6 @@ from tests.test_events_commit_order_postgres import (
     _make_vault,
 )
 
-pytestmark = pytest.mark.live_services
-
 _TIMEOUT = _EVENT_LOCK_WAIT_SECONDS * 4
 
 
@@ -69,6 +67,7 @@ async def _cancel(*tasks: asyncio.Task | None) -> None:
                 await task
 
 
+@pytest.mark.live_services
 @pytest.mark.parametrize("target", ["row", "no row"])
 async def test_a_sub_collection_created_during_a_recursive_delete_does_not_stay(
     tmp_path, monkeypatch, target,
@@ -166,6 +165,7 @@ async def _await_both(*tasks: asyncio.Task) -> list[object]:
     return await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=_TIMEOUT)
 
 
+@pytest.mark.live_services
 async def test_a_move_into_a_new_sub_collection_and_a_recursive_delete_do_not_deadlock(
     tmp_path, monkeypatch,
 ):
@@ -237,6 +237,7 @@ async def test_a_move_into_a_new_sub_collection_and_a_recursive_delete_do_not_de
         assert await _collections(pool, vault_id) == []
 
 
+@pytest.mark.live_services
 async def test_a_creation_locks_its_ancestors_in_id_order(tmp_path):
     """A put into a new `p/q/new` locks the ancestors `p` and `p/q`; `p/q` has
     the lower id. A recursive delete of `p` holds `p/q` and waits for `p`,
@@ -286,6 +287,7 @@ async def test_a_creation_locks_its_ancestors_in_id_order(tmp_path):
         assert "deep body" in git.read_file(vault, put.path)
 
 
+@pytest.mark.live_services
 async def test_an_upload_into_a_new_sub_collection_and_a_recursive_delete_do_not_deadlock(
     tmp_path, monkeypatch,
 ):
@@ -366,6 +368,7 @@ async def test_an_upload_into_a_new_sub_collection_and_a_recursive_delete_do_not
         ) == 1
 
 
+@pytest.mark.live_services
 @pytest.mark.parametrize("entry", ["get_or_create", "create_empty"])
 async def test_creating_a_collection_locks_its_ancestors_until_commit(entry):
     """Both repository entry points lock the existing ancestors of a row they
