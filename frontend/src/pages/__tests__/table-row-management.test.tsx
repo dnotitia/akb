@@ -149,18 +149,24 @@ describe("table row management", () => {
     const cell = await screen.findByRole("cell", { name: "Row 1, title. Press Enter to inspect full value." });
     expect(container.querySelectorAll('[data-cell-row][tabindex="0"]')).toHaveLength(1);
     cell.focus(); await actor.keyboard("{Enter}");
-    const dialog = screen.getByRole("dialog", { name: "Cell value" });
-    const full = value === null ? "null" : typeof value === "object" ? JSON.stringify(value) : value;
-    expect(within(dialog).getByLabelText("title")).toHaveTextContent(full);
+    // The value opens in place, inside the cell: nothing covers the grid.
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const region = screen.getByRole("region", { name: "title, row 1" });
+    expect(cell).toContainElement(region);
+    expect(region).toHaveFocus();
+    const full = value === null ? "null" : typeof value === "object" ? JSON.stringify(value, null, 2) : value;
+    expect(region.textContent).toBe(full);
     const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
-    await actor.click(within(dialog).getByRole("button", { name: "Copy snippet" }));
+    await actor.click(within(cell).getByRole("button", { name: "Copy value" }));
     expect(write).toHaveBeenCalledWith(full);
-    expect(within(dialog).getByRole("button", { name: "Snippet copied" })).toBeVisible();
+    expect(within(cell).getByRole("button", { name: "Copy value: copied" })).toBeVisible();
     await actor.keyboard("{Escape}");
     await waitFor(() => expect(cell).toHaveFocus());
+    expect(screen.queryByRole("region", { name: "title, row 1" })).not.toBeInTheDocument();
     await actor.keyboard("{ArrowRight}{Enter}");
-    expect(within(screen.getByRole("dialog", { name: "Cell value" })).getByLabelText("metadata")).toHaveTextContent('{"ok":true}');
-    expect(screen.queryByRole("button", { name: "Add row" })).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "metadata, row 1" })).toHaveTextContent('{ "ok": true }');
+    // Reading is all a reader gets: Add row stays disabled beside the open cells.
+    expect(screen.getByRole("button", { name: "Add row" })).toBeDisabled();
   });
   it("F23: user filters, page and sort create history while retaining unrelated query values", async () => {
     vaultInfoMock.mockResolvedValue({ role: "reader" });
@@ -350,10 +356,11 @@ describe("table row management", () => {
     const user = userEvent.setup();
     const { beginAccessCheck, reverifyAccess } = renderTable();
     await user.click(await screen.findByRole("button", { name: "Add row" }));
-    await user.type(screen.getByLabelText("title"), "Draft to retain");
+    // In the dialog: the grid's title column header carries the same name.
+    await user.type(within(screen.getByRole("dialog", { name: "Add row" })).getByLabelText("title"), "Draft to retain");
     beginAccessCheck();
     expect(screen.getByTestId("resource-location")).toHaveTextContent("No resource");
-    expect(screen.getByLabelText("title")).toHaveValue("Draft to retain");
+    expect(within(screen.getByRole("dialog", { name: "Add row" })).getByLabelText("title")).toHaveValue("Draft to retain");
     reverifyAccess();
     const dialog = await screen.findByRole("dialog", { name: "Add row" });
     expect(within(dialog).getByLabelText("title")).toHaveValue("Draft to retain");
@@ -394,7 +401,7 @@ describe("table row management", () => {
     const user = userEvent.setup();
     const { beginAccessCheck, reverifyAccess } = renderTable();
     await user.click(await screen.findByRole("button", { name: "Add row" }));
-    await user.type(screen.getByLabelText("title"), "Draft to retain");
+    await user.type(within(screen.getByRole("dialog", { name: "Add row" })).getByLabelText("title"), "Draft to retain");
     beginAccessCheck();
     vaultInfoMock.mockRejectedValue(new Error("Access denied"));
     reverifyAccess();
@@ -430,6 +437,12 @@ describe("table row management", () => {
     expect(refetchTree).toHaveBeenCalled();
 
     await user.click(screen.getByRole("button", { name: "Actions for row 1" }));
+    // The row-actions cell is not a data cell: its menu neither expands a
+    // cell nor opens anything but the menu itself.
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: /, row 1$/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Collapse" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await user.click(screen.getByRole("menuitem", { name: "Edit row" }));
     dialog = screen.getByRole("dialog");
     const severity = within(dialog).getByLabelText("severity");

@@ -16,6 +16,7 @@ settings.git_storage_path = tempfile.mkdtemp(prefix="akb-rest-openapi-")
 
 from app.api.routes.tables import _raise_service_error
 from app.main import app
+from app.services.kg_service import EDGE_TYPES, GRAPH_DIRECTIONS
 
 
 HTTP_METHODS = {"get", "post", "put", "patch", "delete"}
@@ -423,6 +424,58 @@ def test_graph_rest_openapi_contract_is_codegen_typed():
     assert relation["properties"]["direction"]["enum"] == ["incoming", "outgoing"]
     assert "links_to" in relation["properties"]["relation"]["enum"]
 
+    # Edge strength is its own attribute beside `kind`; every surface that lists
+    # an edge, and the link result, advertises the one vocabulary kg_service owns.
+    edge_types = list(EDGE_TYPES)
+    for name in ("AkbGraphEdge", "AkbRelation", "AkbRelationLinkEnvelope"):
+        assert schemas[name]["properties"]["edge_type"]["enum"] == edge_types, name
+        assert "edge_type" in schemas[name]["required"], name
+    for name in ("GraphEdge", "RelationItem", "RelationLinkResponse"):
+        assert schemas[name]["properties"]["edge_type"]["enum"] == edge_types, name
+        assert "edge_type" in schemas[name]["required"], name
+
+    # A graph node and a relation row name the resource by its title and carry
+    # the parts a client needs to draw it. All optional: they are set only when
+    # the resource resolves in the vault, and a document without a title states
+    # no `title`.
+    label_fields = {"title", "doc_type", "tags", "path", "updated_at"}
+    for name in ("AkbGraphNode", "AkbRelation", "GraphNode", "RelationItem"):
+        assert label_fields.issubset(schemas[name]["properties"]), name
+        assert not label_fields & set(schemas[name].get("required", [])), name
+        tags_schema = schemas[name]["properties"]["tags"]
+        assert any(option.get("type") == "array" for option in tags_schema.get("anyOf") or [tags_schema]), name
+        # The time a resource last changed is a string stamp, never required: a
+        # resource whose store has no time for it states none.
+        stamp_schema = schemas[name]["properties"]["updated_at"]
+        assert any(option.get("type") == "string" for option in stamp_schema.get("anyOf") or [stamp_schema]), name
+    for name in ("AkbGraphNode", "AkbRelation"):
+        assert schemas[name]["properties"]["updated_at"]["format"] == "date-time", name
+
+    # The neighbourhood walk says whether `limit` cut it short, like the overview.
+    assert schemas["AkbGraphNeighborsEnvelope"]["properties"]["truncated"]["type"] == "boolean"
+    assert "truncated" not in schemas["AkbGraphNeighborsEnvelope"]["required"]
+    assert "truncated" in schemas["GraphNeighborsResponse"]["properties"]
+
+    # `edge_type` selects which edges the neighbourhood walk follows, with the
+    # same vocabulary as the edges it returns.
+    graph_params = {param["name"]: param for param in paths["/api/v1/graph"]["get"]["parameters"]}
+    walk_edge_type = graph_params["edge_type"]
+    assert walk_edge_type["required"] is False
+    walk_options = walk_edge_type["schema"].get("anyOf") or [walk_edge_type["schema"]]
+    assert next(option["enum"] for option in walk_options if "enum" in option) == edge_types
+    assert "edge_type" not in {param["name"] for param in paths["/api/v1/graph/overview"]["get"]["parameters"]}
+
+    # `direction` selects which edges of a reached node the walk takes (both, or
+    # outgoing plus incoming `derived_from` and `depends_on`). It is not the relations
+    # route's `direction`, whose vocabulary is incoming / outgoing / both, and it is a
+    # parameter of the neighbourhood walk only.
+    walk_direction = graph_params["direction"]
+    assert walk_direction["required"] is False
+    direction_options = walk_direction["schema"].get("anyOf") or [walk_direction["schema"]]
+    assert next(option["enum"] for option in direction_options if "enum" in option) == list(GRAPH_DIRECTIONS)
+    assert "derived_from" in walk_direction["description"] and "depends_on" in walk_direction["description"]
+    assert "direction" not in {param["name"] for param in paths["/api/v1/graph/overview"]["get"]["parameters"]}
+
     get_relations = paths["/api/v1/relations"]["get"]
     params = {param["name"]: param for param in get_relations["parameters"]}
     assert set(params["direction"]["schema"]["enum"]) == {"incoming", "outgoing", "both"}
@@ -432,6 +485,17 @@ def test_graph_rest_openapi_contract_is_codegen_typed():
 
     link_schema = schemas["LinkRequest"]
     assert "links_to" not in link_schema["properties"]["relation"]["enum"]
+    link_edge_type = link_schema["properties"]["edge_type"]
+    link_options = link_edge_type.get("anyOf") or [link_edge_type]
+    assert next(option["enum"] for option in link_options if "enum" in option) == edge_types
+    # `null` reads as "not specified", like leaving the field out.
+    assert any(option.get("type") == "null" for option in link_options)
+    # No advertised default and not required: a field left out keeps an existing
+    # edge's strength (strong for a new one), and a client or generator that
+    # materialised a default into the request would turn that into a promotion.
+    assert link_edge_type.get("default") is None
+    assert "edge_type" not in link_schema["required"]
+    assert "keep" in link_edge_type["description"]
 
 
 def test_document_openapi_contract_is_codegen_typed():
@@ -1024,7 +1088,11 @@ def test_event_tail_openapi_contract_is_authenticated_typed_sse():
     assert operation["operationId"] == "eventsTail"
     assert operation["tags"] == ["events"]
     assert operation["security"] == [{"bearerAuth": []}]
-    assert set(operation["responses"]) >= {"200", "400", "401", "403", "404", "410", "422", "500", "503"}
+    assert set(operation["responses"]) >= {"200", "400", "401", "403", "404", "410", "422", "429", "500", "503"}
+    # An account over its stream quota gets the standard error body with a 429.
+    assert operation["responses"]["429"]["content"] == {
+        "application/json": {"schema": {"$ref": "#/components/schemas/AkbError"}},
+    }
     content = operation["responses"]["200"]["content"]
     assert set(content) == {"text/event-stream"}
     assert content["text/event-stream"]["schema"] == {
@@ -1070,6 +1138,33 @@ def test_event_tail_openapi_contract_is_authenticated_typed_sse():
         "payload",
     ]
     assert schemas["TailCheckpointV1"]["required"] == ["version", "cursor"]
+
+
+def test_event_tail_openapi_names_its_refusals_and_their_retry_after_header():
+    """A generated client sees why a new tail was refused and when to try again."""
+    schema = app.openapi()
+    responses = schema["paths"]["/api/v1/events/{vault}"]["get"]["responses"]
+    retry_after = {
+        "description": "Seconds to wait before retrying.",
+        "schema": {"type": "integer", "minimum": 0},
+    }
+    error_body = {"application/json": {"schema": {"$ref": "#/components/schemas/AkbError"}}}
+
+    unavailable = responses["503"]
+    assert "`event_tail_capacity`" in unavailable["description"]
+    assert "`event_tail_unavailable`" in unavailable["description"]
+    assert unavailable["headers"] == {"Retry-After": retry_after}
+    assert unavailable["content"] == error_body
+
+    quota = responses["429"]
+    assert "`event_tail_user_quota`" in quota["description"]
+    assert quota["headers"] == {"Retry-After": retry_after}
+    assert quota["content"] == error_body
+
+    # Other operations keep the generic 503.
+    search_unavailable = schema["paths"]["/api/v1/search"]["get"]["responses"]["503"]
+    assert search_unavailable["description"] == "Service Unavailable"
+    assert "headers" not in search_unavailable
 
 
 def test_browse_pagination_receipt_is_published_for_sdk_consumers():

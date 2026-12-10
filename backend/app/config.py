@@ -9,11 +9,23 @@ Lookup order (first hit wins):
 The split exists so that `app.yaml` is safe to commit/share (no
 secrets) and `secret.yaml` stays out of source control. Both files
 are flat YAML mappings using the same keys as the Settings model
-below — no environment variables are read, with one deliberate
-exception: the AKB_PG_POOL_MIN_SIZE / AKB_PG_POOL_MAX_SIZE pool-sizing
-overrides read in app/db/postgres.py, a deployment-layer knob so
-k8s operators and the akb-platform control plane can tune the pool
-per deployment without re-rendering config files.
+below. No environment variable sets a key, with a few deliberate
+exceptions: deployment-layer knobs that k8s operators and the
+akb-platform control plane set per deployment without re-rendering
+config files. Each overrides its key and is read, and validated,
+where it is used:
+
+  - AKB_PG_POOL_MIN_SIZE / AKB_PG_POOL_MAX_SIZE: `pg_pool_min_size` /
+    `pg_pool_max_size` (app/db/postgres.py)
+  - AKB_STATS_PORT: `stats.port` (app/stats/listener.py)
+  - AKB_TOKENIZER_PROCESSES: `tokenizer_processes`
+    (app/services/lifecycle.py)
+  - AKB_EVENT_TAIL_MAX_STREAMS: `event_tail_max_streams`
+    (app/services/event_tail_service.py)
+  - AKB_EVENT_TAIL_MAX_STREAMS_PER_USER: `event_tail_max_streams_per_user`
+    (app/services/event_tail_service.py)
+  - AKB_EVENT_TAIL_DB_CONCURRENCY: `event_tail_db_concurrency`
+    (app/services/event_tail_service.py)
 """
 
 import ipaddress
@@ -25,7 +37,7 @@ from typing import Literal, cast
 from urllib.parse import quote, urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import AnyHttpUrl, AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from app.services.sparse_shapes import SparseShape, SparseShapeDecision, SparseShapeSetting
 
@@ -309,6 +321,31 @@ class AuditSettings(BaseModel):
     local_retention_days: int = 2
 
 
+class TempoRetentionPeriod(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ended_at: AwareDatetime
+    hours: float = Field(gt=0, allow_inf_nan=False)
+
+
+class McpMonitoringSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
+    export_traces: bool = False
+    tempo_query_url: str = ""
+    tempo_retention_hours: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    tempo_retention_history: list[TempoRetentionPeriod] = Field(default_factory=list)
+    retention_days: int = Field(default=30, ge=1, le=365)
+
+    @model_validator(mode="after")
+    def ordered_retention_history(self):
+        ends = [period.ended_at for period in self.tempo_retention_history]
+        if ends != sorted(set(ends)):
+            raise ValueError("Tempo retention periods must have strictly increasing end times")
+        return self
+
+
 class ToolUsageSettings(BaseModel):
     """MCP tool-usage tracking — **analytics**, deliberately not the audit
     stream and not the `events` outbox.
@@ -522,9 +559,21 @@ class Settings(BaseModel):
     # max_connections is 100 and the pgvector driver holds its own pool of
     # up to 8 — while giving concurrent write bursts more headroom. The
     # AKB_PG_POOL_MIN_SIZE / AKB_PG_POOL_MAX_SIZE env vars take precedence
-    # over these keys (the one deliberate env exception; module docstring).
+    # over these keys (deliberate env exceptions, all listed in the module
+    # docstring).
     pg_pool_min_size: int = 2
     pg_pool_max_size: int = 30
+    # /readyz fails on a saturated main pool (every connection it may open is
+    # open and lent out) only once every probe has found it saturated for this
+    # many seconds AND no acquire has completed within them: the pool is
+    # wedged, a leak or a stall. A saturated pool whose connections keep
+    # changing hands is busy and stays ready. A client burst saturates every
+    # replica's pool at the same moment, so failing on saturation alone would
+    # take every replica out of the Service at once while the database is fine.
+    # Also the window in which recent acquires vouch for the database when the
+    # server refuses the probe's own connection at max_connections. 0 fails
+    # readiness at the first saturated probe; it is not recommended.
+    readyz_pool_saturation_grace_secs: float = Field(default=30.0, ge=0.0)
 
     # Runtime safety budgets. Kiwi keeps a large model resident in every child,
     # so an implicit CPU-count-sized pool can exhaust a 4 GiB pod as workers
@@ -1160,40 +1209,13 @@ class Settings(BaseModel):
     # existing public-resource convention used by MCP, but stays distinct.
     api_oauth_audience: str = ""
 
-    # === MCP OAuth Resource Server (optional, separate from SSO) ===
-    # When true, AKB's /mcp endpoint accepts Keycloak-issued access tokens
-    # (RS256) in addition to token-store PAT/service credentials (`akb_*`).
-    # Local human-session JWTs are never MCP credentials. Web-hosted LLM
-    # clients (claude.ai / ChatGPT Custom Connectors,
-    # Claude Code's HTTP transport) discover the authorization server via
-    # `/.well-known/oauth-protected-resource` (RFC 9728), register
-    # themselves via DCR (RFC 7591) against Keycloak, and obtain an access
-    # token with the `akb:vault:read` / `akb:vault:write` scopes.
-    #
-    # Requires `keycloak_enabled = true` — AKB is a Resource Server only;
-    # the Authorization Server (DCR / authorize / consent / token /
-    # refresh) is the OIDC IdP. AKB never registers clients or issues
-    # OAuth access tokens itself.
-    #
-    # Disabled (the default) keeps /mcp on PAT-only behaviour
-    # bit-for-bit — stdio clients (Claude Desktop, Codex CLI via
-    # akb-mcp) are unaffected even when this is left off.
-    #
-    # Realm configuration is a precondition this flag does not create:
-    # the IdP needs the vault client scopes, their audience mappers, and
-    # a DCR policy that accepts an MCP client, or registration fails at
-    # the IdP with a 403 before any AKB code runs. Apply it with
-    # scripts/keycloak/setup-akb-mcp-oauth.py; /health reports the part
-    # of it AKB can observe (app/services/mcp_oauth_preconditions.py).
-    #
-    # See docs/mcp-clients/web-connectors.md for what to configure (it is
-    # the operational authority) and docs/designs/mcp-oauth-dcr/00-overview.md
-    # for why the design is shaped this way.
+    pat_enabled: bool = True
+
+    # OAuth for MCP and file/image controls, independent of browser auth.
     mcp_oauth_enabled: bool = False
-    # Audience claim the access token must carry to be usable at /mcp.
-    # Defaults to `<public_base_url>/mcp`; override only if you front the
-    # MCP endpoint at a separate hostname.
-    mcp_oauth_audience: str = ""
+    # Manually provisioned direct MCP clients. DCR clients prove admission
+    # through an authorization-server-issued claim instead.
+    mcp_oauth_client_ids: list[str] = Field(default_factory=list)
 
     # Server
     host: str = "0.0.0.0"
@@ -1373,12 +1395,46 @@ class Settings(BaseModel):
     # table) is always the source of truth; when redis_url is set the
     # events_publisher worker drains the outbox to a Redis Stream so
     # external consumers can subscribe. Empty redis_url disables the
-    # publisher entirely (no worker started, events still accumulate
-    # in PG and are sweepable).
+    # publisher entirely (no worker started; events are still written to
+    # PG, and the sweeper still deletes them after event_retention_days).
     redis_url: str = ""  # e.g. redis://redis:6379/0
     redis_password: str = ""
     redis_event_stream: str = "akb:events"
     redis_stream_maxlen: int = 100_000  # XADD MAXLEN ~ ceiling
+    # Days the `events` outbox keeps an event before the sweeper, which runs
+    # with or without Redis, deletes it. With redis_url set the period starts
+    # when the publisher records the event as published (redis_published_at:
+    # written to the stream, or marked published without it, as the
+    # gardener's bookkeeping events are), and an event not recorded as
+    # published is kept: the window lets an operator debug delivery against
+    # the outbox after the fact. Without redis_url the period starts when the
+    # event occurred. The event tail refuses a cursor that missed a deleted
+    # event with 410 `event_gap`, so a tail client away for longer than this
+    # may get one and should then reconcile.
+    event_retention_days: int = Field(default=7, ge=1, le=3650)
+
+    # Vault Change Event Tail (`GET /api/v1/events/{vault}`). A waiting stream
+    # holds no database connection. To read its next batch, and to check its
+    # reader's access on that same connection, it borrows one from the pool
+    # within the tail's own budget below. Each of these keys has an
+    # environment override, listed in the module docstring.
+    #
+    # The most SSE streams one serving process keeps open at once. Past it a
+    # new stream gets 503 `event_tail_capacity` with Retry-After.
+    event_tail_max_streams: int = Field(default=256, ge=1)
+    # The most of those streams one account may hold open in one process, so
+    # that one client cannot take most of the cap. Past it the account's next
+    # stream gets 429 `event_tail_user_quota` with Retry-After. The status is
+    # a 4xx on purpose: the SDK's change channel retries a 5xx but stops on a
+    # 4xx, so a client over its quota stops opening streams.
+    event_tail_max_streams_per_user: int = Field(default=48, ge=1)
+    # The most pooled connections event tail work holds at once in one
+    # process, however many streams are open and however many events arrive:
+    # the open preflight, batch reads and access checks wait for a slot as
+    # coroutines, holding nothing. Keep it well under pg_pool_max_size (30)
+    # less write_lane_concurrency (8), so other requests and the readiness
+    # probe always find a connection.
+    event_tail_db_concurrency: int = Field(default=6, ge=1)
 
     # Audit log — its own nested section so the surface can grow without
     # littering the flat top level. See AuditSettings above.
@@ -1387,6 +1443,7 @@ class Settings(BaseModel):
     # MCP tool-usage analytics — separate sink, separate flag. See
     # ToolUsageSettings above for why it is not folded into `audit`.
     tool_usage: ToolUsageSettings = Field(default_factory=ToolUsageSettings)
+    mcp_monitoring: McpMonitoringSettings = Field(default_factory=McpMonitoringSettings)
 
     # Vault-skill auto-injection into MCP tool responses. See
     # VaultSkillSettings above; the state lives in `services/vault_skill_service`.
@@ -1506,6 +1563,33 @@ class Settings(BaseModel):
                 "keycloak_service_admin_client_id must not name the product-admin browser "
                 "client; that client is an authentication proof for a person"
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_mcp_oauth(self) -> "Settings":
+        if not self.mcp_oauth_enabled:
+            return self
+        excluded_clients = self.keycloak_human_client_ids | {
+            self.keycloak_admin_client_id.strip(), self.keycloak_service_admin_client_id.strip(),
+        }
+        if any(
+            not client_id or client_id != client_id.strip() or client_id in excluded_clients
+            for client_id in self.mcp_oauth_client_ids
+        ):
+            raise ValueError("mcp_oauth_client_ids must name distinct MCP clients without surrounding whitespace")
+        if self.public_base_url:
+            base = self.public_base_url.rstrip("/")
+            try:
+                url = AnyHttpUrl(base)
+            except ValueError as error:
+                raise ValueError("MCP OAuth requires a canonical public_base_url") from error
+            if (
+                url.username is not None or url.password is not None
+                or url.query is not None or url.fragment is not None
+                or str(url).rstrip("/") != base
+                or (url.scheme != "https" and url.host not in {"localhost", "127.0.0.1", "[::1]"})
+            ):
+                raise ValueError("MCP OAuth requires a canonical HTTPS public_base_url or loopback HTTP")
         return self
 
     @model_validator(mode="after")
@@ -1665,17 +1749,19 @@ class Settings(BaseModel):
         return f"{self.public_base_url.rstrip('/')}/api"
 
     @property
+    def mcp_endpoint_url(self) -> str:
+        return f"{self.public_base_url.rstrip('/')}/mcp/"
+
+    @property
     def mcp_oauth_audience_effective(self) -> str:
-        """Resolved audience claim required on Keycloak access tokens
-        presented at /mcp. Empty string when MCP-OAuth is off."""
         if not self.mcp_oauth_enabled:
             return ""
-        if self.mcp_oauth_audience:
-            return self.mcp_oauth_audience
-        # Default: <public_base_url>/mcp. public_base_url is required at
-        # startup (lifecycle validates it), so by the time this property
-        # is read in a request path it will be non-empty.
-        return f"{self.public_base_url.rstrip('/')}/mcp"
+        return self.mcp_endpoint_url.removesuffix("/")
+
+    @property
+    def mcp_oauth_metadata_url(self) -> str:
+        resource = urlsplit(self.mcp_oauth_audience_effective)
+        return f"{resource.scheme}://{resource.netloc}/.well-known/oauth-protected-resource{resource.path}"
 
     @property
     def database_url(self) -> str:
