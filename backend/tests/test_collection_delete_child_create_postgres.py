@@ -39,6 +39,8 @@ from tests.test_events_commit_order_postgres import (
     _make_vault,
 )
 
+pytestmark = pytest.mark.live_services
+
 _TIMEOUT = _EVENT_LOCK_WAIT_SECONDS * 4
 
 
