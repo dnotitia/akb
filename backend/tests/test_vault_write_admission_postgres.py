@@ -56,6 +56,8 @@ from tests.test_events_commit_order_postgres import (
 )
 from tests.test_vault_write_admission_paths_postgres import _AnyRoleSync, _Context, _vault_full
 
+pytestmark = pytest.mark.live_services
+
 # The application pool of the storm test, and the writers sent at one Vault.
 _POOL_SIZE = 8
 _WRITERS = 24
