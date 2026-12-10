@@ -123,6 +123,114 @@ specifically; the proxy has its own log in
   --single-transaction`; `docs/operations/change-events.md` lists the checks
   to run afterwards.
 
+- The events sweeper removes the retention marks of Vaults that no longer
+  exist. An ordinary Vault delete leaves the Vault's events behind, and
+  sweeping them later wrote a mark for the deleted Vault, which then stayed
+  for good: inert, as Vault ids are never reused, but one row for every such
+  Vault. Once a pass has nothing left to delete, the sweeper deletes the
+  marks of Vaults that are gone when its statement's snapshot holds no event
+  of theirs; a mark whose Vault id still has an event there stays. An event of
+  such a Vault id inserted after that snapshot can make a later delete write
+  the mark again, for a later pass to remove. The delete locks the marks in
+  Vault id order with SKIP LOCKED, so it waits for no other writer of marks.
+
+- Without `redis_url`, `GET /health` no longer counts the `events` outbox's
+  events as waiting to be published. Nothing publishes them, yet each was
+  reported as pending, and the top-level `status` stayed `reconciling` for as
+  long as any event existed. The `events` section now reports `publishing:
+  "off"` with its counters at 0, and does not read the outbox; with Redis it
+  reports `publishing: "on"` and the counters as before.
+
+- An open `GET /api/v1/events/{vault}` tail no longer skips events deleted
+  after it opened. It read on by cursor and checked the Vault's retention
+  watermark only when it opened, so a tail behind a deletion, as of events
+  the retention sweep removed while the tail caught up, sent the next event
+  and a cursor past the gap, and its reconnect was not refused. Each batch
+  read now reads the watermark in the same statement; when it is above the
+  tail's position, the tail ends with no further frame, and the reconnect
+  from the last cursor it received is refused with 410 `event_gap`.
+
+- Without `redis_url`, the `events` outbox no longer grows without bound. Its
+  sweep ran inside the Redis publisher, which starts only with Redis; it now
+  has a worker of its own that every worker process runs either way. An event
+  is kept for `event_retention_days` (new, default 7). With Redis the period
+  starts when the publisher records the event as published, as before: when
+  it writes it to the stream, or marks gardener bookkeeping published
+  without writing it. An event not recorded as published is kept. Without
+  Redis the period starts when the event occurred. Either way the sweeper
+  reads events from the oldest id, at most 1,000 per statement and
+  transaction, deletes those of the ids it read that are past retention, and
+  locks them with SKIP LOCKED first: the Redis sweep no longer deletes every
+  published event past the period in one statement, which could wait for,
+  and deadlock with, an operator's delete of the same events, and a sweep
+  waits for no event row another statement holds. A transaction that deletes
+  events in more than one statement can still deadlock with a sweep, as with
+  any other delete. Ids drawn before migration 133 may be out of order, which
+  can only delay the deletion of such events, never make one early; workers
+  that disagree about `redis_url` each apply their own rule, so set it alike
+  on every worker. Every deletion raises the Vault's retention watermark
+  through the `events` delete trigger, so a tail cursor that missed a deleted
+  event is refused with 410 `event_gap`. On an installation that ran without
+  Redis, the first pass deletes the backlog it can reach, in those batches; an
+  event another statement holds, or one behind an event that is not yet old,
+  waits for a later pass.
+
+- Open `GET /api/v1/events/{vault}` SSE tails no longer hold request-pool
+  connections. Each server process wakes them from one dedicated PostgreSQL
+  `LISTEN` connection. A tail borrows one pooled connection to read a batch
+  and, when the batch has rows, checks access on that same connection; it no
+  longer runs an access query for every event it sends. All tail database work
+  in a process shares at most `event_tail_db_concurrency` connections (default
+  6, overridden by `AKB_EVENT_TAIL_DB_CONCURRENCY`), and a connection counts
+  against it until it is back in the pool, even when its stream was cancelled;
+  one that takes more than five seconds to go back is closed instead.
+  Opening a tail checks access within the same budget, after admission is
+  decided, so many open tails, a burst of events or a burst of reconnects can
+  no longer exhaust the pool and fail readiness; a caller without access still
+  gets 403 or 404 before any capacity error. An access check that took longer
+  than a second is repeated before the next event, with heartbeats in the
+  meantime. A tail whose checks keep taking that long, or keep failing on a
+  transient database fault, ends after three in a row, the first check of a
+  batch included, with no further frame. Every tail now starts with a
+  checkpoint at its starting position, part of the response to the authorized
+  open: built on the access check that opened it and sent before anything
+  else, so a client that brought no cursor still has one to resume from. When
+  access cannot be confirmed in time to build it, the open fails with a
+  retryable 503 `event_tail_unavailable`; once the response has started, the
+  checkpoint is always sent, and access is enforced from the first event on.
+  Heartbeats also keep their interval while a batch is read, and each
+  heartbeat sent during an empty read is followed by an access check before
+  the tail waits again. A cursor is refused with 410 `event_gap` only when an
+  event it never received was deleted: migration 133 adds a trigger that
+  records the highest deleted event id per Vault in every statement that
+  deletes, whichever release issues it. It asks for its lock on `events` with
+  a 500 ms timeout and backs off between attempts, so a long transaction that
+  wrote an event does not hold up other event writes during the upgrade; it
+  takes the lock on `vaults` its other trigger needs only when it is free; and
+  it reads no events under that lock: migration 134 sets the starting marks
+  afterwards, without it. Recording a deletion reads and locks no Vault, so
+  it never waits for a Vault's delete or cleanup; a Vault's delete removes its
+  mark. A cursor taken before a Vault's first event, which other Vaults'
+  events usually leave far below it, is no longer refused.
+  A process serves at most `event_tail_max_streams` tails (default 256,
+  `AKB_EVENT_TAIL_MAX_STREAMS`); past that a new tail gets 503
+  `event_tail_capacity` with `Retry-After`. One account may hold at most
+  `event_tail_max_streams_per_user` of them (default 48,
+  `AKB_EVENT_TAIL_MAX_STREAMS_PER_USER`); past that its next tail gets 429
+  `event_tail_user_quota`, on which the SDK's change channel stops instead of
+  retrying. `GET /health` reports the tail counters under `event_tail`.
+  Migration 131 makes the `events` trigger's notification name the event's
+  Vault, so an event wakes only that Vault's tails instead of every open tail.
+  Startup logs a warning when the pool leaves fewer than four connections
+  beside the tail budget and `write_lane_concurrency`. The formats of frames,
+  cursors and heartbeats are unchanged; only the start checkpoint is new.
+
+- Security dependency updates: `pillow==13.0.0`, `pyjwt==2.15.1`,
+  `gitpython==3.2.1`, `mcp[cli]==2.2.0` / `mcp-types==2.2.0`. Bearer routing
+  by audience now reads the token payload directly, so a token with a
+  malformed signature is still refused by the verifier its audience names
+  instead of falling through to the REST verifier.
+
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain
   their existing receipts and policy errors. A pending call observes a grant
@@ -176,6 +284,142 @@ specifically; the proxy has its own log in
   body replacements and existing revision/hash preconditions retain their
   semantics. Local file input remains proxy-only.
 
+- Cross-origin responses now expose `Retry-After` and `Date` through
+  `Access-Control-Expose-Headers`, so a browser script on another origin can
+  read when a refusal asks it to retry. The SDK's change channel waits at
+  least that long and measures an HTTP-date from `Date`. Allowed origins,
+  methods and headers are unchanged.
+
+### Relations carry a strength: `edge_type` is strong or weak
+
+- How strongly two resources are connected is now its own attribute, separate
+  from the relation name (`related_to`, `derived_from`, … say what a link means
+  and are too ambiguous to imply strength) and from `kind` (`implicit` = derived
+  from a document's frontmatter or body, `explicit` = made with `akb_link`). A
+  new explicit relation is `strong` by default; `akb_link` and `POST /relations`
+  take an optional `edge_type` of `strong` or `weak`, and any other value is
+  rejected with `invalid_argument` (REST: 422). An implicit edge is always
+  `weak`; that value is computed when the edge is served and never stored.
+- `akb_relations`, `akb_graph`, `akb_provenance` and the REST `/relations`,
+  `/graph`, `/graph/overview` and `/provenance` routes return `edge_type` on every
+  edge, next to `kind`, and the link result echoes the value it stored. The
+  OpenAPI contract and the `@akb/client` types declare it, and the SDK's
+  `graph.link` forwards it. The server always sends it; the `@akb/client` types
+  mark it optional on the edges, relation rows and link result they read,
+  because the SDK hands back a response unchanged and a server that predates
+  this change omits it.
+- No migration and no backfill. An explicit edge keeps the value in
+  `edges.metadata->>'edge_type'`; a row without the key, which is every
+  `akb_link` edge made before this change, reads as `strong`.
+- Linking an edge that already exists updates it in place. A re-link that names
+  an `edge_type` sets it, up or down. One that names none (the field left out, or
+  `null`) says nothing about strength and leaves the stored value as it is, so a
+  REST client that predates the field, an older MCP proxy, or a caller that only
+  updates `metadata` cannot promote a weak edge by omission; a new edge that
+  names none is `strong`. The link result reports the strength now stored, not
+  the one asked for. For the same reason the REST `LinkRequest` and the
+  `akb_link` tool schema advertise no default for `edge_type` and describe the
+  omission instead: a client that fills schema defaults into a call would
+  otherwise send `strong` every time. `edge_type` is nullable in the OpenAPI
+  `LinkRequest` and the `@akb/client` type, and a REST `null`, which was a 422
+  before, now means "not specified", as it always did for `akb_link`. Linking
+  over an implicit edge makes a new explicit edge, which is `strong` unless
+  named. The stored metadata object is now merged with the one sent, the new
+  keys winning, instead of being replaced; this is what keeps a REST caller's
+  `metadata` when only the strength changes. The reserved `edge_type` key in a
+  request's `metadata` is ignored in favour of the `edge_type` argument.
+- Rolling back to an earlier backend leaves the stored key unused, and that
+  backend replaces an edge's whole metadata object when it re-links the edge.
+  A weak edge re-linked there loses its key and reads as strong again once this
+  version returns.
+
+### Graph nodes and relation rows carry title, type, tags, path and time
+
+- A node of `/graph` (neighbourhood and vault overview), `/graph/overview` and
+  `akb_graph`, a row of `/relations` and `akb_relations`, and a hub in
+  `/graph/health` now carry more than a `name`: a document adds `title`,
+  `doc_type` (`note` when none is stated), `tags` and `path`, and a table or file
+  adds `title` (the same as its `name`). They come from the lookup that already
+  names the node (the current Native Head metadata, or the legacy catalog when
+  that is the authority; see the Native graph entry under Fixed), in the same
+  batched statement per resource type, so a 200-node neighbourhood is still not
+  200 lookups. All of them are optional additions to the OpenAPI contract, the
+  `@akb/client` types and the bundled web app's types; no existing field changes.
+  The overview's orphan nodes carry the same fields; `/graph/health`'s orphan
+  sample is unchanged.
+- A node and a relation row also carry `updated_at`, when their resource last
+  changed, so a client can offer a "changed in the last 1 / 7 / 30 days" view
+  without asking per node. It is ISO 8601 in UTC to the second
+  (`2026-10-20T13:08:25Z`, truncated, never rounded up), an optional addition to
+  the OpenAPI contract, the `@akb/client` types and the bundled web app's types,
+  and left out (never `null`) when the store has no time for the resource: the
+  far end of a dangling edge, a resource the vault does not hold. It rides in the
+  statements that already name the nodes, so it costs no statement, and the
+  server filters nothing by it. Whose time it is depends on the resource:
+  - a document on a native installation: the moment its head revision was
+    published by a create, edit, restore or move (`native_resources.updated_at`),
+    which is the value the native document API reports as `updated_at`. The row a
+    document kept at cutover and any `updated_at` its body states do not date it;
+  - a document on a legacy installation: `documents.updated_at` (create, update,
+    edit and move);
+  - a table: `vault_tables.updated_at`, set at creation and by every schema change
+    (columns, unique keys, indexes). Writing rows does not move it, so a table whose
+    rows change every day can read as old;
+  - a file: `vault_files.updated_at` (upload confirmation, replaced bytes, size or
+    integrity-metadata updates).
+- The overview's orphan nodes carry it too, from the rows that enumerate them.
+  `/graph/health`'s orphan sample is unchanged.
+
+### The graph neighbourhood can follow one strength
+
+- `GET /graph?uri=…` and `akb_graph(uri=…)` take an optional `edge_type` of
+  `strong` or `weak`. The walk then follows, and returns, only edges of that
+  strength, in whichever directions it follows (both, unless `direction` below
+  says otherwise): a neighbour reachable only through an edge of the other
+  strength is not visited, so the `limit` node cap is spent on the neighbours
+  that were asked for rather than on edges that would be filtered away.
+  Omitted, the walk is exactly what it was. Strength is the one `edge_type`
+  already served on every edge (an implicit edge is always weak; an explicit
+  edge is strong unless stored as weak, including every edge made before the
+  attribute existed).
+- The vault overview is not strength-aware and is unchanged. Pairing `edge_type`
+  with a `vault` and no `uri` is refused (`invalid_argument`, REST 400) rather
+  than answered with every edge. An `edge_type` outside `strong` / `weak` is
+  rejected (REST 422).
+- The neighbourhood response now carries `truncated`, true when the `limit`
+  cap cut the walk short (more nodes qualified within `hops` than were
+  returned), like the overview's. Reaching `hops`, or a result that fits `limit`
+  exactly, is not a cut.
+- No migration. The `@akb/client` `graph.neighbors` option is `edgeType`. A
+  server without this change ignores the parameter, and its response has no
+  `truncated`.
+- The same two routes also take an optional `direction`: `both` (the default, and
+  exactly the walk described above) or `outward`. An `outward` walk takes, from
+  each node it reaches, that node's outgoing edges plus what was derived from it
+  and what depends on it: its incoming `derived_from` edges (such as a postmortem
+  derived from an incident) and its incoming `depends_on` edges (the services that
+  depend on a failed service are affected by it, and so, a level per hop, are the
+  ones that depend on those: the blast radius an incident review needs two or
+  three hops out). No other incoming edge is taken. It therefore ends at shared
+  context instead of fanning out through a hub: from an incident it reaches the
+  cluster, node, service and owner it names, the postmortems derived from it and
+  whatever depends on any of them, not every other incident that merely points at
+  the same cluster (`related_to`, `references`, `links_to`, …), which with
+  `edge_type=strong` and `both` filled the 200-node cap. A node many others
+  depend on is still walked through, since those dependents are what the relation
+  is followed for; `limit` and `truncated` apply to them as to any node.
+  `direction` composes with `edge_type`, each narrowing what the other leaves.
+  The edges returned are the ones the walk followed, so an edge between two
+  returned nodes that the walk did not follow is not in the result. `truncated`
+  means what it meant: a node the walk would have taken did not fit.
+- `direction=outward` without `uri` is refused the way `edge_type` is
+  (`invalid_argument`, REST 400), because the vault overview has no direction to
+  restrict; `both` is what the overview does anyway and is accepted there. A value
+  outside `both` / `outward` is rejected (REST 422). The `@akb/client`
+  `graph.neighbors` option is `direction`; a server without this change ignores
+  the parameter and walks both ways. This `direction` is not the one `akb_relations`
+  and `GET /relations` take, whose values are `incoming` / `outgoing` / `both`.
+
 ### Breaking: retired authentication inputs
 
 - Remove configuration inputs that `auth_mode` and server-custodied SSO
@@ -211,6 +455,66 @@ specifically; the proxy has its own log in
 - Bound readiness DB initialization and ping together, preserve the successful
   30-second readiness cache and soft vector-store check, and omit connection
   details from public probe errors. See `docs/operations/database-recovery.md`.
+- A briefly saturated request pool no longer makes every replica fail
+  `/readyz` at once. The readiness ping runs on a dedicated connection
+  (`application_name` `akb-readiness-probe`) instead of borrowing from the
+  pool, so a pool that clients have fully checked out no longer times the
+  probe out while the database is fine. Each API process holds one more
+  PostgreSQL connection. A saturated pool (every connection open and checked
+  out) whose connections keep changing hands stays ready. Readiness fails only
+  when the pool has stayed saturated for `readyz_pool_saturation_grace_secs`
+  (default 30) with no acquire completing in that time; the pool counts
+  completed acquires in its `setup` hook, leaving out readiness's own. A value
+  of 0 fails readiness at the first saturated probe and is not recommended.
+  `detail.pool` adds `idle`,
+  `saturated_for_secs` and `last_acquire_age_secs` and keeps `free`; it is
+  reported whenever the probe obtained the pool, including when the database
+  check fails. The acquire count stays internal. While the pool
+  is saturated, a ready result is shared only for one second and the soft
+  vector check is
+  skipped as `skipped:pool_saturated`. See
+  `docs/operations/database-recovery.md`.
+- Every `/readyz` result, ready or not, now answers all callers for one
+  second, and callers that arrive while an evaluation runs wait for it and
+  reuse its result. The endpoint needs no authentication, and failures,
+  saturated pools and pool-vouched results are not cached beyond that, so any
+  number of callers now causes about one database evaluation per second per
+  process. A plain success is still cached for 30 seconds.
+- The soft vector-store check in `/readyz` runs as a task that the probe waits
+  on for at most 5 seconds. A check that has not finished by then is reported
+  as `degraded:timeout` and cancelled without waiting for its cleanup; asyncpg
+  can wait without limit for the answer to a cancel request, which used to
+  hold the readiness lock and every caller behind it past kubelet's 8-second
+  timeout. At most one check is outstanding. The check no longer takes a
+  request-pool connection, which readiness would then count against the
+  pool: pgvector on the main database is checked on the probe's dedicated
+  connection, which a failed check discards as a failed ping does. pgvector's
+  health check also terminates a borrowed connection whose query fails or is
+  cut off, instead of holding its pool slot, and bounds the return of one
+  whose query answered. A check given up on during that return stays
+  outstanding until the return ends, so the next probe does not start a
+  second one.
+- When the request pool shows nothing that proves it could serve a request (no
+  idle connection, room to open one, and no acquire within the grace),
+  readiness takes one connection through it within the probe's remaining
+  budget and runs `SELECT 1`. A pool that cannot open that connection reports
+  `db: error:pool_unavailable` or `db: error:pool_timeout` and is not ready,
+  even while the probe's own connection still answers. An acquire that a
+  request or background work completes after the probe decided to check the
+  pool proves the pool and ends the wait, also when the server refuses the
+  probe's extra connection at the same moment. A connection the probe already
+  holds by then goes back to the pool in the background, bounded to 2 seconds
+  of its own; the verdict does not wait for that return, and until it ends
+  the connection does not count toward saturation.
+- When the server refuses the readiness probe's connection at
+  `max_connections`, readiness asks the pool instead. With an idle connection
+  it runs `SELECT 1` on that connection within the probe's remaining budget
+  and reports `db: ok:pool_idle`; the connection is given back within the same
+  budget or terminated. A request that takes the idle connection first proves
+  the pool instead, as `db: ok:pool_progress`. With none, it reports
+  `db: ok:pool_progress` if an acquire has completed within the grace. Neither
+  result is cached beyond one second. A failed ping on the idle connection, a
+  pool with neither, and every other connection error still fail readiness.
 
 ### Search
 

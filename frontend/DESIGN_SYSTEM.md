@@ -58,10 +58,10 @@ Loading retains the same window geometry. Existing account-proof ownership,
 unfinished-work guards, explicit saves, token receipts and destructive-action
 confirmations remain authoritative.
 
-Within Agent connections and token replacement, AI-tool and access-method
+Within Agent connections and token replacement, AI-tool, connection transport, and authentication
 choices use content-sized 32px pills with the same soft selected state as Vault
-Settings shortcuts. They wrap instead of filling equal-width columns; touch
-targets remain 44px. These remain native radio groups because they select form
+Settings shortcuts. Pairs can wrap their labels inside each pill in narrow
+frames. Touch targets remain 44px. These remain native radio groups because they select form
 values. Switching choices preserves the current credential draft and receipt.
 
 AI connections uses three explicit stages: Choose a tool → Add AKB → Check in
@@ -69,8 +69,9 @@ that tool. Only the selected stage is visible; inactive stages and an opened
 credential form stay mounted, hidden and inert so drafts and one-time secrets
 survive navigation. The step bar describes navigation, not completion, and
 scrolling never changes it. Navigation moves focus to the selected heading.
-Tool selection precedes the sign-in/key choice. Key creation and existing-key
-entry are separate choices within the key method. Each client guide states
+Tool selection comes first. Add AKB presents separate native radio groups for
+connection transport and authentication. Key creation and existing-key entry
+are separate choices within the key method. Each client guide states
 where to act, what to do, and where the result appears. Unsupported presets
 never imply that the client itself lacks a protocol capability.
 
@@ -1038,11 +1039,9 @@ an `sr-only` summary, never the only signal.
   prepare access, configure, then try a read-only request. Never hide the final
   phase until token creation or offer a placeholder secret as usable config.
   Quickstart and Settings share the same numbered, hairline-separated flow.
-  One tool choice leads into one access-method choice (supported browser sign-in,
-  new token, or saved token), rather than nested tool/auth/token selects.
-  Tool choices use an underline strip; access methods use a bordered segmented
-  choice with a check on the selection. Both retain labelled native radio groups,
-  a single selected tab stop, arrow-key selection and visible focus in both themes.
+  After tool selection, Add AKB presents transport and authentication in separate
+  labelled native radio groups. The groups use compact pills, arrow-key selection
+  and visible focus in both themes.
   Expiration and write restrictions remain under Advanced options, with the
   reviewed permissions summary always visible before issuance. Keep the form
   mounted across method changes; a hidden draft or uncertain result is not reset.
@@ -1362,8 +1361,46 @@ an `sr-only` summary, never the only signal.
   still operable. These are independent pressed-state filter buttons,
   not tabs; hidden kinds retain their counts and remain recoverable. Counts
   describe the loaded map, not an assumed complete Vault inventory. A
-  focused-neighborhood breadcrumb and hop control appear only when
-  relevant. Keep gesture instructions in Help, not another persistent title row.
+  focused-neighborhood breadcrumb and a labelled "Hop" dropdown (1 to 5) appear
+  around a focus; a labelled "Period" dropdown (All time, 1 day, 7 days, 30
+  days) sits beside it and in the whole-Vault strip, keeping only resources
+  whose `updated_at` falls in the window (the focus, the selection, revealed
+  resources and resources without a reported time always stay), applied
+  before the walk so it never passes through a hidden resource. Around a focus the canvas colours each resource by its hop distance —
+  focus `cat-5`, then `cat-1`, `cat-2`, `cat-3`, `hop-4`, `hop-5` for 1 to 5 hops, a
+  lightness-ramped run of the categorical scale — and shape alone carries the
+  kind; a compact hop legend beside the control names each colour, and the
+  kind legend's markers turn neutral so they do not claim a colour the map is
+  not using. Around a focus, "Strong links only" is on by default: the map
+  follows explicit relations outward from the focus (and back along
+  `derived_from` and `depends_on`: what was derived from a resource and what
+  depends on it, i.e. the services an incident's service affects), so shared context such as a cluster ends the
+  walk instead of pulling in every other resource that shares it. A "Direction" toggle (Outgoing, the default;
+  Incoming; All) switches the walk: Incoming loads the incoming connections (every strong link that points at a
+  reached resource, such as the incidents that name a service) and follows them back to the chosen hop, All does
+  both; the extra load runs beside the drawn map; the focus's
+  own body links, and those of every strongly reached resource short of the
+  chosen depth (one step further out), are weak neighbours that are never
+  followed. "Strong links only" is the one strength control: on, no weak line
+  and no resource joined by weak links alone is drawn, including resources
+  brought in by "Load connections"; off, the weak neighbours show, faded. Around a focus the map
+  is concentric: the focus at the centre and each strongly reached resource on
+  its hop's ring (weak neighbours just outside the deepest ring); only the
+  walk's backbone (the edge that first reached each resource) pulls in the
+  layout and draws at full weight, other strong edges among the kept resources
+  stay faint until a resource is selected. A note says where the strong walk
+  ends. Labels are titles (the file name without path or extension when the
+  server has no title) cut to 15 characters on one line (the inspector and
+  tooltip carry the full title), prefixed by a muted category (document type,
+  else collection) when the map holds more than one;
+  around a focus they sit on the far side of their dot from the focus and are
+  prioritised by distance. A Vault without explicit relations around the focus shows all
+  connections with a one-line notice. The whole-Vault map carries a visible note when it leaves anything out (resources
+  past its best-connected set, hidden body links), pointing to Focus for the full connections. It also defaults to
+  strong links only (body links drawn only when it is turned off) and colours
+  resources by collection: the four largest collections take `cat-1`..`cat-4`,
+  the rest share `cat-6`, named in a compact legend; shape still carries the
+  kind. A fit keeps the map below the floating tools. Keep gesture instructions in Help, not another persistent title row.
   Measure the dock's actual height after wrapping: List's scroll viewport,
   inspector, relationship details, and notices must begin below it. Focusable
   canvas labels must also stay clear. Empty space around floating controls
@@ -1371,10 +1408,11 @@ an `sr-only` summary, never the only signal.
   Honest loaded-resource/relationship counts live at the canvas foot.
   Relation kinds, hidden resources, and orphan decluttering live
   behind Filters rather than in a permanent left rail; resource types are also
-  available there. Hop depth appears only
-  after a resource becomes the focus. The graph canvas owns the remaining
-  workspace: a true Three.js/WebGL perspective scene, with compact bottom
-  orbit/zoom/fit/pan tools. Use Obsidian-inspired unlit, camera-facing dots and
+  available there. The graph canvas owns the remaining
+  workspace: a Three.js/WebGL scene shown as a flat map by default (every
+  resource on one plane, seen from straight above, no rotation) with a 2D / 3D
+  choice in the bottom tools that the browser remembers; 3D is the
+  perspective volume with compact orbit buttons. Zoom/fit/pan tools serve both. Use Obsidian-inspired unlit, camera-facing dots and
   plain projected text, never glossy spheres, cubes, boxed labels or lighting.
   Dot radius stays bounded in screen pixels, including single-resource fit and
   zoom; loaded connections modestly increase size. Small flat circles identify
@@ -1383,18 +1421,24 @@ an `sr-only` summary, never the only signal.
   tooltips and the inspector retain explicit kind text. A separate teal ring
   marks selection without erasing the resource's kind color or shape. Neutral
   curved lines preserve parallel relationships;
-  dashed lines mean body links, not a different relation type. Selection accents
+  dashed lines mean weak connections (body links, or a relation made weak via `edge_type`), not a different relation type; strength comes from the server's `edge_type` (explicit relations strong by default) and is never inferred from the relation label. Where a strong connection joins two resources, a weak one between the same two is not drawn and the inspector lists the pair once. Selection accents
   only the resource and its immediate connections. All initial scenes use
-  off-thread three-dimensional force layout, never row/column packing or a
-  tilted 2D plane. Projected labels face the reader and avoid overlap; zoom,
+  off-thread force layout in the chosen dimension (two for the flat map, three
+  for 3D), never row/column packing or a tilted plane; switching dimension
+  lays the map out afresh. Projected labels face the reader and avoid overlap; zoom,
   selection or List reveals dense titles. Selection, theme and filtering do
   not restart layout; incremental expansion fixes existing coordinates.
-  Left-drag orbits, right-drag pans, scroll/pinch zooms. There is no automatic
-  camera motion; buttons and canvas keyboard shortcuts provide alternatives.
-  Pinning is explicit. WebGL2 initialization/context failure offers List instead
+  On the flat map, dragging the background pans and arrow keys pan; in 3D,
+  left-drag orbits and right-drag pans. Scroll/pinch zooms in both. Dragging a
+  resource moves that resource (on its camera-facing plane, z = 0 on the flat
+  map) with its lines attached and never selects it; it keeps that place
+  through later layouts until Rearrange. There is no automatic camera motion;
+  buttons and canvas keyboard shortcuts provide alternatives. Pinning is
+  explicit. WebGL2 initialization/context failure offers List instead
   of silently substituting another renderer. Selecting a node opens a 22rem overlay inspector and never
-  narrows the canvas. The inspector prioritizes title/location, Preview / Open
-  in vault, Explore connections and Load connections; summary and secondary
+  narrows the canvas. The inspector prioritizes the title (a link that opens the resource in the vault)
+  and location, Focus (the primary action: make it the centre of the map),
+  Preview and Load connections; Outgoing and Incoming connections start folded; summary and secondary
   copy/pin/hide tools remain subordinate. Whole-Vault search changes to a focused neighborhood while click
   selection remains highlight-only. A first-class List view is the keyboard and
   assistive-technology source of truth, progressively revealing at most 50 rows
@@ -1737,7 +1781,25 @@ an `sr-only` summary, never the only signal.
   single flat data surface fills the remaining height and owns both horizontal
   and vertical scrolling; its header and row-index column remain sticky, while
   cell values use sans/tabular typography unless the value itself is structured
-  data. Responsive layouts preserve the grid via a focusable horizontal-scroll
+  data. Cell values never hide content behind hover alone, and reading one never
+  covers the grid: the cells share one roving tab stop, arrow keys and Home/End
+  (with Ctrl, the first or last row) move it, and Enter or Space expands the
+  focused cell in place; a press expands a cell whose value is partly hidden.
+  The cell then shows the full value (indented JSON, or text with its line
+  breaks), selectable, with Copy value and Collapse, and scrolls inside itself
+  past about half the viewport; the row grows and the column keeps its width.
+  Several cells may stay expanded; Collapse or Escape returns focus to the
+  cell. A press on a fully visible value leaves it selectable text. The
+  records bar's Wrap text toggle, remembered per browser,
+  switches cells from one truncated line to at most six wrapped, top-aligned
+  lines; wrapping alone never widens a column. Every data column's right border
+  is a resize handle along its whole height, header and body alike: hovering
+  shows a teal guide line, dragging moves the guide and applies the width on
+  release (80–960px), and a double-click restores the automatic width. Widths
+  are remembered per table and browser, and each header border is a focusable
+  separator that arrow keys resize (Enter restores). The row-number and
+  row-action columns keep fixed widths.
+  Responsive layouts preserve the grid via a focusable horizontal-scroll
   region rather than converting records into unrelated cards. Schema opens as a
   right overlay inspector and never reduces data width; it returns focus on
   Close, backdrop click, or Escape. The inspector reads as a compact data

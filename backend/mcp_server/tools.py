@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Literal, NotRequired, TypedDict
 
 from mcp.types import Tool
+from app.mcp_monitoring.usage import Dimension, Latency, MeasuredTool, ZeroRate, measured_tool
 from pydantic import ConfigDict, Field, TypeAdapter, ValidateAs, with_config
 from app.config import settings
 from app.models.document import TitleConflictPolicy
@@ -44,7 +45,12 @@ from app.models.document_preconditions import BODY_UPDATE_CONDITION, CONTENT_HAS
 from app.services import template_registry
 from app.services.vault_creation_capabilities import get_vault_creation_capabilities
 from app.services.grep_replace import DEFAULT_MAX_REPLACEMENTS, MAX_REPLACEMENTS
-from app.services.kg_service import LINK_RELATION_TYPES
+from app.services.kg_service import (
+    DEFAULT_GRAPH_DIRECTION,
+    EDGE_TYPES,
+    GRAPH_DIRECTIONS,
+    LINK_RELATION_TYPES,
+)
 from app.services.search_filters import ArchiveScope, DocumentTimeField, DocumentTimeRange
 
 
@@ -144,9 +150,13 @@ DOCUMENT_IDEMPOTENCY_KEY = {
 # The link/unlink relation vocabulary is defined once in kg_service; the
 # tool schemas below derive from it so the MCP surface and the REST
 # `RelationType` model can never drift. `_REL_LIST` is the human-readable
-# spelling reused across descriptions.
+# spelling reused across descriptions. The edge-strength vocabulary
+# (`akb_link.edge_type`) and the graph walk direction (`akb_graph.direction`)
+# follow the same rule.
 _REL_ENUM = list(LINK_RELATION_TYPES)
 _REL_LIST = ", ".join(LINK_RELATION_TYPES)
+_EDGE_TYPE_ENUM = list(EDGE_TYPES)
+_GRAPH_DIRECTION_ENUM = list(GRAPH_DIRECTIONS)
 
 
 # A column's name is the SQL identifier `akb_sql` uses as written, so a header
@@ -427,7 +437,15 @@ TOOLS = [
             "required": ["uri"],
         },
     ),
-    Tool(
+    measured_tool(
+        Latency("latency", "Browse latency", (
+            Dimension("page_size", "Page size",
+                      lambda args, result: args.get("page_size", 100) if result.get("complete") is not None else None,
+                      {"null": "Legacy"}),
+            Dimension("depth", "Depth", lambda args, _: args.get("depth", 1), {"-1": "All (−1)"}),
+            Dimension("page", "Page position", lambda args, _: bool(args.get("cursor")) or int(args.get("offset") or 0) > 0,
+                      {"false": "First", "true": "Subsequent"}),
+        )),
         name="akb_browse",
         description=(
             "Browse ALL vault content — documents, tables, and files — under a browse "
@@ -530,7 +548,8 @@ TOOLS = [
             # to express in some MCP clients.
         },
     ),
-    Tool(
+    measured_tool(
+        ZeroRate("empty_results", "Empty search results", "returned"),
         name="akb_search",
         description=(
             "Search documents with hybrid retrieval — dense vector (semantic) fused with "
@@ -712,7 +731,7 @@ TOOLS = [
                     "description": "'sections' for body content, 'outline' for heading paths only.",
                 },
                 "section": {"type": "string", "description": "Heading substring in sections mode. In outline mode, use the exact heading path, including Markdown heading markers, to select its subtree."},
-                "pattern": {"type": "string", "description": "Substring grep inside matched section bodies (case-insensitive). Used in `sections` mode."},
+                "pattern": {"type": "string", "description": "Case-insensitive literal in a single section body. Matches can span chunks. Returns the touched source chunks in document order; returned counts chunks. Used in `sections` mode."},
             },
             "required": ["uri"],
         },
@@ -754,7 +773,8 @@ TOOLS = [
         description=(
             "Get relations for any resource (document, table, or file). "
             "Shows same-vault cross-type connections: doc→table, doc→file, table→file, etc. "
-            "Each row identifies whether it is an explicit link or implicit document-derived edge."
+            "Each row identifies whether it is an explicit link or implicit document-derived edge, "
+            "and names the resource at the other end by its title."
         ),
         input_schema={
             "type": "object",
@@ -771,7 +791,11 @@ TOOLS = [
         description=(
             "Get a same-vault knowledge graph — nodes (documents, tables, files) and edges (relations). "
             "Provide `uri` to get a subgraph centered on any resource with BFS traversal. "
-            "Provide `vault` (without uri) to get the full vault graph."
+            "Provide `vault` (without uri) to get the full vault graph. "
+            "Each node is named by its title; documents also carry doc_type, tags and path. "
+            "With `uri`, `edge_type` (strong or weak) walks only edges of that strength, and "
+            "`direction=outward` follows each node's outgoing edges plus incoming `derived_from` "
+            "and `depends_on` edges only."
         ),
         input_schema={
             "type": "object",
@@ -790,6 +814,30 @@ TOOLS = [
                     ),
                 },
                 "limit": {"type": "integer", "default": 50, "minimum": 1, "maximum": 200, "description": "Max nodes"},
+                "edge_type": {
+                    "type": "string",
+                    "enum": _EDGE_TYPE_ENUM,
+                    "description": (
+                        "Only with `uri`: follow and return only edges of this strength "
+                        "(strong or weak), in the directions `direction` allows, so `limit` is "
+                        "spent on matching neighbours. Omit for every edge. Refused together "
+                        "with `vault` and no `uri`."
+                    ),
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": _GRAPH_DIRECTION_ENUM,
+                    "default": DEFAULT_GRAPH_DIRECTION,
+                    "description": (
+                        "Only with `uri`: `both` (default) follows every edge of a reached node; "
+                        "`outward` follows its outgoing edges plus what was derived from it "
+                        "(incoming `derived_from` edges) and what depends on it (incoming "
+                        "`depends_on` edges), so the walk stops at shared context (any other "
+                        "incoming relation, such as `related_to`, `references` or `links_to`) "
+                        "instead of fanning out through hubs. Composes with `edge_type`. "
+                        "`outward` is refused together with `vault` and no `uri`."
+                    ),
+                },
             },
         },
     ),
@@ -799,6 +847,8 @@ TOOLS = [
             "Create a relation between any two resources (documents, tables, files). "
             "Source and target are AKB URIs in the same vault. "
             f"Relation types: {_REL_LIST}. "
+            "Optional `edge_type`: strong or weak; body links are always weak. "
+            "Omit it to keep an existing link's strength (a new link is strong). "
             "Example: link a design doc to its data table, or attach a diagram file to a spec."
         ),
         input_schema={
@@ -810,6 +860,17 @@ TOOLS = [
                     "type": "string",
                     "description": "Relation type",
                     "enum": _REL_ENUM,
+                },
+                # No `default`: a client that fills schema defaults into a call would
+                # turn "name nothing" into "strong" and promote every weak edge it
+                # links again.
+                "edge_type": {
+                    "type": "string",
+                    "description": (
+                        "Connection strength: strong or weak; body links are always weak. "
+                        "Omit it to keep an existing link's strength (a new link is strong)."
+                    ),
+                    "enum": _EDGE_TYPE_ENUM,
                 },
             },
             "required": ["source", "target", "relation"],
@@ -1544,6 +1605,15 @@ TOOLS = [
         },
     ),
 ]
+
+
+_TOOL_NAMES = frozenset(tool.name for tool in TOOLS)
+TOOL_METRICS = {tool.name: tool.metrics for tool in TOOLS if isinstance(tool, MeasuredTool)}
+
+
+def catalog_tool_name(name: object) -> str:
+    """Bound stored and exported tool names to the server catalog."""
+    return name if isinstance(name, str) and name in _TOOL_NAMES else "other"
 
 
 def available_tools() -> list[Tool]:

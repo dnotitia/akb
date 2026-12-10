@@ -24,6 +24,9 @@ from pathlib import Path
 from typing import Any
 from pydantic import ValidationError as ModelValidationError
 
+from app.mcp_monitoring.collector import observe_tool
+from app.mcp_monitoring.errors import capture_error_code, capture_missing_browse_target, capture_required_scope, capture_unknown_argument
+from app.mcp_monitoring.usage import measure_result
 from app.util.git_refs import HEX_COMMIT_RE
 
 # Add backend to path so we can import app modules
@@ -47,7 +50,13 @@ from app.services.document_idempotency import document_actor_options
 from app.services.grep_replace import DEFAULT_MAX_REPLACEMENTS
 from app.services.revision_backend import get_revision_backend
 from app.services.search_service import SearchService
-from app.services.kg_service import get_resource_relations, get_graph, get_provenance, link_resources, unlink_resources
+from app.services.kg_service import (
+    get_graph,
+    get_provenance,
+    get_resource_relations,
+    link_resources,
+    unlink_resources,
+)
 from app.services.uri_service import doc_uri, parse_uri, split_uri
 from app.services.access_service import (
     authorized_vault, authorized_vault_id, check_vault_access, check_vault_scope, grant_access,
@@ -56,6 +65,9 @@ from app.services.access_service import (
     reset_authorized_vault, search_users, transfer_ownership, archive_vault,
 )
 from app.services.auth_service import resolve_mcp_authorization, token_has_scope
+from app.services.tool_resource_policy import (
+    READ_SCOPE, WRITE_SCOPE, operation_may_write, required_oauth_scope,
+)
 from app.util.errors import (
     err,
     exception_envelope,
@@ -156,6 +168,7 @@ async def _find_doc(vault_name: str, doc_ref: str) -> dict | None:
 
 
 server = Server("akb", instructions=INSTRUCTIONS)
+server.middleware.append(observe_tool)
 
 
 class _MCPUser:
@@ -284,99 +297,6 @@ search_service = SearchService()
 
 _HANDLERS: dict[str, Any] = {}
 
-# OAuth scope required to invoke each tool — checked in _dispatch when
-# the caller authenticated via the MCP OAuth Resource Server path (a
-# Keycloak access token with a non-None `oauth_scopes`). PAT and service
-# credentials carry `oauth_scopes is None` and skip this OAuth-layer check.
-#
-# The vocabulary is deliberately coarse — read vs write at the vault
-# level. Finer-grained access (per-vault role, public visibility,
-# collection ACL) stays in PG-RBAC + `vault_access`; surfacing those as
-# OAuth scopes would force users to consent to a list of vaults the
-# realm cannot know about. Two scopes are the right altitude for the
-# consent screen.
-#
-# Categorisation rule of thumb: any tool that mutates a vault, table,
-# document, file, edge, publication, vault membership, or vault
-# settings → `akb:vault:write`. Everything else (read / browse /
-# search / metadata / introspection) → `akb:vault:read`. SQL selects its
-# capability from the authenticated credential.
-_READ_SCOPE = "akb:vault:read"
-_WRITE_SCOPE = "akb:vault:write"
-_TOOL_SCOPES: dict[str, str] = {
-    # --- read ---
-    "akb_help": _READ_SCOPE,
-    "akb_whoami": _READ_SCOPE,
-    "akb_list_vaults": _READ_SCOPE,
-    "akb_vault_info": _READ_SCOPE,
-    "akb_vault_members": _READ_SCOPE,
-    # A read: it reports the reasons behind a role, and reporting a reason is
-    # never authority to change one.
-    "akb_explain_access": _READ_SCOPE,
-    "akb_search_users": _READ_SCOPE,
-    "akb_browse": _READ_SCOPE,
-    "akb_get": _READ_SCOPE,
-    "akb_search": _READ_SCOPE,
-    "akb_grep": _READ_SCOPE,
-    "akb_drill_down": _READ_SCOPE,
-    "akb_activity": _READ_SCOPE,
-    "akb_diff": _READ_SCOPE,
-    "akb_history": _READ_SCOPE,
-    "akb_relations": _READ_SCOPE,
-    "akb_graph": _READ_SCOPE,
-    "akb_provenance": _READ_SCOPE,
-    "akb_publications": _READ_SCOPE,
-    "akb_export": _READ_SCOPE,
-    # --- write ---
-    "akb_publication_snapshot": _WRITE_SCOPE,
-    "akb_put": _WRITE_SCOPE,
-    "akb_update": _WRITE_SCOPE,
-    "akb_move": _WRITE_SCOPE,
-    "akb_edit": _WRITE_SCOPE,
-    "akb_delete": _WRITE_SCOPE,
-    "akb_link": _WRITE_SCOPE,
-    "akb_unlink": _WRITE_SCOPE,
-    "akb_create_collection": _WRITE_SCOPE,
-    "akb_delete_collection": _WRITE_SCOPE,
-    "akb_create_vault": _WRITE_SCOPE,
-    "akb_delete_vault": _WRITE_SCOPE,
-    "akb_archive_vault": _WRITE_SCOPE,
-    "akb_create_table": _WRITE_SCOPE,
-    "akb_alter_table": _WRITE_SCOPE,
-    "akb_drop_table": _WRITE_SCOPE,
-    "akb_sql": _WRITE_SCOPE,
-    "akb_grant": _WRITE_SCOPE,
-    "akb_revoke": _WRITE_SCOPE,
-    "akb_publish": _WRITE_SCOPE,
-    "akb_unpublish": _WRITE_SCOPE,
-    "akb_set_public": _WRITE_SCOPE,
-    "akb_transfer_ownership": _WRITE_SCOPE,
-    "akb_import": _WRITE_SCOPE,
-}
-
-# Arguments that promote an otherwise read-grade tool to write-grade.
-#
-# `_TOOL_SCOPES` classifies a tool as a whole, which cannot express a
-# read tool that carries an optional mutating argument. `akb_grep` is
-# exactly that: a search tool whose `replace` rewrites EVERY matching
-# document across the scope (git commit + re-index per doc). Mapped flat
-# as read, a read-scoped token passed the gate and reached the rewrite.
-#
-# That was never privilege escalation — `_handle_grep` still requires
-# `check_vault_access(required_role="writer")` — but it defeated the
-# reason read-only tokens exist: handing an agent a read PAT is supposed
-# to mean it cannot change anything, and for a caller who *is* a vault
-# writer it did not.
-#
-# Declared here rather than branched inside `_dispatch` so the next tool
-# that grows a mutating argument has one obvious place to say so, and so
-# a test can assert every trigger names a real argument of that tool (a
-# typo would silently un-promote it — the exact failure this prevents).
-_ARG_WRITE_TRIGGERS: dict[str, tuple[str, ...]] = {
-    "akb_grep": ("replace",),
-}
-
-
 async def _can_read_vault(user: "_MCPUser", uid: str, vault: str) -> bool:
     """Does this credential have READ authority on `vault`?
 
@@ -390,7 +310,7 @@ async def _can_read_vault(user: "_MCPUser", uid: str, vault: str) -> bool:
     denied role check all resolve to False. This gates a PROJECTION, never
     an action, so refusing it can only under-disclose.
     """
-    if user.oauth_scopes is not None and _READ_SCOPE not in user.oauth_scopes:
+    if user.oauth_scopes is not None and READ_SCOPE not in user.oauth_scopes:
         return False
     if user.token_scopes is not None and not token_has_scope(
         user.token_scopes, "read"
@@ -403,30 +323,15 @@ async def _can_read_vault(user: "_MCPUser", uid: str, vault: str) -> bool:
     return True
 
 
-def _required_scope(name: str, args: dict) -> str:
-    """Scope a call needs: the tool's mapping, promoted to write when the
-    call carries a mutating argument.
-
-    Unmapped tools fail CLOSED to write (see `_dispatch`). A trigger
-    counts only when the argument is actually present and not None —
-    `replace=""` IS a rewrite (it deletes every match), so emptiness must
-    not be mistaken for absence.
-    """
-    if any(args.get(a) is not None for a in _ARG_WRITE_TRIGGERS.get(name, ())):
-        return _WRITE_SCOPE
-    return _TOOL_SCOPES.get(name, _WRITE_SCOPE)
-
-
-def _call_scope(name: str, args: dict, user: "_MCPUser") -> str:
-    if name != "akb_sql":
-        return _required_scope(name, args)
-    oauth_write = user.oauth_scopes is None or _WRITE_SCOPE in user.oauth_scopes
-    token_write = user.token_scopes is None or token_has_scope(user.token_scopes, "write")
-    if oauth_write and token_write:
-        return _WRITE_SCOPE
-    oauth_read = user.oauth_scopes is None or _READ_SCOPE in user.oauth_scopes
-    token_read = user.token_scopes is None or token_has_scope(user.token_scopes, "read")
-    return _READ_SCOPE if oauth_read and token_read else _WRITE_SCOPE
+def _call_scope(name: str, args: dict, user: "_MCPUser") -> str | None:
+    read_only_sql = False
+    if name == "akb_sql":
+        oauth_write = user.oauth_scopes is None or WRITE_SCOPE in user.oauth_scopes
+        token_write = token_has_scope(user.token_scopes, "write")
+        oauth_read = user.oauth_scopes is None or READ_SCOPE in user.oauth_scopes
+        token_read = token_has_scope(user.token_scopes, "read")
+        read_only_sql = not (oauth_write and token_write) and oauth_read and token_read
+    return required_oauth_scope(name, args, read_only_sql=read_only_sql)
 
 
 # Schema-derived: {tool_name: set(allowed_arg_names)}. Used by _dispatch
@@ -919,6 +824,7 @@ async def _handle_browse(args: dict, uid: str, user: _MCPUser) -> dict:
     else:
         vault_arg = args.get("vault")
         if not vault_arg:
+            capture_missing_browse_target()
             return err("Either `vault` or `uri` is required for akb_browse.", code=INVALID_ARGUMENT)
         vault = vault_arg
         collection = args.get("collection")
@@ -1074,10 +980,8 @@ async def _handle_drill_down(args: dict, uid: str, user: _MCPUser) -> dict:
         return response
 
     section = args.get("section")
-    pattern = (args.get("pattern") or "").strip().lower()
-    sections = await search_service.drill_down(vault, doc_path, section=section)
-    if pattern:
-        sections = [s for s in sections if pattern in (s.get("content") or "").lower()]
+    pattern = args.get("pattern") or ""
+    sections = await search_service.drill_down(vault, doc_path, section=section, pattern=pattern)
 
     response = {
         "uri": args["uri"],
@@ -1120,8 +1024,10 @@ async def _handle_drill_down(args: dict, uid: str, user: _MCPUser) -> dict:
             "No sub-sections under this heading. To pick a sibling "
             "or another section, call again with `mode='outline'`."
         )
+    elif pattern.strip():
+        response["hint"] = "Returned the body chunks containing the matched text."
     else:
-        # `section` was not provided — caller got the whole doc back
+        # No filter was provided — caller got the whole doc back
         # as section chunks. Quiet hint about the partial-read pattern.
         response["hint"] = (
             "Returned every section. Use `section='Heading'` or "
@@ -1250,6 +1156,11 @@ async def _handle_graph(args: dict, uid: str, user: _MCPUser) -> dict:
         hops=args.get("hops", 2),
         limit=args.get("limit", 50),
         vault_id=access["vault_id"],
+        # Omitted or null = every edge. Anything else, an empty string
+        # included, is validated by the service rather than coerced.
+        edge_type=args.get("edge_type"),
+        # Omitted or null = `both`; validated by the service the same way.
+        direction=args.get("direction"),
     )
 
 
@@ -1269,6 +1180,11 @@ async def _handle_link(args: dict, uid: str, user: _MCPUser) -> dict:
         vault,
         args["source"], args["target"], args["relation"],
         created_by=user.username,
+        # An omitted or null `edge_type` is "not specified" and goes through as
+        # None: the service keeps an existing edge's strength and makes a new
+        # edge strong. Any other value — including an empty string — is
+        # validated there, never coerced to a default here.
+        edge_type=args.get("edge_type"),
     )
 
 
@@ -1358,7 +1274,7 @@ async def _handle_sql(args: dict, uid: str, user: _MCPUser) -> dict:
         actor_id=user.username,
         sql=sql,
         is_admin=user.is_admin,
-        read_only=_call_scope("akb_sql", args, user) == _READ_SCOPE,
+        read_only=_call_scope("akb_sql", args, user) == READ_SCOPE,
     )
 
 
@@ -1788,11 +1704,7 @@ async def list_tools():
     # clients keep the byte-for-byte schemas they already understand.
     decorated = []
     for tool in tools:
-        may_write = (
-            _TOOL_SCOPES.get(tool.name, _WRITE_SCOPE) == _WRITE_SCOPE
-            or tool.name in _ARG_WRITE_TRIGGERS
-        )
-        if not may_write:
+        if not operation_may_write(tool.name):
             decorated.append(tool)
             continue
         copied = tool.model_copy(deep=True)
@@ -1885,7 +1797,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
     # relabelled "error" because the response could not be encoded.
     recorded = False
     try:
-        is_write = _call_scope(name, arguments, user) == _WRITE_SCOPE
+        is_write = _call_scope(name, arguments, user) == WRITE_SCOPE
         result: dict | None = None
 
         # A guide cannot influence a write that has already committed.  For a
@@ -1935,6 +1847,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
 
         if result is None:
             result = await _dispatch(name, arguments, user)
+            measure_result(arguments, result)
         # Non-blocking: both calls only ENQUEUE (audit to its dedicated writer
         # thread, usage to a bounded deque drained by a worker). No disk I/O or
         # lock on the event loop, and neither touches the shared to_thread pool
@@ -1999,10 +1912,10 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
             encoded,
             duration_ms=int((time.perf_counter() - started) * 1000),
         )
-        return CallToolResult(
-            content=[TextContent(type="text", text=encoded)],
-            is_error=_is_error_envelope(result),
-        )
+        is_error = _is_error_envelope(result)
+        if is_error:
+            capture_error_code(result.get("code"))
+        return CallToolResult(content=[TextContent(type="text", text=encoded)], is_error=is_error)
     except Exception as e:
         # Last-resort envelope so the canonical {error, code, ...} shape
         # introduced in 0.5.6 holds for every response path — including
@@ -2021,7 +1934,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
         # success path did not already record this invocation (a response-encode
         # failure lands here after a handler that actually succeeded).
         if not recorded:
-            is_write = _call_scope(name, arguments, user) == _WRITE_SCOPE
+            is_write = _call_scope(name, arguments, user) == WRITE_SCOPE
             audit_log.record_tool(
                 name, arguments, user, envelope, is_write=is_write, protocol=protocol
             )
@@ -2031,6 +1944,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 is_write=is_write,
             )
+        capture_error_code(envelope.get("code"))
         encoded = json.dumps(envelope, ensure_ascii=False, default=str)
         _log_response_size(
             name,
@@ -2081,22 +1995,12 @@ async def _dispatch(name: str, args: dict, user: "_MCPUser"):
     if not handler:
         return err(f"Unknown tool: {name}", code=UNKNOWN_TOOL)
 
-    # OAuth scope enforcement — only when the caller's session is
-    # authenticated via a Keycloak access token (oauth_scopes is a
-    # concrete list, possibly empty). PAT and service credentials keep
-    # `oauth_scopes is None` so this check is a no-op for them, which
-    # preserves stdio/CLI behaviour bit-for-bit.
-    #
-    # Tools not present in `_TOOL_SCOPES` fail CLOSED to the write
-    # scope. A newly added tool that forgets a scope mapping is almost
-    # always a write tool (the new tools shipped this PR cycle are);
-    # writing for OAuth requires `akb:vault:write`, which the user has
-    # to have explicitly consented to, so the closed default is safe.
-    # A test in `test_mcp_oauth_unit` asserts every registered handler
-    # has an explicit mapping so CI catches the omission anyway.
+    required = _call_scope(name, args, user)
+    if required is None:
+        return err(f"Tool has no scope classification: {name}", code=UNKNOWN_TOOL)
     if user.oauth_scopes is not None:
-        required = _call_scope(name, args, user)
         if required not in user.oauth_scopes:
+            capture_required_scope(required)
             return err(
                 f"OAuth token is missing required scope '{required}' for tool '{name}'",
                 code=INSUFFICIENT_SCOPE,
@@ -2104,9 +2008,9 @@ async def _dispatch(name: str, args: dict, user: "_MCPUser"):
                 granted_scopes=list(user.oauth_scopes),
             )
     if user.token_scopes is not None:
-        required = _call_scope(name, args, user)
-        required_token_scope = "write" if required == _WRITE_SCOPE else "read"
+        required_token_scope = "write" if required == WRITE_SCOPE else "read"
         if not token_has_scope(user.token_scopes, required_token_scope):
+            capture_required_scope(required_token_scope)
             return err(
                 f"Token scope is missing required scope '{required_token_scope}' for tool '{name}'",
                 code=INSUFFICIENT_SCOPE,
@@ -2124,6 +2028,7 @@ async def _dispatch(name: str, args: dict, user: "_MCPUser"):
         unknown = [k for k in args if k not in allowed]
         if unknown:
             bad = unknown[0]
+            capture_unknown_argument(bad, allowed)
             return err(
                 f"Unknown argument '{bad}' for {name}",
                 code=UNKNOWN_ARGUMENT,

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import types
 
+import pytest
+
 
 def _import_lifecycle(monkeypatch, tmp_path):
     from app.config import settings
@@ -57,6 +59,7 @@ def _stub_workers(monkeypatch, lifecycle, started: list[str]) -> None:
     # tool_usage maintenance runner is started unconditionally (a real start
     # would asyncio.create_task off a running loop); stub it so this test stays
     # loop-free and exercises only the external_git gate.
+    monkeypatch.setattr(lifecycle.mcp_collector, "start", rec("mcp_monitoring"))
     monkeypatch.setattr(lifecycle.tool_usage, "start", rec("tool_usage_maintenance"))
     # The transfer-capability reaper is likewise unconditional now: both file
     # lanes write grants to that table and it is the only thing that expires
@@ -71,6 +74,9 @@ def _stub_workers(monkeypatch, lifecycle, started: list[str]) -> None:
     monkeypatch.setattr(
         lifecycle.search_degradation_stats, "start", rec("search_degradation_flusher"),
     )
+    # The events sweeper starts with or without Redis; a real start would also
+    # create a task off a running loop.
+    monkeypatch.setattr(lifecycle.events_sweeper, "start", rec("events_sweeper"))
 
 
 def _settings(
@@ -152,6 +158,40 @@ def test_start_workers_skips_poller_when_disabled(monkeypatch, tmp_path):
     assert "delete_worker" in started
 
 
+@pytest.mark.parametrize("redis_url", [None, "redis://redis:6379/0"])
+def test_start_workers_sweeps_events_with_or_without_redis(monkeypatch, tmp_path, redis_url):
+    """The events outbox's sweep ran inside the Redis publisher.
+
+    Without redis_url the publisher does not start, so nothing deleted an
+    event and the table grew without bound. The sweeper has a runner of its
+    own now, and starts either way.
+    """
+    lifecycle = _import_lifecycle(monkeypatch, tmp_path)
+    started: list[str] = []
+    _stub_workers(monkeypatch, lifecycle, started)
+    monkeypatch.setattr(lifecycle.events_publisher, "start", lambda: started.append("events_publisher"))
+    configured = _settings(external_git_enabled=False)
+    configured.redis_url = redis_url
+    monkeypatch.setattr(lifecycle, "settings", configured)
+
+    lifecycle.start_workers(include_api_local=False)
+
+    assert "events_sweeper" in started
+    assert ("events_publisher" in started) is bool(redis_url)
+
+
+def test_api_role_runs_no_events_sweeper(monkeypatch, tmp_path):
+    """The sweeper is a durable worker: the worker process runs it, not the API one."""
+    lifecycle = _import_lifecycle(monkeypatch, tmp_path)
+    started: list[str] = []
+    _stub_workers(monkeypatch, lifecycle, started)
+    monkeypatch.setattr(lifecycle, "settings", _settings(external_git_enabled=False))
+
+    lifecycle.start_api_runtime()
+
+    assert "events_sweeper" not in started
+
+
 def test_worker_role_excludes_api_local_in_memory_sinks(monkeypatch, tmp_path):
     lifecycle = _import_lifecycle(monkeypatch, tmp_path)
     started: list[str] = []
@@ -161,6 +201,7 @@ def test_worker_role_excludes_api_local_in_memory_sinks(monkeypatch, tmp_path):
     lifecycle.start_workers(include_api_local=False)
 
     assert "embed_worker" in started
+    assert "mcp_monitoring" not in started
     assert "tool_usage_maintenance" not in started
     # A worker process never answers a search, so it has nothing to count and
     # must not run a flusher that would only ever write empty deltas.
@@ -175,12 +216,77 @@ def test_api_role_starts_no_durable_queue_consumer(monkeypatch, tmp_path):
 
     lifecycle.start_api_runtime()
 
+    assert "mcp_monitoring" in started
     assert "tool_usage_maintenance" in started
     # The counters live in this process's memory because this is the process
     # that produces the responses being counted (akb#612).
     assert "search_degradation_flusher" in started
     assert "embed_worker" not in started
     assert "delete_worker" not in started
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "AKB_EVENT_TAIL_MAX_STREAMS",
+        "AKB_EVENT_TAIL_MAX_STREAMS_PER_USER",
+        "AKB_EVENT_TAIL_DB_CONCURRENCY",
+    ],
+)
+def test_api_runtime_refuses_a_malformed_event_tail_limit(monkeypatch, tmp_path, variable):
+    lifecycle = _import_lifecycle(monkeypatch, tmp_path)
+    started: list[str] = []
+    _stub_workers(monkeypatch, lifecycle, started)
+    monkeypatch.setattr(lifecycle, "settings", _settings(external_git_enabled=False))
+    monkeypatch.setenv(variable, "many")
+
+    # The boot stops here rather than every stream request failing later.
+    with pytest.raises(RuntimeError, match=f"{variable} must be an integer"):
+        lifecycle.start_api_runtime()
+    assert "tool_usage_maintenance" not in started
+
+
+@pytest.mark.parametrize(
+    ("pool_max", "warned"),
+    [
+        # 18 - 6 for event tail work - 8 for writes leaves exactly the 4 asked for.
+        ("18", False),
+        ("17", True),
+        # A pool smaller than the tail budget alone.
+        ("4", True),
+        # Unset: app.yaml's default of 30 leaves 16.
+        ("", False),
+    ],
+)
+def test_api_runtime_warns_when_writes_and_event_tails_leave_the_pool_too_few_connections(
+    monkeypatch, tmp_path, caplog, pool_max, warned
+):
+    import logging
+
+    lifecycle = _import_lifecycle(monkeypatch, tmp_path)
+    started: list[str] = []
+    _stub_workers(monkeypatch, lifecycle, started)
+    monkeypatch.setattr(lifecycle, "settings", _settings(external_git_enabled=False))
+    for variable in ("AKB_PG_POOL_MIN_SIZE", "AKB_EVENT_TAIL_DB_CONCURRENCY"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("AKB_PG_POOL_MAX_SIZE", pool_max)
+    if pool_max == "4":
+        # Below app.yaml's minimum of 2 the pool sizing itself would refuse.
+        monkeypatch.setenv("AKB_PG_POOL_MIN_SIZE", "1")
+    caplog.set_level(logging.WARNING, logger="akb.lifecycle")
+
+    lifecycle.start_api_runtime()
+
+    warnings = [record.getMessage() for record in caplog.records if "left for other requests" in record.getMessage()]
+    assert lifecycle.MIN_POOL_HEADROOM == 4
+    if warned:
+        (message,) = warnings
+        assert f"holds {pool_max} connections" in message
+        assert "AKB_PG_POOL_MAX_SIZE" in message
+    else:
+        assert warnings == []
+    # A warning, not a refusal: the API still starts.
+    assert "tool_usage_maintenance" in started
 
 
 def test_start_workers_starts_metadata_worker_when_enabled_and_llm(monkeypatch, tmp_path):
