@@ -301,7 +301,14 @@ async def test_every_writer_of_events_and_marks_at_once_never_deadlocks(monkeypa
             await asyncio.sleep(0.005)
 
         async def keep_writing(conn: asyncpg.Connection) -> None:
-            await write_events(conn, rng.sample(live, 3), 5)
+            # One Vault per statement. A statement that wrote several Vaults'
+            # events would hold one Vault's event lock (migration 132) while it
+            # waited for the next one's, and a delete of two of those Vaults
+            # that reached them in the other order would wait on it: a cycle
+            # through the Vaults' lock rows, which ends only at the lock's
+            # 5-second deadline.
+            for vault_id in rng.sample(live, 3):
+                await write_events(conn, [vault_id], 5)
             await asyncio.sleep(0.01)
 
         workers = {

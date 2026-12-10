@@ -587,6 +587,7 @@ async def _apply_pending_migrations(conn, applied: set[str]) -> None:
         "129_sso_request_recovery.py",  # permanent requester nonce and stable history paging
         "130_drop_duplicate_tokens_hash_index.py",  # tokens.token_hash keeps only its UNIQUE index
         "131_events_notify_vault.py",  # events NOTIFY names the Vault, so an event wakes only that Vault's tails
+        "132_events_commit_order.py",  # a Vault's event ids follow commit order, so a tail cursor never skips a late commit
         "133_event_retention_watermark.py",  # per-Vault highest deleted event id; the tail's 410 boundary
         "134_event_retention_backfill.py",  # starting marks, read outside 133's lock on events
         "137_mcp_monitoring.py",
