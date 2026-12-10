@@ -35,7 +35,7 @@ is no separate per-agent instruction file.
 
 - **Backend**: Python 3.14, FastAPI + Uvicorn, PostgreSQL 16 + pgvector; PostgreSQL Native revisions by default, GitPython for explicit Bare Git installations
 - **MCP**: Anthropic MCP SDK (Streamable HTTP) — backend serves as HTTP MCP server
-- **Proxy**: `packages/akb-mcp-client/` — Node.js ESM, zero dependencies, stdio ↔ HTTP bridge
+- **Proxy**: `packages/akb-mcp-client/` — Node.js ESM, MCP client SDK for OAuth, stdio ↔ HTTP bridge
 - **Frontend**: React 19 + TypeScript + Vite + Radix UI + Tailwind CSS v4 + Tiptap (`@akb/markdown-editor`; lazy-loaded in Edit / New-document flows)
 
 ## Frontend Design System
@@ -93,8 +93,8 @@ Two supported paths:
 
 1. Build + push + apply (mechanism depends on the target cluster).
 2. Verify pods: `kubectl get pods -n <ns>`.
-3. Run E2E against the deployed URL:
-   `AKB_URL=https://<your-host> bash backend/tests/test_mcp_e2e.sh`.
+3. Run the [read-only MCP transport smoke](scripts/ci/README.md#deployed-mcp-transport-smoke)
+   against the deployed URL with a fixture PAT.
 
 ### Deploy checklist (proxy changes)
 
@@ -111,20 +111,16 @@ Two supported paths:
 
 ## Testing
 
-The endpoint-driven suites, isolated repository-owned runtime, and optional
-Ubuntu host bootstrap are documented in
-[`scripts/ci/README.md`](scripts/ci/README.md).
+Read the [test runtime guide](scripts/ci/README.md) when running or changing
+backend integration tests, live E2E suites, or the Ubuntu host bootstrap.
 
-- The canonical gate and setup commands live in [scripts/ci/README.md](scripts/ci/README.md).
-- `backend/tests/mcp_e2e/` covers authenticated MCP product behavior through
-  the Python SDK; `test_detail_e2e.py` includes exact-text editing, OCC,
-  Unicode, graph and replacement regressions.
-- Shell suites retain transport, REST, PostgreSQL ACL and local-file
-  boundaries. `test_mcp_e2e.sh` is a transport boundary suite, not the full
-  product gate. Do not substitute it for the SDK suite.
-- Use the repository-owned isolated runtime for the complete gate. Tests
-  create ephemeral data; follow its cleanup contract rather than targeting
-  an unrelated installation.
+- `backend/tests/rest_integration/` exercises REST and MCP through the app in
+  process with real PostgreSQL. Run it with the live PostgreSQL tests.
+- `backend/tests/runtime_e2e/` exercises backend boundaries that require a live
+  server or external storage. `backend/tests/mcp_e2e/` exercises MCP against a
+  live server, including the stdio proxy and transport contracts.
+- Run live E2E with the repository-owned isolated runtime. Use a disposable
+  endpoint when a test creates fixtures outside that runtime.
 
 ## Key Conventions
 
@@ -253,10 +249,22 @@ The following Git layout and locking apply only to the Bare Git backend:
 ## Health Endpoints
 
 - `GET /livez` — return 200 immediately (liveness). No deps.
-- `GET /readyz` — DB ping + vector-store ping, 30s TTL-cached on success.
+- `GET /readyz` — DB ping + vector-store ping, 30s TTL-cached on success;
+  every result is shared by all callers for 1 s (one evaluation at a time).
   The vector store is a **soft** check: a failed ping reports
   `"vector_store": "degraded:..."` in the detail but still returns
   ready (search degrades, everything else keeps working).
+  The DB ping uses a dedicated connection, not the request pool. The DB
+  check takes a request-pool connection only when the pool shows nothing
+  that proves it could serve (no idle connection, room to open one, no
+  recent acquire by a request or background work), or when the server
+  refuses the dedicated connection. The vector check never does: pgvector on
+  the main database is checked on the dedicated connection, a vector store
+  with a database of its own on its own pool. A saturated pool
+  (`size == max`, `idle == 0`) fails readiness only after
+  `readyz_pool_saturation_grace_secs` (default 30) with no completed acquire;
+  one whose connections keep changing hands stays ready. Reported in
+  `detail.pool`; see `docs/operations/database-recovery.md`.
 - `GET /health` — detailed status for dashboards. Returns
   `vector_store.{reachable, backfill, bm25_vocab_size}`,
   `external_git`, `metadata_backfill`, `events`. Backfill stats come

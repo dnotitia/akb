@@ -92,21 +92,14 @@ its own block of ids and could draw a smaller id after another session's larger
 one. PostgreSQL gives the sequence new storage when the cache changes, and a
 session that cached a block before the migration drops it at its next draw, so
 no id cached earlier is used afterwards. A dynamic table's
-`table.rows_changed` event is inserted when its transaction commits. The cursor
-format, `Last-Event-ID` resume and `410 event_gap` are unchanged, and cursors
-issued before the migration stay valid. Ids are not contiguous; a gap does not
-mean a missing event. Events without a Vault (account and sign-in events) are
-not ordered this way. The Redis stream has no order guarantee: the publisher
-claims rows in batches and retries failures, so entries can arrive out of id
-order. Recognize a repeat by the envelope `id`.
-
-The `410 event_gap` check compares a cursor with the oldest retained event of
-the Vault and treats the Vault's ids as if they were contiguous. Other Vaults'
-events and rolled-back inserts take ids in between, so once retention removes
-the event a client read last, a resume can be refused with `410` although
-nothing was missed; the client restarts from the returned cursor and
-reconciles. This predates the ordering change; a per-Vault deletion watermark
-is planned to replace the check.
+`table.rows_changed` event is inserted when its transaction commits. The
+ordering does not change the cursor format, `Last-Event-ID` resume or
+`410 event_gap` (below), and cursors issued before the migration stay valid.
+Ids are not contiguous; a gap does not mean a missing event. Events without a
+Vault (account and sign-in events) are not ordered this way. The Redis stream
+has no order guarantee: the publisher claims rows in batches and retries
+failures, so entries can arrive out of id order. Recognize a repeat by the
+envelope `id`.
 
 This ordering has a cost. Transactions that write events for the same Vault
 run one at a time, each from the moment it takes the Vault's lock to its
@@ -241,7 +234,9 @@ The limit is per process: with several processes a Vault can have that many
 admitted transactions in each, and the event lock still orders them, so an
 admitted transaction can still wait up to 5 seconds for it. An event written
 for a Vault outside its admission is logged once per event kind. The readiness
-check still uses the shared pool.
+check pings the database on a connection of its own and takes a pool
+connection only in the cases [database recovery](database-recovery.md)
+describes.
 
 These guarantees cover what the application writes. An unscoped system
 administrator's raw SQL runs under the backend's own database role, so it can
@@ -448,14 +443,18 @@ pg_restore --data-only --disable-triggers --single-transaction --dbname <databas
 
 With the triggers active, every restored Vault event would receive a new id and
 the restore would lock every Vault until it commits. After the restore, whether
-it succeeded or failed, and before starting AKB, check the two triggers on
-`events`; the query must return both rows with `enabled = true`:
+it succeeded or failed, and before starting AKB, check the three triggers on
+`events`; the query must return all three rows with `enabled = true`:
 
 ```sql
 SELECT tgname, tgenabled = 'O' AS enabled
   FROM pg_trigger
  WHERE tgrelid = 'public.events'::regclass
-   AND tgname IN ('akb_events_commit_order_trigger', 'akb_events_notify_trigger');
+   AND tgname IN (
+       'akb_events_commit_order_trigger',
+       'akb_events_notify_trigger',
+       'akb_events_record_deletions'
+   );
 ```
 
 No other trigger may stay disabled either; this query must return no rows:
@@ -475,6 +474,190 @@ Redis is an operator channel, not a per-user ACL boundary: browser consumers
 need a backend that applies Vault access and projects safe fields. The existing
 authenticated `GET /api/v1/events/{vault}` SSE tail reads the same PG outbox with
 reader access checks; its opaque cursor is different from a Redis cursor.
+
+Each server process wakes its open SSE tails from one dedicated PostgreSQL
+`LISTEN` connection outside the request pool. The `events` insert trigger's
+notification names the event's Vault (`<vault id>:<event id>`, migration 131),
+and only that Vault's tails wake; an event without a Vault wakes none. A
+database that has not yet applied migration 131 sends the event id alone, and
+then every tail wakes. A notification only wakes a tail, which then reads the
+outbox by cursor. If the listener connection drops, open tails keep re-reading
+on their 15-second heartbeat until it reconnects, so a missed wake-up delays
+delivery rather than dropping it.
+
+Opening a tail first decides admission, which reads nothing. It then checks
+the caller's access and reads the Vault's retained range on one connection,
+before any event is read. The tail's first frame is a checkpoint at its
+starting position, built on that access check, so a client that brought no
+cursor holds one from the start; store it like any other cursor. The
+checkpoint is part of the response to the authorized open request: it carries
+no event, only the position the server computed while that check held, so,
+like any response computed under authorization and delivered afterwards, it
+is sent first however long the server takes to start the response, and it is
+not checked again. If the preflight outlasts the second the check covers,
+access is checked again before the response starts; if the checks stay slow,
+the open fails with a retryable 503 `event_tail_unavailable`. A started tail
+therefore never ends without its checkpoint.
+
+Revocation is enforced from the first event on. A waiting tail holds no pooled
+connection. To read, it borrows one for the batch and, when the batch has
+rows, checks the reader's access on that same connection before sending any
+of them, so a reader revoked while the response started gets the checkpoint
+and no event. A pass that finds nothing checks nothing, unless a heartbeat
+went out since the last check: then it checks. Each heartbeat that goes out
+while a pass runs, after its check, calls for one more check before the tail
+waits. Before each frame, a check that started more than a second earlier is
+repeated, and so is a check that itself took longer than that to finish. A
+check that a transient database fault, such as a lost connection, keeps from
+being made shows nothing about access and counts the same way. A tail whose
+checks keep taking that long or failing, the first check of a batch included,
+ends after three in a row with no further frame, and its client resumes from
+the last cursor it received, its start checkpoint at least. An idle tail whose
+check fails tries again after the next heartbeat. Heartbeats keep their
+15-second interval while a batch is read or access is checked. A revoked
+reader stops receiving events within about a second and gets no further
+frame, and an idle tail closes within one heartbeat.
+
+The outbox keeps an event for `event_retention_days` (default 7), and a
+sweeper that every worker process runs, with or without Redis, then deletes
+it. With `redis_url` set, the period starts when the publisher records the
+event as published (`redis_published_at`): when it writes the event to the
+stream, or marks it published without writing it, as it does the gardener's
+own bookkeeping events. An event not recorded as published is kept. Without
+`redis_url` nothing publishes, and the period starts when the event occurred.
+Either way the sweeper reads events from the oldest id, a batch of 1,000 per
+statement and transaction, deletes those of the batch's ids that are past
+retention, and stops at the first event that neither occurred nor was
+recorded as published more than the period ago. Without Redis an expired
+event behind that one, even one whose transaction began earlier, is kept
+longer than the period, never less: until the event ahead of it is old too.
+Ids drawn while the id sequence's cache could be above 1, before migration
+132 or 133 set it to 1, may be out of order, and an expired event behind a
+newer one then waits for it, with or without Redis.
+Each statement checks every event's own time, so this can only delay a
+deletion, never make one early. Workers that disagree about `redis_url`, as
+during a change of it, each apply their own rule: one without it deletes an
+event that occurred more than the period ago, recorded as published or not,
+so an event no publisher has written yet can be deleted before one does.
+Neither rule deletes an event before the period has passed since it
+occurred; give every worker the same setting. Each batch locks its events
+with SKIP LOCKED before it deletes them, so a sweep never waits for an event
+row another statement holds: it leaves the row to a later pass, unless that
+statement deletes it. A sweep therefore cannot deadlock with another sweep or
+with a single statement that deletes events, an operator's included. A
+transaction that deletes events in more than one statement still can, as
+with any other delete of events. On an installation that ran without Redis,
+the first pass deletes the backlog it can reach; an event another statement
+holds, or one behind an event that is not yet old, waits for a later pass. Earlier releases swept only with Redis, in
+one statement over every published event past the period: an installation
+without Redis kept every event, and one with it deleted a backlog in a single
+transaction that could wait for, and deadlock with, another delete of the
+same events. A tail client away for longer than the period may get 410
+`event_gap`, below, and should then reconcile current state through AKB.
+`GET /health` reports the publisher's counters under `events`. Without
+`redis_url` its `publishing` is `off` and the counters are 0: the events the
+outbox keeps for the tail will never be published, so they do not hold the
+top-level `status` at `reconciling`.
+
+A cursor is refused with 410 `event_gap` only when an event it never received
+was deleted. A trigger on `events` records, per Vault, the highest event id
+deleted, in every statement that deletes, whichever code issues it: this
+release's sweeper, an earlier release's during a rolling deployment or after a
+rollback, or an operator (migration 133). The marks have no foreign key to
+Vaults, and nothing that writes one reads or locks a Vault, so a delete of
+events never waits for a Vault and cannot deadlock with a Vault cleanup that
+locks the Vault before it deletes the same events. A Vault's delete removes
+the mark it has through a trigger on `vaults`, which locks marks in Vault id
+order, as every writer of marks takes them, and deletes only the marks it
+locked, so two of them cannot deadlock over marks either; a mark created
+while it runs is left behind, inert. A mark written for a Vault
+after its delete, as when its leftover events are swept later, is inert as
+well: Vault ids are never reused. Once a pass has nothing left to delete, the
+sweeper removes the marks of Vaults that no longer exist when the cleanup
+statement's snapshot holds no event of theirs; a mark whose Vault id still
+has an event in that snapshot stays. An event of such a Vault id inserted
+after that snapshot can outlive the mark the cleanup removed; the delete that
+later removes it writes the mark again, and a later pass removes that one.
+That cleanup locks the marks in Vault id order and skips one another
+statement holds (SKIP LOCKED), leaving it to a later pass, so it waits for no
+row lock. A
+cursor below a mark is refused, and the refusal's `earliest_cursor` resumes
+at it. An open tail reads the Vault's mark with each batch, in the statement
+that reads the batch: when it is above the tail's position, an event the tail
+never sent was deleted, by retention or otherwise, after the tail opened. The
+tail then ends with no further frame instead of sending the events after it,
+and the client's reconnect from the last cursor it received is refused with
+410.
+Event ids are shared by every Vault, so a cursor taken before a Vault's first
+event, on an empty Vault, is usually far below that event and is still valid.
+`start=earliest` replays from the first position after which nothing was
+deleted. For a Vault that already had events when migration 133 ran, the mark
+starts just below its earliest retained event, where the boundary was before.
+Deletions before the migration were not recorded and cannot be reconstructed:
+if a Vault had events 10 and 20 and only 20 had been deleted, its mark starts
+at 9, and a cursor at 10 resumes without a 410 although it never received 20,
+as it did with the earlier boundary. A Vault whose events had all been deleted
+starts with no mark.
+
+Migration 133 installs the trigger, and records the last id the events id
+sequence had handed out at that moment, while inserts and deletes on
+`events` wait. If the sequence's cache is above 1 it sets it to 1 first, so
+that no session can later hand out an id it drew ahead before the install;
+the cache stays 1. It reads no events, so that wait does not depend on how many
+rows the table holds, live or deleted and not yet cleaned up, however large an
+installation without Redis, which earlier releases never swept, let it grow.
+Migration 134 then
+sets the starting marks from the events up to that id, in its own
+transaction and without that lock, so writes go on while it scans. A Vault
+that already has a mark keeps it: only the trigger can have written one
+since the install, and it is exact, while a starting mark taken from the
+events left would claim the ids between them, which other Vaults' events use,
+as deleted. A delete that races the backfill is still recorded. A Vault whose
+events all came after the trigger gets no starting mark. Migration 134 reads
+and locks no Vault, so no transaction on a Vault holds it up. When the
+trigger is already in place, migration 133 asks for no lock at all. A request for the lock that has to wait
+would make every later event insert wait behind it, so the migration asks
+with a 500 ms lock timeout and holds nothing while it backs off between
+attempts (0.25 s, doubling to 2 s). A transaction that keeps an event it wrote
+open therefore holds up other event writes for at most about half a second at
+a time. The trigger it adds on `vaults` needs a lock there as well; once the
+migration holds the events lock it takes that one at once or backs off, so an
+open change of a Vault never makes event writes wait for the migration. After
+40 attempts the migration stops the server's start with an error naming the
+table it could not lock; end the long transaction and start the server again.
+
+All tail database work in a process, opening included, shares at most
+`event_tail_db_concurrency` connections. Work beyond that waits for a free
+slot without holding a connection, and a slot is free again only once its
+connection is back in the pool, even when the stream that used it was
+cancelled. A connection that takes more than five seconds to go back, as a
+half-open one can, is closed instead, which frees its slot and its place in
+the pool. Tail load, a burst of reconnects included, therefore cannot take
+the pool that other requests and the readiness probe need. At startup a server
+process logs a warning when its pool size (`pg_pool_max_size`, or
+`AKB_PG_POOL_MAX_SIZE`) less `event_tail_db_concurrency` and
+`write_lane_concurrency` leaves fewer than four connections for everything
+else.
+
+Limits per server process; each environment variable overrides its key:
+
+| Limit | Key (environment variable) | Default | Past the limit |
+| --- | --- | --- | --- |
+| Open tails | `event_tail_max_streams` (`AKB_EVENT_TAIL_MAX_STREAMS`) | 256 | 503 `event_tail_capacity` with `Retry-After`; retry later and resume from the last cursor |
+| Open tails of one account | `event_tail_max_streams_per_user` (`AKB_EVENT_TAIL_MAX_STREAMS_PER_USER`) | 48 | 429 `event_tail_user_quota` with `Retry-After`; close tails the account no longer reads |
+| Pool connections for tail database work | `event_tail_db_concurrency` (`AKB_EVENT_TAIL_DB_CONCURRENCY`) | 6 | the work waits for a free slot |
+
+A new tail's errors come in this order: 403, or 404 for an unknown Vault; then
+429 for an account at its quota and 503 for a full process; then 400 for an
+invalid kind or cursor, and 410 for a cursor that missed a deleted event; and
+503 `event_tail_unavailable`, with `Retry-After`, when access could not be
+confirmed in time to start. A
+caller without access is told so even when it would also be refused for
+capacity, and an account at its quota gets 429 even when the process is also
+full: retrying cannot help either, and the SDK's change channel retries a 5xx
+but stops on a 4xx. `GET /health` reports the process's `event_tail` counters:
+open tails, accounts holding them, the limits above, database slots in use and
+waiting, and whether the listener is connected. It names no account or Vault.
 
 Known limits that predate the ordering change:
 

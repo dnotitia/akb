@@ -468,6 +468,7 @@ async def _state(pool, vault_id: uuid.UUID) -> dict:
     return state
 
 
+@pytest.mark.live_services
 @pytest.mark.parametrize("case", sorted(_CASES))
 async def test_a_write_waits_for_its_vaults_admission(case, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "vault_write_concurrency", 1)

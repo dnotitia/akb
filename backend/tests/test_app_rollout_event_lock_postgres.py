@@ -30,7 +30,7 @@ from tests.test_events_commit_order_postgres import (
     _fresh_database,
 )
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _VAULT = "rollout-order"
 # A same-Vault writer that is not held back finishes in milliseconds.
