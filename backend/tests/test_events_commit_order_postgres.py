@@ -27,7 +27,7 @@ import pytest
 from app.repositories import table_data_repo
 from app.repositories.events_repo import emit_event, list_vault_events
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _DSN = os.environ.get("AKB_TEST_DSN", "postgresql://akb:akb@localhost:15432/akb")
 _MIGRATION = "132_events_commit_order.py"
