@@ -105,8 +105,8 @@ class _SearchFilterOptions(TypedDict, total=False):
         description="Restrict results to one resource kind."
     )]
     archive_scope: Annotated[ArchiveScope, Field(description=(
-        "Overrides include_archived. The archived scope returns documents only. "
-        "Omit to keep the existing include_archived behavior (default: unarchived)."
+        "Which documents to search by archive state (default: unarchived). "
+        "The archived scope returns documents only."
     ))]
 
 
@@ -121,7 +121,7 @@ class _BrowseFilterOptions(TypedDict, total=False):
         "Uses cursor paging (default 100). Omit filter, limit and offset.",
     )]
     archive_scope: Annotated[ArchiveScope, Field(
-        description="Override include_archived for documents. Archived scope excludes files and tables.",
+        description="Which documents to list by archive state (default: unarchived). Archived scope excludes files and tables.",
     )]
 
 
@@ -527,11 +527,6 @@ TOOLS = [
                         "resource version fields for documents/files."
                     ),
                 },
-                "include_archived": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Include archived documents. Default false — `status: archived` docs are hidden from browse.",
-                },
             },
             "allOf": [
                 {"not": {"required": ["name_query", "filter"]}},
@@ -567,7 +562,7 @@ TOOLS = [
             "A page shorter than `limit` has exactly two explanations, and they are separate "
             "fields. `excluded` counts what a FILTER removed from this page, keyed by cause "
             "(e.g. `{\"archived\": 1}` — the default scope hides archived documents; pass "
-            "include_archived=true to see them). Nothing went wrong when it is non-empty, so "
+            "archive_scope=all to see them). Nothing went wrong when it is non-empty, so "
             "do not retry: the same request returns the same page. It is `{}` when nothing "
             "was excluded. "
             "When `degraded=true` a retrieval leg failed (vector-store outage, a degraded leg) "
@@ -598,11 +593,6 @@ TOOLS = [
                 },
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Filter by tags"},
                 "limit": {"type": "integer", "default": 10, "minimum": 1, "maximum": 50},
-                "include_archived": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Include archived documents. Default false — `status: archived` docs are hidden from search.",
-                },
                 "source_uris": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -660,8 +650,7 @@ TOOLS = [
                 },
                 "doc_types": {"type": "array", "items": {"type": "string"}, "description": "Document types (OR); intersects other filters. Excludes Files when nonempty."},
                 "tags": {"type": "array", "items": {"type": "string"}, "description": "Document tags (OR); intersects other filters. Excludes Files when nonempty."},
-                "include_archived": {"type": "boolean", "default": True, "description": "Include archived Documents; defaults to true for compatibility."},
-                "archive_scope": {"type": "string", "enum": ["unarchived", "archived", "all"], "description": "Overrides include_archived. Archived scope excludes Files."},
+                "archive_scope": {"type": "string", "enum": ["unarchived", "archived", "all"], "default": "all", "description": "Which Documents to search by archive state. Defaults to all, so archived Documents are searched. Archived scope excludes Files."},
                 "collection": {"type": "string", "description": "Limit to a specific collection"},
                 "regex": {"type": "boolean", "default": False, "description": "Treat pattern as regex (native: Python per line; legacy: PostgreSQL candidates). REQUIRED to use alternation (|), wildcards (.*), character classes, anchors, etc. When false (default), the entire pattern including any metacharacters is matched literally."},
                 "case_sensitive": {"type": "boolean", "default": False, "description": "Case-sensitive matching (default: case-insensitive)"},
@@ -696,10 +685,6 @@ TOOLS = [
                         "never searchable. Cannot be combined with replace. Omitted means Documents only. Rejected unless postgres_native or the exact guarded "
                         "native measurement backend is active."
                     ),
-                },
-                "measurement_include_text_files": {
-                    "type": "boolean",
-                    "description": "Native mode: deprecated alias for include_text_files. If both are supplied they must agree.",
                 },
             },
             "required": ["pattern"],

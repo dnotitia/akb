@@ -81,7 +81,7 @@ async def test_search_filters_intersect_readable_vaults(
     # Prove every private control can actually be retrieved before checking for leaks.
     await drain_search_index()
     indexed = await call_json(mcp_client, "akb_search", {
-        **args, "source_uris": known, "include_archived": True,
+        **args, "source_uris": known, "archive_scope": "all",
     })
     assert uris(indexed) == set(known)
 
@@ -100,8 +100,10 @@ async def test_search_filters_intersect_readable_vaults(
     baseline = await search()
     assert uris(baseline) == set(allowed.values()) - {allowed["archive"]}
     assert _filter_snapshot(await search(archive_scope="unarchived", doc_types=[])) == _filter_snapshot(baseline)
-    assert _filter_snapshot(await search(archive_scope="all")) == _filter_snapshot(await search(include_archived=True))
-    assert _filter_snapshot(await search(archive_scope="unarchived", include_archived=True)) == _filter_snapshot(baseline)
+    assert uris(await search(archive_scope="all")) == set(allowed.values())
+    rejected = await call_json(secondary_mcp_client.client, "akb_search",
+                               {**args, "include_archived": True}, expect_error=True)
+    assert rejected["code"] == "unknown_argument" and "include_archived" in rejected["error"]
 
     for kind in ("file", "table"):
         assert uris(await search(source_type=kind, source_uris=known)) == {allowed[kind]}
@@ -111,7 +113,7 @@ async def test_search_filters_intersect_readable_vaults(
     assert uris(await search(**combined)) == {allowed["note"], allowed["report"]}
     assert uris(await search(**combined, type="report")) == {allowed["report"]}
     assert uris(await search(**combined, type="plan")) == set()
-    archived = await search(**combined, include_archived=False, archive_scope="archived")
+    archived = await search(**combined, archive_scope="archived")
     assert uris(archived) == {allowed["archive"]} and archived["archive_scope"] == "archived"
     only_hidden = await search(**{**combined, "source_uris": list(hidden.values())}, archive_scope="all")
     assert only_hidden["results"] == [] and only_hidden["total_matches"] == 0

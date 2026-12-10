@@ -61,7 +61,7 @@ async def test_browse_options_and_cursor_authorization(
     assert [item["uri"] for item in archived["items"]] == [docs["a"]]
 
     opts = {"content_type": "resources", "name_query": "공통", "archive_scope": "unarchived",
-            "include_archived": True, "page_size": 1}
+            "page_size": 1}
     first = await browse(opts)
     assert first["items"] == [] and first["returned"] == 0 and first["scanned"] == 1
     assert first["complete"] is False and first["next_cursor"]

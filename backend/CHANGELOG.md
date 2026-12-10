@@ -114,6 +114,23 @@ specifically; the proxy has its own log in
   by audience now reads the token payload directly, so a token with a
   malformed signature is still refused by the verifier its audience names
   instead of falling through to the REST verifier.
+- **Breaking:** MCP `akb_browse`, `akb_search`, and `akb_grep` no longer
+  accept `include_archived`; the call is rejected as an unknown argument.
+  Use `archive_scope`: `"all"` replaces `include_archived=true` and
+  `"unarchived"` replaces `include_archived=false`. Defaults are unchanged:
+  browse and search omit archived documents, grep searches them. The REST
+  API and `akb_list_vaults` keep `include_archived`.
+
+- **Breaking:** `akb_grep` and `GET /api/v1/grep` no longer accept the
+  deprecated `measurement_include_text_files` alias. Use `include_text_files`.
+  MCP rejects the old name as an unknown argument. REST ignores it, so an
+  unmigrated REST caller gets a Document-only result without an error.
+  With `include_text_files=true`, `total_docs`, `returned_docs`, `by_doc`,
+  `files`, and `n_files` count Documents only; the combined Document and File
+  figures are in `total_resources`, `returned_resources`, `by_resource`,
+  `resources`, and `n_resources`. The alias reported the combined figures in
+  the Document fields.
+
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain
   their existing receipts and policy errors. A pending call observes a grant

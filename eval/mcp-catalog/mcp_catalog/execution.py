@@ -1288,7 +1288,7 @@ def _registered_asset_reference_search(
         "case_sensitive",
         "count_only",
         "files_with_matches",
-        "include_archived",
+        "archive_scope",
         "limit",
         "pattern",
         "regex",
@@ -1296,13 +1296,13 @@ def _registered_asset_reference_search(
     }
     if (
         set(arguments) - allowed_arguments
-        or not {"pattern", "vault", "regex", "include_archived"} <= set(arguments)
+        or not {"pattern", "vault", "regex"} <= set(arguments)
     ):
         return False
     if (
         not isinstance(arguments.get("pattern"), str)
         or arguments.get("regex") is not False
-        or arguments.get("include_archived") is not True
+        or arguments.get("archive_scope", "all") != "all"
         or not isinstance(arguments.get("vault"), str)
         or any(
             name in arguments and not isinstance(arguments[name], bool)
@@ -1423,7 +1423,7 @@ def _registered_browse_observation(
         "content_type",
         "depth",
         "filter",
-        "include_archived",
+        "archive_scope",
         "include_hashes",
         "include_summary",
         "limit",
@@ -1441,12 +1441,12 @@ def _registered_browse_observation(
         return False
     if any(
         key in arguments and not isinstance(arguments[key], str)
-        for key in ("collection", "filter", "uri", "vault")
+        for key in ("archive_scope", "collection", "filter", "uri", "vault")
     ):
         return False
     if any(
         key in arguments and not isinstance(arguments[key], bool)
-        for key in ("include_archived", "include_hashes", "include_summary")
+        for key in ("include_hashes", "include_summary")
     ):
         return False
     if any(
