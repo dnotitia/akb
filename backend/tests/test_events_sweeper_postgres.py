@@ -734,10 +734,16 @@ async def test_a_batch_deletes_only_the_events_it_read_when_a_lower_id_commits_i
     range, drawn earlier by a transaction that stayed open, was deleted too,
     and one statement could delete more than a batch. The delete is now given
     the ids the batch read.
+
+    Within one Vault, ids follow commit order (migration 132): the open
+    transaction would hold the Vault's event lock and the later inserts would
+    wait for it. The sweeper reads every Vault's events by id, so the event
+    that commits late belongs to another Vault.
     """
     async with _fresh_database(application_schema_template) as setup_pool:
         database = await setup_pool.fetchval("SELECT current_database()")
         vault_id = await _make_vault(setup_pool, "sweep-read-ids")
+        late_vault_id = await _make_vault(setup_pool, "sweep-read-ids-late")
         writer = await asyncpg.connect(_database_dsn(database))
         try:
             writing = writer.transaction()
@@ -749,7 +755,7 @@ async def test_a_batch_deletes_only_the_events_it_read_when_a_lower_id_commits_i
                 VALUES ($1, 'document.put', '{}'::jsonb, NOW() - INTERVAL '30 days', NOW() - INTERVAL '8 days')
                 RETURNING id
                 """,
-                vault_id,
+                late_vault_id,
             )
             read = [await _insert_event(setup_pool, vault_id, "document.put", "alice") for _ in range(2)]
             await _age(setup_pool, read)
