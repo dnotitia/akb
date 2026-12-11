@@ -146,7 +146,14 @@ describe("table row management", () => {
     vaultInfoMock.mockResolvedValue({ role: "reader" });
     listRowsMock.mockResolvedValue({ kind: "table_query", columns: ["title", "metadata"], items: [{ title: value, metadata: { ok: true } }], total: 1 });
     const actor = userEvent.setup(); const { container } = renderTable();
-    const cell = await screen.findByRole("cell", { name: "Row 1, title. Press Enter to inspect full value." });
+    // A cell is named by its value; its place and the Enter hint describe it.
+    const description = "Row 1, title. Press Enter to inspect full value.";
+    const cell = await waitFor(() => {
+      const found = screen.getAllByRole("cell").find(candidate => candidate.getAttribute("aria-description") === description);
+      if (!found) throw new Error(`no cell is described as "${description}"`);
+      return found;
+    });
+    expect(cell).toHaveAccessibleDescription(description);
     expect(container.querySelectorAll('[data-cell-row][tabindex="0"]')).toHaveLength(1);
     cell.focus(); await actor.keyboard("{Enter}");
     // The value opens in place, inside the cell: nothing covers the grid.

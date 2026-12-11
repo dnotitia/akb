@@ -1376,7 +1376,10 @@ function TableDataCell({
       data-cell-row={gridRow}
       data-cell-column={gridColumn}
       tabIndex={tabStop ? 0 : -1}
-      aria-label={`Row ${rowNumber}, ${columnName}. Press Enter to inspect full value.`}
+      // Named by its value, as any table cell, so moving with the arrow keys
+      // reads values. Its place and what Enter does are its description; as
+      // its label they replaced the value until Enter expanded the cell.
+      aria-description={`Row ${rowNumber}, ${columnName}. Press Enter to inspect full value.`}
       style={columnWidthStyle(width)}
       onFocus={onFocusCell}
       onKeyDown={handleKeyDown}
