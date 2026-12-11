@@ -25,12 +25,12 @@
     "CHANGELOG.md"
   ],
   "scripts": {
-    "build": "pnpm run clean && tsc -p tsconfig.build.json && node scripts/check-public-api.mjs",
+    "build": "pnpm run prepare",
     "clean": "rm -rf dist coverage",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint src test",
     "test": "vitest run",
-    "prepare": "pnpm run build"
+    "prepare": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/check-public-api.mjs"
   },
   "peerDependencies": {
     "react": "^19.0.0",
@@ -55,7 +55,7 @@
     "@tiptap/starter-kit": "3.31.3",
     "@tiptap/suggestion": "3.31.3",
     "highlight.js": "11.11.2",
-    "katex": "0.19.1",
+    "katex": "0.18.10",
     "lowlight": "3.3.0",
     "lucide-react": "1.7.0",
     "marked": "17.0.6"

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Pin KaTeX 0.18.10, the newest non-deprecated release inside the peer range of
+  `@tiptap/extension-mathematics`, so a Git dependency can be prepared with
+  npm. GHSA-238p-pmpm-9mq7 affects releases before 0.18.2, and no advisory
+  affects 0.18.2 or later.
+- Build `dist` in `prepare` by running TypeScript and the public API check
+  directly. Preparing the Git dependency no longer starts pnpm or installs the
+  AKB frontend workspace, so the consumer's own Node version applies.
+
 - Keep section-toggle widgets attached to their own headings during visual
   heading-level and anchor changes. Editor-owned heading node views preserve
   live controls without cloning content or changing serialized Markdown.

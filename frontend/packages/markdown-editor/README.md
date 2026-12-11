@@ -641,7 +641,9 @@ pnpm --allow-build='@akb/markdown-editor@https://codeload.github.com/dnotitia/ak
   add 'git+https://github.com/dnotitia/akb.git#<full-40-character-sha>&path:/frontend/packages/markdown-editor'
 ```
 
-The Git dependency runs `prepare` to build its public `dist` exports. With pnpm
+The Git dependency runs `prepare` to build its public `dist` exports. `prepare` runs
+TypeScript and the public API check directly; it does not start pnpm or install the AKB
+frontend workspace, so the AKB workspace's Node version pin does not apply. With pnpm
 11, pass the exact resolved package selector to `--allow-build` on the first
 `pnpm add`; pnpm writes the scoped `allowBuilds` entry to
 `pnpm-workspace.yaml`. Do this before any install or lockfile-only resolution,

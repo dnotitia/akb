@@ -8,7 +8,8 @@
     "outDir": "dist",
     "rootDir": "src",
     "sourceMap": true,
-    "stripInternal": true
+    "stripInternal": true,
+    "types": []
   },
   "include": ["src"],
   "exclude": ["dist", "node_modules"]
