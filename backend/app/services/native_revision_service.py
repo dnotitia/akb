@@ -23,6 +23,7 @@ import asyncpg
 from app.exceptions import ConflictError, NotFoundError, ValidationError
 from app.repositories.events_repo import EventBuffer, emit_event
 from app.repositories.native_revision_repo import NativeRevisionRepository
+from app.repositories.vault_repo import lock_vault_for_child_write
 from app.services import native_document_assets
 from app.services.m1_reference_payload_store import (
     M1ReferencePayloadStore,
@@ -358,18 +359,31 @@ class NativeRevisionService:
     async def _authority_transaction(
         self, conn: asyncpg.Connection | None, *, namespace_id: uuid.UUID, surface: str,
     ):
-        """Use a caller-owned connection, or preserve ordinary create semantics.
+        """Use a caller-owned connection, or open a transaction of its own.
 
         A transaction of its own is admitted for the Vault first (see
-        ``_vault_write_admission``); a caller-owned one was admitted by its
-        caller.
+        ``_vault_write_admission``), and its first lock is the Vault row's
+        (``lock_vault_for_child_write``), the order of every writer of a
+        Vault's rows. A Vault delete locks the Vault row and then cascades into
+        its Resources; a mutation that held a Resource first reached the Vault
+        row only through the foreign key of its first insert, and the two
+        waited for each other until PostgreSQL failed one of them as a
+        deadlock. A caller-owned transaction was admitted, and holds the Vault
+        row, through its caller.
         """
         if conn is not None:
             yield conn
             return
         async with self._admitted_connection(namespace_id, surface) as acquired:
             async with acquired.transaction():
+                await self._lock_vault(acquired, namespace_id)
                 yield acquired
+
+    @staticmethod
+    async def _lock_vault(conn: asyncpg.Connection, namespace_id: uuid.UUID) -> None:
+        """The first lock of every transaction this service opens (see ``_authority_transaction``)."""
+        if not await lock_vault_for_child_write(conn, namespace_id):
+            raise NotFoundError("Vault", str(namespace_id))
 
     @staticmethod
     def _vault_write_admission(namespace_id: uuid.UUID, surface: str):
@@ -876,6 +890,7 @@ class NativeRevisionService:
         intent_id = uuid.uuid4()
         async with self._admitted_connection(namespace_id, surface) as conn:
             async with conn.transaction():
+                await self._lock_vault(conn, namespace_id)
                 await self.repository.lock_mutation(conn, namespace_id, mutation_id)
                 prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
                 if prior is not None:
@@ -1087,6 +1102,7 @@ class NativeRevisionService:
         try:
             async with self._admitted_connection(namespace_id, surface) as conn:
                 async with conn.transaction():
+                    await self._lock_vault(conn, namespace_id)
                     await self.repository.lock_mutation(conn, namespace_id, mutation_id)
                     prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
                     if prior is not None:
@@ -1311,6 +1327,7 @@ class NativeRevisionService:
         try:
             async with self._admitted_connection(namespace_id, surface) as conn:
                 async with conn.transaction():
+                    await self._lock_vault(conn, namespace_id)
                     await self.repository.lock_mutation(conn, namespace_id, mutation_id)
                     prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
                     if prior is not None:
