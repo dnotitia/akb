@@ -32,7 +32,7 @@ from typing import NamedTuple
 import asyncpg
 
 from app.db.postgres import get_pool
-from app.repositories.vault_repo import lock_vault_for_child_write
+from app.repositories.vault_repo import share_vault_lifecycle
 from app.services import delete_worker
 from app.services._backfill import MAX_RETRIES, next_attempt_delay
 from app.services.document_service import _parse_markdown
@@ -422,12 +422,12 @@ class NativeDerivedWorker:
     re-opened, or claimed again, changes nothing; the current claim does the
     work.
 
-    An apply transaction locks the Vault row before the Resource, the order
-    of every writer of a Vault's rows (`lock_vault_for_child_write`). A Vault
-    delete locks the Vault row and then cascades into its Resources; an apply
-    that held the Resource first reached the Vault row only through the
-    foreign key of the first row it inserted, and the two waited for each
-    other until PostgreSQL failed one of them as a deadlock.
+    An apply transaction takes the Vault's lifecycle lock before the Resource
+    (`share_vault_lifecycle`). A Vault delete locks the Vault row and then
+    cascades into its Resources; an apply that held the Resource reached the
+    Vault row only through the foreign key of the first row it inserted, and
+    the two waited for each other until PostgreSQL failed one of them as a
+    deadlock. The delete now waits for the apply first.
     """
 
     def __init__(self, pool: asyncpg.Pool):
@@ -662,8 +662,7 @@ class NativeDerivedWorker:
     async def _apply_delete(self, intent: dict) -> None:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                if not await lock_vault_for_child_write(conn, intent["namespace_id"]):
-                    return  # The Vault is gone, and its intents with it.
+                await share_vault_lifecycle(conn, intent["namespace_id"])
                 resource = await conn.fetchrow(
                     """
                     SELECT r.lifecycle, r.head_revision_id, r.current_path, r.surface,
@@ -755,8 +754,7 @@ class NativeDerivedWorker:
         )
         async with self.pool.acquire() as conn:
             async with conn.transaction():
-                if not await lock_vault_for_child_write(conn, intent["namespace_id"]):
-                    return 0  # The Vault is gone, and its intents with it.
+                await share_vault_lifecycle(conn, intent["namespace_id"])
                 resource = await conn.fetchrow(
                     """
                     SELECT lifecycle, head_revision_id, current_path

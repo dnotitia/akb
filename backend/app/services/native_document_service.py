@@ -53,7 +53,7 @@ from app.repositories.native_revision_repo import (
     NativeRevisionRepository,
     NativeRevisionSelectorAmbiguousError,
 )
-from app.repositories.vault_repo import VaultRepository
+from app.repositories.vault_repo import VaultRepository, share_vault_lifecycle
 from app.services import document_counters, skill_policy
 from app.services.access_service import checked_vault_id
 from app.services.document_idempotency import DocumentIdempotency
@@ -231,6 +231,9 @@ class NativeDocumentService(DocumentService):
         pool = await self._pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
+                # Before the Resource: a Vault delete deletes the Vault's
+                # edges and then waits for its Resources (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 if resource_id is None:
                     resource_id = await self._resource_that_held(
                         conn, vault_id, new_path, old_path,

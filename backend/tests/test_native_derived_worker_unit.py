@@ -480,7 +480,7 @@ class _RewriteConn:
         self.resource = resource
         self.previous_path = previous_path
         self.executed: list[str] = []
-        # Every statement in order, with the Vault lock as ("vault", id).
+        # Every statement in order, the Vault lifecycle lock as ("vault lifecycle", id).
         self.statements: list = []
 
     def transaction(self):
@@ -552,11 +552,10 @@ def _stubbed_rewrite(monkeypatch):
     async def _enqueue(*_args, **_kwargs):
         return None
 
-    async def _lock_vault(conn, vault_id):
-        conn.statements.append(("vault", vault_id))
-        return True
+    async def _share_lifecycle(conn, vault_id):
+        conn.statements.append(("vault lifecycle", vault_id))
 
-    monkeypatch.setattr(native_derived_worker, "lock_vault_for_child_write", _lock_vault)
+    monkeypatch.setattr(native_derived_worker, "share_vault_lifecycle", _share_lifecycle)
     monkeypatch.setattr(native_derived_worker, "store_document_relations", _store)
     monkeypatch.setattr(native_derived_worker, "delete_native_document_edges", _delete_all)
     monkeypatch.setattr(native_derived_worker.delete_worker, "enqueue_source_deletes", _enqueue)
@@ -672,8 +671,8 @@ async def test_a_deleted_file_leaves_the_document_graph_alone(_stubbed_rewrite):
 
 
 @pytest.mark.parametrize("lifecycle", ["live", "deleted"])
-async def test_an_apply_locks_the_vault_row_before_the_resource(_stubbed_rewrite, lifecycle):
-    """A Vault delete locks the Vault row and then its resources; an apply takes them in that order.
+async def test_an_apply_takes_the_vault_lifecycle_lock_before_the_resource(_stubbed_rewrite, lifecycle):
+    """A Vault delete waits for an apply that holds this lock, before it locks the Vault row.
 
     The live-PostgreSQL proof is tests/concurrency/test_vault_delete_lock_order.py.
     """
@@ -698,28 +697,5 @@ async def test_an_apply_locks_the_vault_row_before_the_resource(_stubbed_rewrite
     else:
         await worker._apply_delete(intent)
 
-    assert conn.statements[0] == ("vault", namespace_id)
+    assert conn.statements[0] == ("vault lifecycle", namespace_id)
     assert "native_resources" in conn.statements[1]
-
-
-async def test_an_apply_for_a_vault_that_is_gone_changes_nothing(_stubbed_rewrite, monkeypatch):
-    """The Vault's delete took its resources and intents with it."""
-    async def _gone(conn, vault_id):
-        return False
-
-    monkeypatch.setattr(native_derived_worker, "lock_vault_for_child_write", _gone)
-    resource_id, revision_id = uuid.uuid4(), "rev-6"
-    conn = _RewriteConn(
-        {"lifecycle": "live", "head_revision_id": revision_id, "current_path": "specs/a.md"},
-        previous_path=None,
-    )
-    worker = NativeDerivedWorker(pool=_rewrite_pool(conn))
-    intent = _document_intent(resource_id, uuid.uuid4(), revision_id)
-
-    assert await worker._apply_live(
-        intent, {"vault_name": "measure", "current_path": "specs/a.md", "resource_id": resource_id},
-    ) == 0
-    await worker._apply_delete(intent)
-
-    assert conn.statements == []
-    assert _stubbed_rewrite["stored"] == _stubbed_rewrite["all_deleted"] == []

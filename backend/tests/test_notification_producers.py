@@ -124,13 +124,15 @@ async def test_native_publication_enqueues_before_commit_on_authority_connection
             in_transaction = False
             phases.append("transaction_exit")
 
+    async def execute(query, *args):
+        assert in_transaction
+        # The Vault's lifecycle lock, taken before anything else (share_vault_lifecycle).
+        assert query == "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", query
+        assert args == (f"akb:vault-lifecycle:{vault_id}",)
+        phases.append("vault_lifecycle")
+
     async def fetchval(query, *args):
         assert in_transaction
-        if query == "SELECT id FROM vaults WHERE id = $1 FOR KEY SHARE":
-            # The Vault row, locked before anything else (lock_vault_for_child_write).
-            assert args == (vault_id,)
-            phases.append("vault_lock")
-            return vault_id
         if query == "SELECT name FROM vaults WHERE id = $1":
             assert args == (vault_id,)
             return "native-notifications"
@@ -143,7 +145,10 @@ async def test_native_publication_enqueues_before_commit_on_authority_connection
             return actual_actor
         raise AssertionError(f"Unexpected query: {query}")
 
-    conn = SimpleNamespace(transaction=transaction, fetchval=AsyncMock(side_effect=fetchval))
+    conn = SimpleNamespace(
+        transaction=transaction, is_in_transaction=lambda: in_transaction,
+        execute=AsyncMock(side_effect=execute), fetchval=AsyncMock(side_effect=fetchval),
+    )
 
     @asynccontextmanager
     async def acquire():
@@ -195,11 +200,11 @@ async def test_native_publication_enqueues_before_commit_on_authority_connection
     if surface == "file":
         assert observed == []
         assert public_events == []
-        conn.fetchval.assert_awaited_once()  # the Vault lock, and nothing else
-        assert phases == ["vault_lock", "before_commit", "transaction_exit"]
+        conn.fetchval.assert_not_awaited()
+        assert phases == ["vault_lifecycle", "before_commit", "transaction_exit"]
     else:
         assert len(public_events) == len(observed) == 1
-        assert phases == ["vault_lock", "domain_event", "notification", "before_commit", "transaction_exit"]
+        assert phases == ["vault_lifecycle", "domain_event", "notification", "before_commit", "transaction_exit"]
         event_vault, event_kind, event_uri, event_actor, event_json = public_events[0]
         assert event_vault == vault_id
         assert event_kind == ("document.update" if operation == "replace" else "document.delete")

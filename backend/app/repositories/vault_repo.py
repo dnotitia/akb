@@ -26,6 +26,42 @@ async def lock_vault_for_child_write(conn, vault_id: uuid.UUID) -> bool:
     return locked_id is not None
 
 
+def _vault_lifecycle_key(vault_id: uuid.UUID) -> str:
+    return f"akb:vault-lifecycle:{vault_id}"
+
+
+async def share_vault_lifecycle(conn, vault_id: uuid.UUID) -> None:
+    """Keep the Vault's delete waiting until this transaction ends.
+
+    For a transaction that locks a row of the Vault before it reaches the
+    Vault row: a Native mutation, the derived worker's apply, a File's
+    confirmation or delete. Vault deletion locks the Vault row and then
+    deletes the Vault's rows, so such a transaction and the delete could each
+    hold what the other waited for. The delete takes this lock exclusively
+    before the Vault row (``hold_vault_lifecycle``): it waits for the
+    transactions already holding it, later ones wait behind it, and none of
+    them holds a row of the Vault while the delete holds the Vault row.
+
+    An advisory lock, not the Vault row: ``lock_vault_for_child_write`` held
+    for a whole transaction keeps a waiting ``FOR UPDATE`` of the Vault row
+    (an access change, an ownership transfer) out for as long as writers
+    overlap, because a share lock never queues behind it. Nothing but a Vault
+    delete waits for this one.
+    """
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))",
+        _vault_lifecycle_key(vault_id),
+    )
+
+
+async def hold_vault_lifecycle(conn, vault_id: uuid.UUID) -> None:
+    """Vault deletion only: wait for every holder of ``share_vault_lifecycle``, and keep new ones waiting."""
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        _vault_lifecycle_key(vault_id),
+    )
+
+
 class VaultRepository:
     def __init__(self, pool: asyncpg.Pool):
         self.pool = pool

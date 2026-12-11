@@ -68,6 +68,8 @@ def upload(monkeypatch):
 
     monkeypatch.setattr(fs, "measurement_enabled", lambda: False)
     monkeypatch.setattr(fs, "get_pool", AsyncMock(return_value=Pool()))
+    # The Vault's lifecycle lock is PostgreSQL's (tests/concurrency/test_vault_delete_lock_order.py).
+    monkeypatch.setattr(fs, "share_vault_lifecycle", AsyncMock())
     monkeypatch.setattr(fs.vault_files_repo, "lease_file_upload_confirmation", find)
     monkeypatch.setattr(fs.vault_files_repo, "find_by_id", find)
     monkeypatch.setattr(fs.vault_files_repo, "find_by_id_for_update", find)
