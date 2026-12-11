@@ -793,6 +793,60 @@ specifically; the proxy has its own log in
   also contains `/app/uv.lock`. `scripts/ci/check_image_lock.py IMAGE` reports
   any package in a built image that differs from the lock.
 
+### PostgreSQL 16.16 and pgvector 0.8.7
+
+- AKB's PostgreSQL image, `pgvector/pgvector:pg16`, is pinned to the digest
+  that carries PostgreSQL 16.16 and pgvector 0.8.7, up from 16.15 and 0.8.6.
+  The pin moves everywhere it is set: the Kubernetes StatefulSet, the Helm
+  default `postgres.image`, `deploy/postgres/Dockerfile` (which Compose,
+  `deploy/k8s/deploy.sh` and CI build), the all-in-one image, the LongMemEval
+  Compose file and the CI service container. The standalone-SSO Keycloak
+  database, `postgres:16-alpine`, moves from 16.14 to 16.16 in its Kubernetes
+  manifest, the Helm default `sso.postgres.image` and the broker-chain fixture.
+  The Keycloak image does not change.
+- Both moves stay within PostgreSQL 16: the server starts on the existing
+  data directory, and no dump and restore is needed. Each server restarts
+  once, onto its new image, when the change is applied. With Compose, rebuild
+  the `postgres` service (for example `docker compose build postgres`); the
+  next `up` recreates its container on the same volume. `deploy/k8s/deploy.sh`
+  builds the image under a new `akb-postgres` tag, the Kubernetes manifests
+  and Helm defaults name the new digests, and the all-in-one image built from
+  this version runs 16.16. Where you build `deploy/postgres` yourself and set
+  the result (Helm `postgres.image`, the Native overlay's `images` entry),
+  rebuild it from this checkout and set the new image; until then PostgreSQL
+  stays on the old one.
+- pgvector's [changelog](https://github.com/pgvector/pgvector/blob/v0.8.7/CHANGELOG.md)
+  lists two changes in 0.8.7: "Fixed buffer overflow with IVFFlat index
+  build" and "Fixed error with `avg` aggregate when no matching rows". AKB's
+  pgvector driver builds an HNSW index, not IVFFlat. The upstream upgrade
+  script from 0.8.6 to 0.8.7 only adds comments to the extension's objects, so
+  both fixes come with the server library that the restarted PostgreSQL loads.
+- An existing database keeps the version of the `vector` extension it already
+  has (0.8.6 if it was created on the previous image): AKB runs
+  `CREATE EXTENSION IF NOT EXISTS vector`, which leaves an installed extension
+  as it is, and never runs `ALTER EXTENSION`. A new database gets 0.8.7. To
+  record 0.8.7 in an existing database, run `ALTER EXTENSION vector UPDATE;`
+  in each database that has the extension, as its owner or a superuser. The
+  BM25 image keeps `vchord_bm25` 0.3.0 with the same patches, compiled against
+  the 16.16 headers.
+- The [16.16 release notes](https://www.postgresql.org/docs/release/16.16/)
+  ask for a REINDEX of btree indexes on `bpchar` columns and of
+  `gist_trgm_ops` indexes. AKB's schema has neither, and its table tools
+  create neither. The notes also recommend a REINDEX of GIN indexes "if you
+  suspect" that one of two GIN bugs the release fixes has damaged them: VACUUM
+  leaving dead entries behind, and posting-tree page deletion after an
+  incomplete page split. AKB's schema has two GIN indexes, `idx_documents_tags`
+  and `idx_vault_table_rows_data`; `REINDEX INDEX CONCURRENTLY` rebuilds
+  either without blocking writes. The release also fixes TOAST-table index
+  entries that could go missing after a `REINDEX CONCURRENTLY`, seen as
+  "missing chunk number" errors and repaired by a REINDEX. AKB never runs
+  REINDEX, so that concerns only a database where someone ran it by hand.
+- Keycloak creates its own schema; check its database against the same 16.16
+  notes. Because it moves from 16.14, the
+  [16.15 release notes](https://www.postgresql.org/docs/release/16.15/) apply
+  to it too; their REINDEX items concern `btree_gist` indexes and indexes on
+  `ltree` columns.
+
 ## 0.17.0 — 2026-10-19
 
 ### Accounts
