@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Render a link whose destination falls outside the link policy without an
+  `href` in the editor and viewer. Relative URLs and the `http`, `https`,
+  `mailto`, `tel`, and `akb` schemes stay navigable. The link text and
+  canonical Markdown are unchanged.
+
 - Keep section-toggle widgets attached to their own headings during visual
   heading-level and anchor changes. Editor-owned heading node views preserve
   live controls without cloning content or changing serialized Markdown.
