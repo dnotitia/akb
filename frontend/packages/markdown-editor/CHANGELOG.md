@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Render a link whose destination falls outside the link policy without an
+  `href` in the editor and viewer. The policy allows relative URLs and the
+  `http`, `https`, `mailto`, `tel`, and `akb` schemes; protocol-relative URLs
+  and every other scheme are refused, including mixed-case and
+  whitespace-split spellings. The link text and canonical Markdown are
+  unchanged, and clicking such a link in the editor no longer opens it.
 - Pin KaTeX 0.18.10, the newest non-deprecated release inside the peer range of
   `@tiptap/extension-mathematics`, so a Git dependency can be prepared with
   npm. GHSA-238p-pmpm-9mq7 affects releases before 0.18.2, and no advisory
