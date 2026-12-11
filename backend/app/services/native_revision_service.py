@@ -23,6 +23,7 @@ import asyncpg
 from app.exceptions import ConflictError, NotFoundError, ValidationError
 from app.repositories.events_repo import EventBuffer, emit_event
 from app.repositories.native_revision_repo import NativeRevisionRepository
+from app.repositories.vault_repo import share_vault_lifecycle
 from app.services import native_document_assets
 from app.services.m1_reference_payload_store import (
     M1ReferencePayloadStore,
@@ -149,6 +150,34 @@ def _admitted_before_preparing(method):
             return await method(self, **kwargs)
 
     return admitted
+
+
+@asynccontextmanager
+async def _lifecycle_transaction(conn: asyncpg.Connection, namespace_id: uuid.UUID):
+    """A transaction of this service, whose first lock is the Vault's lifecycle lock.
+
+    A mutation locks its Resource first. A Vault delete locks the Vault row and
+    deletes the Vault's rows, payloads and Resources among them. A mutation
+    whose commit checked the deferred foreign key to a payload the delete had
+    already deleted waited for the delete, while the delete waited for the
+    Resource, until PostgreSQL failed one of them. The delete now waits for the
+    mutation first (``share_vault_lifecycle``).
+
+    A writer that waited for a delete finds the Vault gone here, and while the
+    lock is held nothing deletes it.
+
+    Inside a caller's transaction, a savepoint as the M1 File bridge opens, the
+    lock is not taken: that caller took the Vault row, or this lock, before any
+    other row, and a delete locks the Vault row after this lock, so taking it
+    after the Vault row would take the two in the other order.
+    """
+    outermost = not conn.is_in_transaction()
+    async with conn.transaction():
+        if outermost:
+            await share_vault_lifecycle(conn, namespace_id)
+            if await conn.fetchval("SELECT 1 FROM vaults WHERE id = $1", namespace_id) is None:
+                raise NotFoundError("Vault", str(namespace_id))
+        yield
 
 
 class NativeRevisionService:
@@ -358,17 +387,18 @@ class NativeRevisionService:
     async def _authority_transaction(
         self, conn: asyncpg.Connection | None, *, namespace_id: uuid.UUID, surface: str,
     ):
-        """Use a caller-owned connection, or preserve ordinary create semantics.
+        """Use a caller-owned connection, or open a transaction of its own.
 
         A transaction of its own is admitted for the Vault first (see
-        ``_vault_write_admission``); a caller-owned one was admitted by its
-        caller.
+        ``_vault_write_admission``), and its first lock is the Vault's
+        lifecycle lock (``_lifecycle_transaction``). A caller-owned transaction
+        was admitted, and holds the Vault row, through its caller.
         """
         if conn is not None:
             yield conn
             return
         async with self._admitted_connection(namespace_id, surface) as acquired:
-            async with acquired.transaction():
+            async with _lifecycle_transaction(acquired, namespace_id):
                 yield acquired
 
     @staticmethod
@@ -875,7 +905,7 @@ class NativeRevisionService:
         activity_id = uuid.uuid4()
         intent_id = uuid.uuid4()
         async with self._admitted_connection(namespace_id, surface) as conn:
-            async with conn.transaction():
+            async with _lifecycle_transaction(conn, namespace_id):
                 await self.repository.lock_mutation(conn, namespace_id, mutation_id)
                 prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
                 if prior is not None:
@@ -1086,7 +1116,7 @@ class NativeRevisionService:
         intent_id = uuid.uuid4()
         try:
             async with self._admitted_connection(namespace_id, surface) as conn:
-                async with conn.transaction():
+                async with _lifecycle_transaction(conn, namespace_id):
                     await self.repository.lock_mutation(conn, namespace_id, mutation_id)
                     prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
                     if prior is not None:
@@ -1310,7 +1340,7 @@ class NativeRevisionService:
         intent_id = uuid.uuid4()
         try:
             async with self._admitted_connection(namespace_id, surface) as conn:
-                async with conn.transaction():
+                async with _lifecycle_transaction(conn, namespace_id):
                     await self.repository.lock_mutation(conn, namespace_id, mutation_id)
                     prior = await self.repository.find_mutation(conn, namespace_id, mutation_id)
                     if prior is not None:

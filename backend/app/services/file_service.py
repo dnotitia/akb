@@ -35,7 +35,7 @@ from app.exceptions import AKBError, ConflictError, NotFoundError, ValidationErr
 from app.repositories import vault_files_repo
 from app.repositories.document_repo import CollectionRepository
 from app.repositories.events_repo import emit_event
-from app.repositories.vault_repo import lock_vault_for_child_write
+from app.repositories.vault_repo import lock_vault_for_child_write, share_vault_lifecycle
 from app.services.adapters import s3_adapter
 from app.services.index_service import (
     build_file_chunk, delete_file_chunks, write_source_chunks,
@@ -914,6 +914,8 @@ class FileService:
         try:
             async with admitted_connection(pool, vault_id, vault=vault_name) as conn:
                 async with conn.transaction():
+                    # Before the File's row: a Vault delete waits for this first (share_vault_lifecycle).
+                    await share_vault_lifecycle(conn, vault_id)
                     locked = await vault_files_repo.find_by_id_for_update(conn, vault_id, fid)
                     if not locked:
                         raise NotFoundError("File", file_id)
@@ -1125,6 +1127,8 @@ class FileService:
 
         async with admitted_connection(pool, vault_id) as conn:
             async with conn.transaction():
+                # Before the File's row: a Vault delete waits for this first (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 locked = await vault_files_repo.find_by_id_for_update(conn, vault_id, fid)
                 if locked is None:
                     raise NotFoundError("File", file_id)
@@ -1497,6 +1501,8 @@ class FileService:
         # missing-blob row). The outbox row carries the s3_key.
         async with admitted_connection(pool, vault_id) as conn:
             async with conn.transaction():
+                # Before the File's row: a Vault delete waits for this first (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 # Serialize with confirm_replace.  Reading the key before this
                 # transaction can enqueue a stale object if a replacement wins
                 # the race, leaving the newly published object orphaned.
@@ -1630,6 +1636,10 @@ async def index_file_metadata(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Before the File's chunk: a Vault delete waits for this first
+            # (share_vault_lifecycle). The new chunk's foreign key reaches the
+            # Vault row after the old chunk is gone.
+            await share_vault_lifecycle(conn, vault_id)
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 f"akb:index:file:{file_id}",

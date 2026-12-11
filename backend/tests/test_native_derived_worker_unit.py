@@ -480,6 +480,8 @@ class _RewriteConn:
         self.resource = resource
         self.previous_path = previous_path
         self.executed: list[str] = []
+        # Every statement in order, the Vault lifecycle lock as ("vault lifecycle", id).
+        self.statements: list = []
 
     def transaction(self):
         @asynccontextmanager
@@ -488,14 +490,17 @@ class _RewriteConn:
 
         return _tx()
 
-    async def fetchrow(self, _query, *_args):
+    async def fetchrow(self, query, *_args):
+        self.statements.append(query)
         return self.resource
 
-    async def fetchval(self, _query, *_args):
+    async def fetchval(self, query, *_args):
+        self.statements.append(query)
         return self.previous_path
 
     async def execute(self, query, *_args):
         self.executed.append(query)
+        self.statements.append(query)
         return "OK"
 
 
@@ -547,6 +552,10 @@ def _stubbed_rewrite(monkeypatch):
     async def _enqueue(*_args, **_kwargs):
         return None
 
+    async def _share_lifecycle(conn, vault_id):
+        conn.statements.append(("vault lifecycle", vault_id))
+
+    monkeypatch.setattr(native_derived_worker, "share_vault_lifecycle", _share_lifecycle)
     monkeypatch.setattr(native_derived_worker, "store_document_relations", _store)
     monkeypatch.setattr(native_derived_worker, "delete_native_document_edges", _delete_all)
     monkeypatch.setattr(native_derived_worker.delete_worker, "enqueue_source_deletes", _enqueue)
@@ -659,3 +668,34 @@ async def test_a_deleted_file_leaves_the_document_graph_alone(_stubbed_rewrite):
     await worker._apply_delete(intent)
 
     assert _stubbed_rewrite["all_deleted"] == []
+
+
+@pytest.mark.parametrize("lifecycle", ["live", "deleted"])
+async def test_an_apply_takes_the_vault_lifecycle_lock_before_the_resource(_stubbed_rewrite, lifecycle):
+    """A Vault delete waits for an apply that holds this lock, before it locks the Vault row.
+
+    The live-PostgreSQL proof is tests/concurrency/test_vault_delete_lock_order.py.
+    """
+    resource_id, namespace_id, revision_id = uuid.uuid4(), uuid.uuid4(), "rev-5"
+    conn = _RewriteConn(
+        {
+            "lifecycle": lifecycle,
+            "head_revision_id": revision_id,
+            "current_path": "specs/a.md",
+            "surface": "document",
+            "vault_name": "measure",
+        },
+        previous_path=None,
+    )
+    worker = NativeDerivedWorker(pool=_rewrite_pool(conn))
+    intent = _document_intent(resource_id, namespace_id, revision_id)
+
+    if lifecycle == "live":
+        await worker._apply_live(
+            intent, {"vault_name": "measure", "current_path": "specs/a.md", "resource_id": resource_id},
+        )
+    else:
+        await worker._apply_delete(intent)
+
+    assert conn.statements[0] == ("vault lifecycle", namespace_id)
+    assert "native_resources" in conn.statements[1]

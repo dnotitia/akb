@@ -32,6 +32,7 @@ from typing import NamedTuple
 import asyncpg
 
 from app.db.postgres import get_pool
+from app.repositories.vault_repo import share_vault_lifecycle
 from app.services import delete_worker
 from app.services._backfill import MAX_RETRIES, next_attempt_delay
 from app.services.document_service import _parse_markdown
@@ -420,6 +421,13 @@ class NativeDerivedWorker:
     that outlived its lease, after which the intent was abandoned and
     re-opened, or claimed again, changes nothing; the current claim does the
     work.
+
+    An apply transaction takes the Vault's lifecycle lock before the Resource
+    (`share_vault_lifecycle`). A Vault delete locks the Vault row and then
+    cascades into its Resources; an apply that held the Resource reached the
+    Vault row only through the foreign key of the first row it inserted, and
+    the two waited for each other until PostgreSQL failed one of them as a
+    deadlock. The delete now waits for the apply first.
     """
 
     def __init__(self, pool: asyncpg.Pool):
@@ -431,10 +439,16 @@ class NativeDerivedWorker:
                 # Every Head mutation publishes an intent in the authority
                 # transaction. Older pending intents for the same Resource can
                 # therefore be closed without materializing stale revisions.
+                #
+                # Closing skips an intent another transaction holds, and a
+                # later claim closes it: a claim that waited for one would
+                # hold the intents it had already closed, and a Vault delete
+                # removes the same intents in an order of its own, so the two
+                # could wait for each other.
                 await conn.execute(
                     """
                     WITH ranked AS (
-                        SELECT i.intent_id, r.surface,
+                        SELECT i.intent_id,
                                row_number() OVER (
                                    PARTITION BY i.resource_id
                                    ORDER BY i.occurred_at DESC, i.intent_id DESC
@@ -442,6 +456,12 @@ class NativeDerivedWorker:
                           FROM native_invalidation_intents i
                           JOIN native_resources r ON r.resource_id = i.resource_id
                          WHERE i.completed_at IS NULL
+                    ), stale AS (
+                        SELECT i.intent_id
+                          FROM native_invalidation_intents i
+                          JOIN ranked r ON r.intent_id = i.intent_id
+                         WHERE r.position > 1 AND i.completed_at IS NULL
+                           FOR UPDATE OF i SKIP LOCKED
                     )
                     UPDATE native_invalidation_intents i
                        SET completed_at = NOW(),
@@ -451,8 +471,8 @@ class NativeDerivedWorker:
                            claimed_at = NULL,
                            next_attempt_at = NULL,
                            last_error = NULL
-                      FROM ranked r
-                     WHERE i.intent_id = r.intent_id AND r.position > 1
+                      FROM stale s
+                     WHERE i.intent_id = s.intent_id
                     """,
                     SELECTED_DELIVERY,
                 )
@@ -642,6 +662,7 @@ class NativeDerivedWorker:
     async def _apply_delete(self, intent: dict) -> None:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await share_vault_lifecycle(conn, intent["namespace_id"])
                 resource = await conn.fetchrow(
                     """
                     SELECT r.lifecycle, r.head_revision_id, r.current_path, r.surface,
@@ -733,6 +754,7 @@ class NativeDerivedWorker:
         )
         async with self.pool.acquire() as conn:
             async with conn.transaction():
+                await share_vault_lifecycle(conn, intent["namespace_id"])
                 resource = await conn.fetchrow(
                     """
                     SELECT lifecycle, head_revision_id, current_path

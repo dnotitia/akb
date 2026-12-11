@@ -24,6 +24,7 @@ from app.models.vault_scope import VaultScope, current_token_uuid, current_vault
 from app.repositories import vault_write_policy_repo as write_policy_repo
 from app.repositories.events_repo import EventBuffer, deferred_events, emit_event
 from app.repositories.vault_files_repo import confirmed_file_predicate
+from app.repositories.vault_repo import hold_vault_lifecycle
 from app.services.access_contributions import (
     DIRECT_SOURCE_KEY,
     ROLE_HIERARCHY,
@@ -2079,12 +2080,20 @@ async def delete_vault(user_id: str, vault_name: str) -> dict:
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with role_authority_transaction(conn):
+            located = await conn.fetchval("SELECT id FROM vaults WHERE name = $1", vault_name)
+            if located is None:
+                return err(f"Vault not found: {vault_name}", code=NOT_FOUND)
+            # Before the Vault row: wait for the transactions that lock rows of
+            # the Vault before they reach the Vault row, and keep new ones
+            # waiting (share_vault_lifecycle). Holding the Vault row while the
+            # deletes below waited for one of them deadlocked with it.
+            await hold_vault_lifecycle(conn, located)
             # Lock before enumerating object keys. Image uploads register a
             # pending row before PUT and revalidate this lock at finalization,
             # so the sweep includes every key that can become readable.
             vault = await conn.fetchrow(
-                "SELECT id, git_path FROM vaults WHERE name = $1 FOR UPDATE",
-                vault_name,
+                "SELECT id, git_path FROM vaults WHERE id = $1 AND name = $2 FOR UPDATE",
+                located, vault_name,
             )
             if not vault:
                 return err(f"Vault not found: {vault_name}", code=NOT_FOUND)

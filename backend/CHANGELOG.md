@@ -7,6 +7,26 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- Deleting a Vault while its documents are indexed or written no longer fails
+  with a deadlock (HTTP 500). The delete locks the Vault row and then deletes
+  the Vault's rows. Several writers locked one of those rows first and needed
+  a row the delete held only later:
+  - the derived worker that indexes Native documents and Files;
+  - a Native document's update or move, and the edge relink after a move;
+  - a File's confirmation, replacement or delete;
+  - the re-index of a File's or a table's metadata chunk.
+
+  The delete and such a writer waited for each other until PostgreSQL failed
+  one of them. These writers now take a per-Vault lifecycle lock first (a
+  shared, transaction-level advisory lock), and the delete takes it
+  exclusively before the Vault row. The delete waits for the writers already
+  running; a writer that starts later waits for the delete and then finds the
+  Vault gone (a Native document write answers not found). Access changes and
+  the other locks of the Vault row do not take
+  this lock, so they do not wait for these writers. The derived worker also no
+  longer waits for an intent another transaction holds when it closes a
+  document's older intents; a later pass closes it.
+
 - A burst of writes to one Vault no longer takes the whole database pool.
   Transactions that write a Vault's events wait for that Vault's event lock,
   and they used to wait holding their pool connection, so requests for other
