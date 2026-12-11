@@ -14,10 +14,11 @@
 
 ## F22 · P2 — Read-only Table 긴 셀의 키보드 접근
 
-- 범위: `frontend/src/pages/table.tsx, cell inspector`
+- 범위: `frontend/src/pages/table.tsx, table-cell-expanded` (처음에는 `cell inspector`)
 - 작업: hover만으로 열리는 원문을 포커스·키보드·터치로도 제공한다. grid 전체 행에 무의미한 tab stop을 늘리지 않도록 설계한다.
 - 완료 조건·검증: reader의 긴 값 보기·copy·Escape·포커스 복귀, 짧은 값과 긴 JSON/텍스트를 검증한다.
 - 상태: 완료 — roving cell focus, Enter/터치 원문 inspector, Copy·Escape·포커스 복원. Read-only 사용자도 긴 값을 확인할 수 있다.
+- 후속(2026-12): 원문 inspector를 셀 안에서 펼치는 방식으로 바꿨다(dnotitia/akb#740). Enter·Space나 터치로 셀이 그 자리에서 펼쳐지고, 행은 늘어나지만 열 너비는 그대로다. Copy value·Collapse·Escape 뒤에는 포커스가 셀로 돌아온다. 셀의 접근 가능한 이름은 값이다. 위치와 Enter 안내는 설명(`aria-description`)으로 옮겨, 화살표로 이동할 때 스크린리더가 값을 읽는다.
 
 ## F23 · P2 — Table URL query와 Back 복원
 

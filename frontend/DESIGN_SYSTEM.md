@@ -1785,6 +1785,8 @@ an `sr-only` summary, never the only signal.
   covers the grid: the cells share one roving tab stop, arrow keys and Home/End
   (with Ctrl, the first or last row) move it, and Enter or Space expands the
   focused cell in place; a press expands a cell whose value is partly hidden.
+  A cell's accessible name is its value, so moving between cells reads the
+  values; its row, column and the Enter hint are its description.
   The cell then shows the full value (indented JSON, or text with its line
   breaks), selectable, with Copy value and Collapse, and scrolls inside itself
   past about half the viewport; the row grows and the column keeps its width.

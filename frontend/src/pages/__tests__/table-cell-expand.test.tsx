@@ -118,18 +118,26 @@ async function gridReady() {
   await screen.findByText("API outage");
 }
 
-/** How the grid names a data cell, by its column and 1-based row number. */
-function cellName(columnName: string, rowNumber = 1) {
+/** How the grid describes a data cell, by its column and 1-based row number. Its name is its value. */
+function cellDescription(columnName: string, rowNumber = 1) {
   return `Row ${rowNumber}, ${columnName}. Press Enter to inspect full value.`;
 }
 
-/** A data cell: the <td> that holds the grid's roving tab stop when focused. */
+/**
+ * A data cell: the <td> that holds the grid's roving tab stop when focused,
+ * found by its description. ByRole's `description` option does not read
+ * `aria-description` in this version of Testing Library, so the attribute is
+ * matched; the jest-dom matchers do read it.
+ */
 function cell(columnName: string, rowNumber = 1) {
-  return screen.getByRole("cell", { name: cellName(columnName, rowNumber) });
+  const description = cellDescription(columnName, rowNumber);
+  const found = dataCells().filter((candidate) => candidate.getAttribute("aria-description") === description);
+  if (found.length !== 1) throw new Error(`${found.length} data cells are described as "${description}"`);
+  return found[0];
 }
 
 function findCell(columnName: string, rowNumber = 1) {
-  return screen.findByRole("cell", { name: cellName(columnName, rowNumber) });
+  return waitFor(() => cell(columnName, rowNumber));
 }
 
 /** The expanded value region of a cell. */
@@ -605,6 +613,18 @@ describe("table cell expansion", () => {
     expect(valueRegion("notes").textContent).toBe(notes);
   });
 
+  it("names a cell by its value and describes its place and what Enter does", async () => {
+    renderTable();
+    await gridReady();
+    // A screen reader moving with the arrow keys reads the value first; the
+    // cell used to be labelled with its place, which replaced the value.
+    const title = cell("title");
+    expect(title).not.toHaveAttribute("aria-label");
+    expect(title).toHaveAccessibleName("API outage");
+    expect(title).toHaveAccessibleDescription(cellDescription("title"));
+    expect(cell("notes")).toHaveAccessibleName(CAPPED);
+  });
+
   it("leaves a fully visible value as plain text that a press does not expand", async () => {
     const user = userEvent.setup();
     renderTable();
@@ -633,6 +653,7 @@ describe("table cell expansion", () => {
     await screen.findByText(rowId);
     const [, empty] = dataCells();
     expect(empty).toHaveTextContent("Empty");
+    expect(empty).toHaveAccessibleName("Empty");
     expect(within(empty).getByText("Empty")).toHaveClass("sr-only");
     expect(within(empty).queryByRole("button")).not.toBeInTheDocument();
     expect(empty).not.toHaveClass("cursor-pointer");
@@ -664,12 +685,12 @@ describe("table cell expansion", () => {
       expect(cellWithText("6ab163e8")).not.toHaveClass("cursor-pointer");
 
       // The hover tooltip still appears, outside the cell, whose name stays
-      // the grid's own.
+      // its value.
       await user.hover(within(title).getByText("API outage"));
       const tooltip = await screen.findByRole("tooltip");
       expect(tooltip).toHaveTextContent("API outage");
       expect(title).not.toContainElement(tooltip);
-      expect(title).toHaveAccessibleName(cellName("title"));
+      expect(title).toHaveAccessibleName("API outage");
 
       await user.click(title);
       expect(valueRegion("title")).toHaveFocus();
