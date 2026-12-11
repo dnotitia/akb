@@ -32,6 +32,7 @@ from app.exceptions import (
 from app.repositories import table_data_repo, table_registry_repo
 from app.repositories.document_repo import CollectionRepository
 from app.repositories.events_repo import EventBuffer, emit_event
+from app.repositories.vault_repo import share_vault_lifecycle
 from app.services.index_service import (
     build_table_chunk, delete_table_chunks, write_source_chunks,
 )
@@ -622,6 +623,10 @@ async def index_table_metadata(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Before the table's chunk: a Vault delete waits for this first
+            # (share_vault_lifecycle). The new chunk's foreign key reaches the
+            # Vault row after the old chunk is gone.
+            await share_vault_lifecycle(conn, vault_id)
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 f"akb:index:table:{table_id}",

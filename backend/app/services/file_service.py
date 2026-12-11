@@ -1636,6 +1636,10 @@ async def index_file_metadata(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Before the File's chunk: a Vault delete waits for this first
+            # (share_vault_lifecycle). The new chunk's foreign key reaches the
+            # Vault row after the old chunk is gone.
+            await share_vault_lifecycle(conn, vault_id)
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 f"akb:index:file:{file_id}",

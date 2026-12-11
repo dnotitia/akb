@@ -35,9 +35,10 @@ async def share_vault_lifecycle(conn, vault_id: uuid.UUID) -> None:
 
     For a transaction that locks a row of the Vault before it reaches the
     Vault row: a Native mutation, the derived worker's apply, a File's
-    confirmation or delete. Vault deletion locks the Vault row and then
-    deletes the Vault's rows, so such a transaction and the delete could each
-    hold what the other waited for. The delete takes this lock exclusively
+    confirmation or delete, a File's or a table's re-index. Vault deletion
+    locks the Vault row and then deletes the Vault's rows, so such a
+    transaction and the delete could each hold what the other waited for.
+    The delete takes this lock exclusively
     before the Vault row (``hold_vault_lifecycle``): it waits for the
     transactions already holding it, later ones wait behind it, and none of
     them holds a row of the Vault while the delete holds the Vault row.

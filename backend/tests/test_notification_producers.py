@@ -133,6 +133,10 @@ async def test_native_publication_enqueues_before_commit_on_authority_connection
 
     async def fetchval(query, *args):
         assert in_transaction
+        if query == "SELECT 1 FROM vaults WHERE id = $1":
+            # The Vault is still there, read under its lifecycle lock.
+            assert args == (vault_id,) and phases == ["vault_lifecycle"]
+            return 1
         if query == "SELECT name FROM vaults WHERE id = $1":
             assert args == (vault_id,)
             return "native-notifications"
@@ -200,7 +204,7 @@ async def test_native_publication_enqueues_before_commit_on_authority_connection
     if surface == "file":
         assert observed == []
         assert public_events == []
-        conn.fetchval.assert_not_awaited()
+        conn.fetchval.assert_awaited_once()  # the Vault check, and nothing else
         assert phases == ["vault_lifecycle", "before_commit", "transaction_exit"]
     else:
         assert len(public_events) == len(observed) == 1

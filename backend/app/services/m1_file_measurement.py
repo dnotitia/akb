@@ -16,7 +16,7 @@ from app.db.postgres import get_pool
 from app.exceptions import AKBError, ConflictError, NotFoundError, ValidationError
 from app.repositories import vault_files_repo
 from app.repositories.document_repo import CollectionRepository
-from app.repositories.vault_repo import lock_vault_for_child_write
+from app.repositories.vault_repo import lock_vault_for_child_write, share_vault_lifecycle
 from app.services.adapters import s3_adapter
 from app.services.m1_binary_store import BinaryStore, FilesystemCAS, PreparedBinary, S3CAS
 from app.services.m1_pg_body_store import M1_PG_TEXT_MAX_BYTES, M1PgBodyStore
@@ -546,6 +546,9 @@ class MeasurementFileService:
         pool = await get_pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
+                # Before the File's row: a Vault delete waits for this first
+                # (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 row = await vault_files_repo.find_measurement_by_id(conn, vault_id, fid)
                 if row is None:
                     raise NotFoundError("File", file_id)

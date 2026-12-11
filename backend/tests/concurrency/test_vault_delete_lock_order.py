@@ -7,7 +7,8 @@ rows first, and needed a row the delete had taken only later, waited for the
 delete while the delete waited for it. PostgreSQL's deadlock detection then
 failed one of the two, and a failed delete was an HTTP 500. The derived worker
 that indexes Native documents did this, and so did a Native document update or
-move, the move's edge relink, and a File delete.
+move, the move's edge relink, a File delete, and the re-index of a File's or a
+table's metadata chunk.
 
 Each of them now takes the Vault's lifecycle lock first
 (``share_vault_lifecycle``), and the delete takes it exclusively before the
@@ -283,6 +284,63 @@ async def test_a_vault_delete_waits_for_a_file_delete_holding_the_file(
 
         assert deleted == {"deleted": True, "vault": vault["name"]}
         assert not isinstance(removed, BaseException), repr(removed)
+        await _assert_nothing_of_the_vault_is_left(pool, vault["id"])
+
+
+@pytest.mark.parametrize("source", ["file", "table"])
+async def test_a_vault_delete_waits_for_a_reindex_replacing_a_chunk(
+    application_schema_template, monkeypatch, tmp_path, source,
+):
+    """A File's or a table's re-index, paused once its old chunk is gone, commits first.
+
+    The re-index deletes the old chunk and inserts the new one, whose foreign
+    key reaches the Vault row; the Vault delete deletes the same chunk while it
+    holds the Vault row. A File's re-index runs right after a replacement
+    commits, which is when a Vault delete queued behind the replacement starts.
+    """
+    from app.services import index_service
+    from app.services.file_service import index_file_metadata
+    from app.services.table_service import index_table_metadata
+
+    async with _native_vault(application_schema_template, monkeypatch, tmp_path) as vault:
+        pool, source_id = vault["pool"], uuid.uuid4()
+        if source == "file":
+            await pool.execute(
+                "INSERT INTO vault_files (id, vault_id, name, s3_key, mime_type, size_bytes, created_at)"
+                " VALUES ($1, $2, 'f.bin', $3, 'application/octet-stream', 0, NOW())",
+                source_id, vault["id"], f"lock-order/{source_id}",
+            )
+            reindex = index_file_metadata(
+                str(source_id), vault["id"], vault["name"], "", "f.bin", "application/octet-stream", 0, "",
+            )
+        else:
+            await pool.execute(
+                "INSERT INTO vault_tables (id, vault_id, name, description, columns, created_at)"
+                " VALUES ($1, $2, 't', '', '[]'::jsonb, NOW())",
+                source_id, vault["id"],
+            )
+            reindex = index_table_metadata(str(source_id), vault["id"], vault["name"], "t", "", [])
+        await pool.execute(
+            "INSERT INTO chunks (id, source_type, source_id, vault_id, chunk_index, content)"
+            " VALUES (gen_random_uuid(), $1, $2, $3, 0, 'old')",
+            source, source_id, vault["id"],
+        )
+        holding, release = asyncio.Event(), asyncio.Event()
+        drop = index_service._drop_source_chunks_with_outbox
+
+        async def paused(conn, source_type, dropped_id):
+            dropped = await drop(conn, source_type, dropped_id)
+            if not holding.is_set():  # the re-index's drop, not the Vault delete's
+                holding.set()
+                await release.wait()
+            return dropped
+
+        monkeypatch.setattr(index_service, "_drop_source_chunks_with_outbox", paused)
+
+        indexed, deleted = await _delete_while_paused(vault, reindex, holding, release)
+
+        assert deleted == {"deleted": True, "vault": vault["name"]}
+        assert not isinstance(indexed, BaseException), repr(indexed)
         await _assert_nothing_of_the_vault_is_left(pool, vault["id"])
 
 

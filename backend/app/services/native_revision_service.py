@@ -163,15 +163,20 @@ async def _lifecycle_transaction(conn: asyncpg.Connection, namespace_id: uuid.UU
     Resource, until PostgreSQL failed one of them. The delete now waits for the
     mutation first (``share_vault_lifecycle``).
 
+    A writer that waited for a delete finds the Vault gone here, and while the
+    lock is held nothing deletes it.
+
     Inside a caller's transaction, a savepoint as the M1 File bridge opens, the
-    lock is not taken: that caller holds the Vault row, which a delete locks
-    after the lifecycle lock, so taking it there would take the two in the
-    other order.
+    lock is not taken: that caller took the Vault row, or this lock, before any
+    other row, and a delete locks the Vault row after this lock, so taking it
+    after the Vault row would take the two in the other order.
     """
     outermost = not conn.is_in_transaction()
     async with conn.transaction():
         if outermost:
             await share_vault_lifecycle(conn, namespace_id)
+            if await conn.fetchval("SELECT 1 FROM vaults WHERE id = $1", namespace_id) is None:
+                raise NotFoundError("Vault", str(namespace_id))
         yield
 
 
