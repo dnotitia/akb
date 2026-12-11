@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Accept Node 24 as well as Node 22, so a pnpm Git dependency installs on
+  Node 24. The package `.npmrc` lets npm prepare it although
+  `@tiptap/extension-mathematics` still lists KaTeX only up to 0.18.
+
 - Render a link whose destination falls outside the link policy without an
   `href` in the editor and viewer. Relative URLs and the `http`, `https`,
   `mailto`, `tel`, and `akb` schemes stay navigable. The link text and

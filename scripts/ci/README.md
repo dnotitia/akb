@@ -394,7 +394,8 @@ and `uv`. Prepare the Node dependencies for the suite you select.
 
 - For `mcp` and `runtime`, use the Node version in `.nvmrc`. Run
   `(cd packages/akb-mcp-client && npm ci)` to install the Inspector dependency.
-- For `frontend`, use the Node and pnpm versions in `frontend/package.json`.
+- For `frontend`, use the Node version in `.nvmrc` and the pnpm version in
+  `frontend/package.json`.
   Run `(cd frontend && pnpm install --frozen-lockfile && pnpm exec playwright install chromium)`.
 
 Generate private fixture credentials and name a directory for the runtime logs.

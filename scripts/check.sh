@@ -29,7 +29,7 @@ step "preflight (analyzer parsers, node deps)"
 
 node --input-type=module -e '
 import { readFileSync } from "node:fs";
-const required = JSON.parse(readFileSync("frontend/package.json", "utf8")).engines.node;
+const required = readFileSync(".nvmrc", "utf8").trim();
 if (process.versions.node !== required) {
   console.error(`Node.js ${required} is required for repository checks; found ${process.versions.node}`);
   process.exit(1);
