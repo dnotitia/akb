@@ -462,8 +462,10 @@ export const handlers = [
       typeof body.expected_commit === "string" &&
       body.expected_commit !== latest.current_commit
     ) {
+      // Same envelope as the server: a top-level code beside a string detail.
+      const message = `current_commit moved: expected ${body.expected_commit}, actual ${latest.current_commit}`;
       return HttpResponse.json(
-        { detail: { message: "current_commit moved", code: "conflict" } },
+        { message, error: message, code: "conflict", detail: message },
         { status: 409 },
       );
     }

@@ -1056,7 +1056,9 @@ describe("DocumentPage view toggle", () => {
     getDocumentMock.mockResolvedValue(latest);
     updateDocumentMock.mockRejectedValueOnce(new ApiError("revision moved", 409, { code: "conflict" }));
     await user.click(screen.getByRole("button", { name: "Save changes" }));
-    await user.click(await screen.findByRole("button", { name: "Apply draft to latest" }));
+    const apply = await screen.findByRole("button", { name: "Apply draft to latest" });
+    expect(screen.queryByText(/will replace the body/)).not.toBeInTheDocument();
+    await user.click(apply);
     expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("New server title");
     expect(screen.getByRole("textbox", { name: "Document body (markdown)" })).toHaveValue("New server body");
     expect(screen.getByRole("textbox", { name: "Domain" })).toHaveValue("server domain");
@@ -1897,7 +1899,7 @@ describe("DocumentPage view toggle", () => {
     expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("DocTitle");
   });
 
-  it("shows a three-way OCC conflict, preserves the image draft, and rebases only explicitly", async () => {
+  it("reports a revision conflict, preserves the image draft, and rebases only explicitly", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "owner" });
     let serverDoc = makeDoc();
@@ -1923,9 +1925,10 @@ describe("DocumentPage view toggle", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
 
     expect(await screen.findByText("This document changed on the server")).toBeInTheDocument();
-    expect(screen.getByText("Original base")).toBeInTheDocument();
-    expect(screen.getByText("Your draft")).toBeInTheDocument();
-    expect(screen.getByText("Latest server version")).toBeInTheDocument();
+    expect(screen.getByText(/saving it will replace the body now on the server/)).toBeInTheDocument();
+    const latestLink = screen.getByRole("link", { name: /Open latest version/ });
+    expect(latestLink).toHaveAttribute("href", "/vault/v/doc/notes%2Fhello.md");
+    expect(latestLink).toHaveAttribute("target", "_blank");
     expect(editor).toHaveValue("Local image draft");
     expect(updateDocumentMock).toHaveBeenNthCalledWith(
       1,
@@ -1946,6 +1949,28 @@ describe("DocumentPage view toggle", () => {
       ),
     );
     expect(discardAssetMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict and the draft when the latest version cannot be read", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "owner" });
+    updateDocumentMock.mockRejectedValueOnce(new ApiError("revision moved", 409, { code: "conflict" }));
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const editor = await screen.findByRole("textbox", { name: "Document body (markdown)" });
+    await user.clear(editor);
+    await user.type(editor, "Local draft");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(await screen.findByText("This document changed on the server")).toBeInTheDocument();
+
+    getDocumentMock.mockRejectedValueOnce(new Error("offline"));
+    await user.click(screen.getByRole("button", { name: "Apply draft to latest" }));
+
+    expect(await screen.findByText(/latest version could not be loaded/)).toBeInTheDocument();
+    expect(screen.getByText("This document changed on the server")).toBeInTheDocument();
+    expect(editor).toHaveValue("Local draft");
+    expect(updateDocumentMock).toHaveBeenCalledTimes(1);
   });
 
   it("restores the same valid draft after a failed save and reopening the document", async () => {

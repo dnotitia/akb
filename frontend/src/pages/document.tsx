@@ -92,10 +92,7 @@ import { DocumentMoveDialog } from "@/components/document-move-dialog";
 import { DocumentRenameDialog } from "@/components/document-rename-dialog";
 import { ArchiveVerificationError, changeDocumentArchiveState, checkDocumentArchiveState, documentArchiveDisabledReason } from "@/lib/document-archive";
 import { DocumentTitleConflictNotice } from "@/components/document-title-conflict-notice";
-import {
-  DocumentConflictNotice,
-  type DocumentConflictSnapshot,
-} from "@/components/document-conflict-notice";
+import { DocumentConflictNotice } from "@/components/document-conflict-notice";
 import {
   clearDocumentEditDraft,
   createDocumentEditDraftId,
@@ -308,13 +305,7 @@ function DocumentPageContent({
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [moveNotice, setMoveNotice] = useState<{ collection: string } | null>(null);
   const [editBaseCommit, setEditBaseCommit] = useState<string | null>(null);
-  const [latestServerDocument, setLatestServerDocument] = useState<any>(null);
-  const [saveConflict, setSaveConflict] = useState<{
-    base: DocumentConflictSnapshot;
-    local: DocumentConflictSnapshot;
-    latest: DocumentConflictSnapshot | null;
-    latestError?: string;
-  } | null>(null);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [rebasing, setRebasing] = useState(false);
   const [draftStatus, setDraftStatus] = useState<
     "idle" | "restored" | "saving" | "saved" | "error" | "expired" | "incompatible" | "unavailable"
@@ -336,8 +327,6 @@ function DocumentPageContent({
   const skipNextDraftSaveRef = useRef(false);
   const restoredDraftRevisionRef = useRef<number | null>(null);
   const draftRevisionRef = useRef(0);
-  const latestServerDocumentRef = useRef<any>(null);
-  const latestServerErrorRef = useRef("");
   const storageSaveTimerRef = useRef<number | null>(null);
   const latestDraftInputRef = useRef<DocumentEditDraftInput | null>(null);
   const editingSnapshotRef = useRef({
@@ -403,12 +392,6 @@ function DocumentPageContent({
   function setBaseCommit(commit: string | null) {
     editBaseCommitRef.current = commit;
     setEditBaseCommit(commit);
-  }
-
-  function setLatestServer(document: any, error = "") {
-    latestServerDocumentRef.current = document;
-    latestServerErrorRef.current = error;
-    setLatestServerDocument(document);
   }
 
   function currentDraftInput(
@@ -778,7 +761,7 @@ function DocumentPageContent({
         draftStatus === "saved" ||
         draftStatus === "error" ||
         draftStatus === "expired" ||
-        saveConflict !== null);
+        saveConflict);
 
     if (identityChanged) {
       documentIdentityRef.current = identity;
@@ -790,8 +773,7 @@ function DocumentPageContent({
       setBodyError("");
       setTitleTouched(false);
       setServerTitleConflict(null);
-      setSaveConflict(null);
-      setLatestServer(null);
+      setSaveConflict(false);
       setDraftRecovery(null);
       setDraftStatus("idle");
       setDraftNotice("");
@@ -810,14 +792,7 @@ function DocumentPageContent({
       hydratedKey.current = null;
       setBaseCommit(validRevision(d.current_commit) ? d.current_commit : null);
       setEditorKey((k) => k + 1);
-    } else if (preserveEditState) {
-      if (
-        validRevision(d.current_commit) &&
-        d.current_commit !== editBaseCommitRef.current
-      ) {
-        setLatestServer(d);
-      }
-    } else {
+    } else if (!preserveEditState) {
       // A clean editor can follow an external refresh. Once the user has a
       // dirty draft, this branch is never used, so the base revision remains
       // pinned until the user explicitly reapplies it to the latest version.
@@ -1079,35 +1054,15 @@ function DocumentPageContent({
     window.requestAnimationFrame(() => titleConflictRef.current?.focus());
   }
 
-  function makeConflictSnapshot(
-    label: string,
-    commit: string | null,
-    title: string,
-    body: string,
-    details?: DocumentDetailsValues,
-  ): DocumentConflictSnapshot {
-    return { label, commit, title, body, details };
-  }
-
-  async function readLatestForConflict(): Promise<any | null> {
-    try {
-      const latest = await getDocument(name!, docId);
-      setLatestServer(latest);
-      return latest;
-    } catch {
-      setLatestServer(
-        null,
-        "The latest version could not be loaded. Your draft remains available.",
-      );
-      return null;
-    }
-  }
-
   async function applyDraftToLatest() {
-    const latest = latestServerDocument || (await readLatestForConflict());
-    if (!latest || !validRevision(latest.current_commit)) return;
     setRebasing(true);
     try {
+      // Read at the moment of the choice: an earlier read could already be stale.
+      const latest = await getDocument(name!, docId).catch(() => null);
+      if (!latest || !validRevision(latest.current_commit)) {
+        setBodyError("The latest version could not be loaded. Your draft is still here; try again.");
+        return;
+      }
       const baseBody = typeof latest.content === "string" ? latest.content : "";
       const baseTitle = typeof latest.title === "string" ? latest.title : "";
       const nextBody = contentChanged ? editingContent : baseBody;
@@ -1131,8 +1086,7 @@ function DocumentPageContent({
         ["document", name, docId, undefined, currentUser?.user_id, accessRevision],
         latest,
       );
-      setLatestServer(null);
-      setSaveConflict(null);
+      setSaveConflict(false);
       setBodyError("");
       persistEditDraft({
         baseCommit: latest.current_commit,
@@ -1236,8 +1190,7 @@ function DocumentPageContent({
       if (!hasFollowupEdits) setEditingTitle(titleToSave);
       setTitleTouched(false);
       setServerTitleConflict(null);
-      setSaveConflict(null);
-      setLatestServer(null);
+      setSaveConflict(false);
       if (hasFollowupEdits) {
         // Keep later edits in a new draft whose base is the commit that just
         // succeeded. The accepted snapshot alone is the one being claimed.
@@ -1298,33 +1251,7 @@ function DocumentPageContent({
         return;
       }
       if (isRevisionConflict(e)) {
-        const latest = await readLatestForConflict();
-        setSaveConflict({
-          base: makeConflictSnapshot(
-            "Original base",
-            baseCommit,
-            originalTitle,
-            originalContent,
-            originalDetails,
-          ),
-          local: makeConflictSnapshot(
-            "Your draft",
-            baseCommit,
-            normalizedEditingTitle,
-            contentToSave,
-            editingDetails,
-          ),
-          latest: latest
-            ? makeConflictSnapshot(
-                "Latest server version",
-                validRevision(latest.current_commit) ? latest.current_commit : null,
-                latest.title || "",
-                latest.content || "",
-                documentDetailsFrom(latest),
-              )
-            : null,
-          latestError: latest ? undefined : latestServerErrorRef.current,
-        });
+        setSaveConflict(true);
         setDraftNotice("Your local draft is preserved after the conflict.");
         return;
       }
@@ -1415,7 +1342,7 @@ function DocumentPageContent({
     setDraftRecovery(null);
     setDraftStatus("idle");
     setDraftNotice("");
-    setSaveConflict(null);
+    setSaveConflict(false);
   }
 
   // Same-account access verification can temporarily remove authorized query
@@ -1944,13 +1871,10 @@ function DocumentPageContent({
                     )}
                     {saveConflict && (
                       <DocumentConflictNotice
-                        base={saveConflict.base}
-                        local={saveConflict.local}
-                        latest={saveConflict.latest}
-                        latestError={saveConflict.latestError}
+                        latestHref={readingDocumentHref(name!, docId)}
+                        replacesBody={contentChanged}
                         rebasing={rebasing}
                         onRebase={() => void applyDraftToLatest()}
-                        onRetryLatest={() => void readLatestForConflict()}
                       />
                     )}
                     {bodyError && <Alert variant="destructive" className="mt-4">{bodyError}</Alert>}
