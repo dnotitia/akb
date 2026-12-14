@@ -1386,7 +1386,7 @@ function DocumentPageContent({
       confirmDisabled={savingBody || rebasing || uploadingImage}
       cancelLabel="Keep editing"
       variant="destructive"
-      returnFocusRef={doc && view === "edit" && !savingBody ? editTitleRef : navigationFocusRef}
+      returnFocusRef={doc && view === "edit" && !savingBody && !rebasing ? editTitleRef : navigationFocusRef}
       onConfirm={() => {
         if (savingBody || rebasing || uploadingImage) {
           throw new Error(savingBody
@@ -1896,7 +1896,7 @@ function DocumentPageContent({
                         latestHref={readingDocumentHref(name!, docId)}
                         replacesBody={contentChanged}
                         rebasing={rebasing}
-                        disabled={savingBody}
+                        disabled={savingBody || uploadingImage}
                         onRebase={() => void applyDraftToLatest()}
                       />
                     )}
@@ -2155,6 +2155,7 @@ function DocumentPageContent({
         title="Discard changes and open the existing document?"
         description="Your unsaved title or body changes will be lost."
         confirmLabel="Discard and open"
+        confirmDisabled={rebasing}
         cancelLabel="Keep editing"
         variant="destructive"
         returnFocusRef={editTitleRef}

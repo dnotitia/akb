@@ -7,7 +7,7 @@ interface DocumentConflictNoticeProps {
   /** The draft changed the body, so saving it replaces the server's body. */
   replacesBody: boolean;
   rebasing: boolean;
-  /** A save is in flight; its result decides whether this notice still applies. */
+  /** A save or upload is in flight; applying now would race its result. */
   disabled?: boolean;
   onRebase: () => void;
 }

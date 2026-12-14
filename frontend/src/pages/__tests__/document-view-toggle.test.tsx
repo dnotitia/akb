@@ -2023,6 +2023,9 @@ describe("DocumentPage view toggle", () => {
     await waitFor(() => expect(apply).toBeDisabled());
     await act(async () => { finish(new ApiError("revision moved", 409, { code: "conflict" })); });
     await waitFor(() => expect(screen.getByRole("button", { name: "Apply draft to latest" })).toBeEnabled());
+    // A locked editor cannot place an image whose upload finishes during the read.
+    act(() => editorCallbacks.onUploadingChange?.(true));
+    expect(screen.getByRole("button", { name: "Apply draft to latest" })).toBeDisabled();
   });
 
   it("keeps the draft in the editor when the document was moved by someone else", async () => {
