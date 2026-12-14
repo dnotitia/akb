@@ -55,6 +55,25 @@ async def share_vault_lifecycle(conn, vault_id: uuid.UUID) -> None:
     )
 
 
+async def share_vault_lifecycles(conn, vault_ids: list[uuid.UUID]) -> None:
+    """Share several Vaults' lifecycle locks in one round trip.
+
+    The batch form of :func:`share_vault_lifecycle` for a reader that declares
+    more than one Vault (``akb_sql``). Each key is the one that Vault's writers
+    share, so every declared Vault's delete waits for this transaction; the keys
+    are taken in a stable order so concurrent multi-Vault readers never form a
+    wait cycle.
+    """
+    if not vault_ids:
+        return
+    keys = sorted(_vault_lifecycle_key(vault_id) for vault_id in vault_ids)
+    await conn.execute(
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended(key, 0)) "
+        "FROM unnest($1::text[]) AS t(key)",
+        keys,
+    )
+
+
 async def hold_vault_lifecycle(conn, vault_id: uuid.UUID) -> None:
     """Vault deletion only: wait for every holder of ``share_vault_lifecycle``, and keep new ones waiting."""
     await conn.execute(

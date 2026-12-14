@@ -35,7 +35,9 @@ specifically; the proxy has its own log in
   shares the same per-Vault lifecycle lock before any table lock, so it waits
   for a delete already in progress and a delete waits for a read already
   running, instead of forming a cycle. The lock is uncontended unless a delete
-  is in progress, so steady-state read latency is unchanged.
+  is in progress; a read adds a bounded id lookup and one batched advisory-lock
+  call on the connection it already holds, with no added connection and no
+  steady-state lock contention.
 
 - A burst of writes to one Vault no longer takes the whole database pool.
   Transactions that write a Vault's events wait for that Vault's event lock,

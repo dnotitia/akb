@@ -526,4 +526,8 @@ async def test_a_vault_delete_waits_for_an_akb_sql_read_of_two_of_its_tables(
             read_result, asyncpg.exceptions.DeadlockDetectedError,
         ), repr(read_result)
         assert deleted == {"deleted": True, "vault": name}
+        # The read waited at the lifecycle lock holding no table, so the delete
+        # dropped both tables first and the read then finds them gone — proof it
+        # serialized behind the delete rather than racing its table drops.
+        assert isinstance(read_result, asyncpg.exceptions.UndefinedTableError), repr(read_result)
         await _assert_nothing_of_the_vault_is_left(pool, vault_id)
