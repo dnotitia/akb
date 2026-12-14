@@ -342,10 +342,10 @@ function DocumentPageContent({
   const isDirty = contentChanged || titleChanged || !documentDetailsEqual(editingDetails, originalDetails);
   const hasUnsavedWork = isDirty || uploadingImage || unclaimedAssetIds.length > 0;
   const requestEditorExit = useCallback((proceed: () => void) => {
-    if (view === "edit" && (hasUnsavedWork || savingBody)) setPendingNavigation({ proceed });
+    if (view === "edit" && (hasUnsavedWork || savingBody || rebasing)) setPendingNavigation({ proceed });
     else proceed();
-  }, [hasUnsavedWork, savingBody, view]);
-  useDocumentHistoryGuard(active && !leavingEditor && view === "edit" && (hasUnsavedWork || savingBody),
+  }, [hasUnsavedWork, rebasing, savingBody, view]);
+  useDocumentHistoryGuard(active && !leavingEditor && view === "edit" && (hasUnsavedWork || savingBody || rebasing),
     (proceed) => setPendingNavigation({ proceed, history: true }));
   usePreviewEditorSession(view === "edit" ? {
     requestExit: requestEditorExit,
@@ -365,7 +365,7 @@ function DocumentPageContent({
     return false;
   }, []);
   const continueNavigation = useResourceNavigationGuard(
-    view === "edit" && (hasUnsavedWork || savingBody)
+    view === "edit" && (hasUnsavedWork || savingBody || rebasing)
       ? confirmResourceNavigation
       : null,
   );
@@ -1069,8 +1069,15 @@ function DocumentPageContent({
           : "The latest version could not be loaded. Your draft is still here; try again.");
         return;
       }
-      // The draft can change while the read is in flight; rebase what is in
-      // the editor now, not what was there when the action was chosen.
+      // An old path can still resolve after a move. Adopting that document
+      // here would reset the editor to it and strand the draft under the old
+      // location, so the draft stays put and the user is told.
+      if (documentIdentity(name!, latest) !== documentIdentityRef.current) {
+        setBodyError("This document was moved while you were editing. Your draft is still here; copy it before leaving.");
+        return;
+      }
+      // Editing and leaving are locked while the read is in flight, so this
+      // is the draft the action was chosen for.
       const draft = editingSnapshotRef.current;
       const draftChangesBody = draft.content !== originalContent;
       const draftChangesTitle = documentTitleKey(draft.title) !== documentTitleKey(originalTitle);
@@ -1366,6 +1373,8 @@ function DocumentPageContent({
       title="Leave this document?"
       description={savingBody
         ? "Your document is still saving. Wait for the save to finish before leaving."
+        : rebasing
+          ? "The latest version is still loading. Wait for it to finish before leaving."
         : uploadingImage
           ? "An image is still uploading. Wait for the upload to finish before leaving."
           : hasUnsavedWork
@@ -1374,15 +1383,17 @@ function DocumentPageContent({
               : "Your changes have not been saved to the Vault. A local draft may be available in this browser, but recovery depends on browser storage and draft or attachment expiry."
             : "There are no unsaved document changes. You can now leave this page."}
       confirmLabel="Leave document"
-      confirmDisabled={savingBody || uploadingImage}
+      confirmDisabled={savingBody || rebasing || uploadingImage}
       cancelLabel="Keep editing"
       variant="destructive"
       returnFocusRef={doc && view === "edit" && !savingBody ? editTitleRef : navigationFocusRef}
       onConfirm={() => {
-        if (savingBody || uploadingImage) {
+        if (savingBody || rebasing || uploadingImage) {
           throw new Error(savingBody
             ? "Wait for the document save to finish before leaving."
-            : "Wait for the image upload to finish before leaving.");
+            : rebasing
+              ? "Wait for the latest version to load before leaving."
+              : "Wait for the image upload to finish before leaving.");
         }
         const destination = pendingNavigation;
         setPendingNavigation(null);
@@ -1531,7 +1542,7 @@ function DocumentPageContent({
           ) : !readingChrome ? metadata : undefined}
         >
           {inEditMode ? <>
-            <Button ref={cancelEditButtonRef} type="button" variant="outline" size="sm" data-reader-control onClick={handleCancelBody} disabled={savingBody}>Cancel</Button>
+            <Button ref={cancelEditButtonRef} type="button" variant="outline" size="sm" data-reader-control onClick={handleCancelBody} disabled={savingBody || rebasing}>Cancel</Button>
             <Button type="button" variant="accent" size="sm" aria-label="Save changes" loading={savingBody}
               data-reader-control onClick={() => void handleSaveDocument("reject")} disabled={!canEdit || uploadingImage || !isDirty || rebasing}>
               {savingBody ? "Saving…" : "Save changes"}
@@ -1719,7 +1730,7 @@ function DocumentPageContent({
                       idPrefix="document-edit"
                       value={editingDetails}
                       onChange={(next) => { setEditingDetails(next); draftRevisionRef.current += 1; }}
-                      disabled={savingBody || !canEdit}
+                      disabled={savingBody || rebasing || !canEdit}
                       showStatus
                       firstFieldRef={(node) => {
                         summaryFieldRef.current = node;
@@ -1748,7 +1759,7 @@ function DocumentPageContent({
                             setBodyError("");
                           }}
                           onBlur={() => setTitleTouched(true)}
-                          disabled={savingBody}
+                          disabled={savingBody || rebasing}
                           aria-invalid={Boolean(titleError || titleConflict) || undefined}
                           aria-describedby={titleDescriptionIds || undefined}
                           className="h-11 rounded-[var(--radius-sm)] border-0 bg-transparent px-0 font-display text-xl font-semibold shadow-none sm:text-2xl"
@@ -1818,7 +1829,7 @@ function DocumentPageContent({
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
-                        readOnly={savingBody || !canEdit}
+                        readOnly={savingBody || rebasing || !canEdit}
                         vault={name!}
                         document={doc?.path}
                         commit={editBaseCommit ?? undefined}
