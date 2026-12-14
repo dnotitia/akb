@@ -42,6 +42,7 @@ from app.models.vault_scope import (
 )
 from app.repositories import vault_write_policy_repo
 from app.repositories.events_repo import EventBuffer
+from app.repositories.vault_repo import share_vault_lifecycle
 from app.util.errors import VAULT_ARCHIVED, VAULT_WRITE_MANAGED, err
 from app.services.role_sync import token_role_name, user_role_name
 from app.services.vault_write_admission import (
@@ -575,6 +576,13 @@ class UserSqlExecutor:
                         # A row-returning statement can have side effects. Keep
                         # reads available and let PostgreSQL enforce the policy.
                         read_only = True
+                if read_only:
+                    # Serialize this vault-scoped read against a concurrent
+                    # vault delete, before any table lock, so the two cannot
+                    # take a vault's table locks in opposite orders and wait for
+                    # each other (see `_share_read_vault_lifecycles`). Taken
+                    # while the connection still holds its default role.
+                    await _share_read_vault_lifecycles(conn, statement.vault_names)
                 await _enter_statement_role(conn, statement, admin_bypass)
 
                 if read_only:
@@ -790,6 +798,36 @@ async def _admin_bypass(conn, statement: _Statement, *, lock: bool = True) -> bo
     return current_vault_scope.get() is None and await human_admin_sql_bypass(
         conn, statement.user_id, statement.is_admin, lock=lock,
     )
+
+
+async def _share_read_vault_lifecycles(conn, vault_names: list[str]) -> None:
+    """Share each declared Vault's lifecycle lock before a read's table locks.
+
+    A read takes ``ACCESS SHARE`` on every table it reads; a Vault delete drops
+    the Vault's tables with ``ACCESS EXCLUSIVE``. A read of two of a Vault's
+    tables and that Vault's delete could take the pair of table locks in
+    opposite orders and wait for each other, which PostgreSQL breaks by failing
+    one of them. The delete holds this same lock exclusively before it drops a
+    table (``hold_vault_lifecycle``), so sharing it here — before any table lock
+    — makes the delete wait for a read already past this point and makes a read
+    that arrives during a delete wait for the delete, instead of forming a
+    lock-order cycle.
+
+    One key per declared Vault, matching the writers' key
+    (``share_vault_lifecycle``), taken in a stable order: a cross-vault read
+    serializes against each Vault's delete, and a share lock never serializes
+    one read against another, so an uncontended read pays only the lock calls.
+    Resolved and taken under the connection's default role, before
+    ``_enter_statement_role`` narrows it — a per-user role cannot read
+    ``vaults``.
+    """
+    if not vault_names:
+        return
+    rows = await conn.fetch(
+        "SELECT id FROM vaults WHERE name = ANY($1::text[]) ORDER BY id", vault_names,
+    )
+    for row in rows:
+        await share_vault_lifecycle(conn, row["id"])
 
 
 async def _enter_statement_role(conn, statement: _Statement, admin_bypass: bool) -> None:

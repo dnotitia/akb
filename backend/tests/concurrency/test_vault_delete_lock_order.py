@@ -426,3 +426,104 @@ async def test_a_claim_skips_a_superseded_intent_another_transaction_holds(
         assert await pool.fetchval(
             "SELECT delivery_outcome FROM native_invalidation_intents WHERE intent_id = $1", older,
         ) == "superseded"
+
+
+async def test_a_vault_delete_waits_for_an_akb_sql_read_of_two_of_its_tables(
+    application_schema_template, monkeypatch, tmp_path,
+):
+    """An ``akb_sql`` read of two of a vault's tables no longer deadlocks the delete.
+
+    A read takes ``ACCESS SHARE`` on each table it reads; the Vault delete drops
+    the Vault's tables with ``ACCESS EXCLUSIVE``. When the two take the pair of
+    table locks in opposite orders, each held one the other needed:
+    PostgreSQL's deadlock detector then failed one, and a failed delete was an
+    HTTP 500. The read now shares the Vault's lifecycle lock before any table
+    lock, and the delete holds it exclusively before it drops a table
+    (``hold_vault_lifecycle``), so one waits for the other instead of forming a
+    cycle.
+
+    The delete is paused once it holds the first of two data tables and before
+    it reaches the second. The read then takes the second table (still free)
+    and waits for the first; letting the delete go on makes it reach for the
+    second. Without the shared lifecycle lock the two deadlock; with it the
+    read waits at the lifecycle lock, holding no table, and the delete
+    finishes first.
+    """
+    from app.repositories import table_data_repo
+    from app.services import access_service, index_service
+    from app.services.user_sql_executor import UserSqlExecutor
+
+    async with _native_vault(application_schema_template, monkeypatch, tmp_path) as vault:
+        pool, name, vault_id, owner = (
+            vault["pool"], vault["name"], vault["id"], vault["owner"],
+        )
+        # The read runs as a system admin so PostgreSQL does not need the
+        # per-user role the mocked role-sync never provisions. The lifecycle
+        # lock is derived from the declared Vault, not the role, so this still
+        # exercises it.
+        await pool.execute(
+            "UPDATE users SET is_admin = TRUE WHERE id = $1", uuid.UUID(owner),
+        )
+
+        # Two data-bearing tables of the Vault. The delete drops them one at a
+        # time; the read reads both.
+        pg_by_table_id: dict[str, str] = {}
+        for table_name in ("ta", "tb"):
+            table_id = uuid.uuid4()
+            await pool.execute(
+                "INSERT INTO vault_tables (id, vault_id, name, description, columns, created_at)"
+                " VALUES ($1, $2, $3, '', '[]'::jsonb, NOW())",
+                table_id, vault_id, table_name,
+            )
+            pg_name = table_data_repo.pg_table_name(name, table_name)
+            await pool.execute(f"CREATE TABLE {pg_name} (id int)")
+            pg_by_table_id[str(table_id)] = pg_name
+
+        holding, release = asyncio.Event(), asyncio.Event()
+        captured: dict[str, str] = {}
+        calls = {"table": 0}
+        drop = index_service._drop_source_chunks_with_outbox
+
+        async def paused(conn, source_type, source_id):
+            await drop(conn, source_type, source_id)
+            if source_type != "table":
+                return
+            calls["table"] += 1
+            # Pause entering the second table's drop: the first table's
+            # ``DROP TABLE`` has run (its lock is held), the second has not.
+            if calls["table"] == 2:
+                captured["free_id"] = source_id
+                holding.set()
+                await release.wait()
+
+        monkeypatch.setattr(index_service, "_drop_source_chunks_with_outbox", paused)
+
+        deleting = asyncio.create_task(access_service.delete_vault(owner, name))
+        await asyncio.wait_for(holding.wait(), 15)
+
+        free_pg = pg_by_table_id[captured["free_id"]]
+        held_pg = pg_by_table_id[
+            next(tid for tid in pg_by_table_id if tid != captured["free_id"])
+        ]
+
+        # The read locks the still-free table first, then the one the delete
+        # holds — the order that deadlocks without the lifecycle lock.
+        reading = asyncio.create_task(UserSqlExecutor(pool).execute(
+            user_id=owner, actor_id=owner,
+            sql=f"SELECT count(*) FROM {free_pg}, {held_pg}",
+            is_admin=True, vault_names=[name], read_only=True,
+        ))
+        await _until_a_transaction_waits_for_a_lock(vault["dsn"])
+        release.set()
+
+        read_result, deleted = await asyncio.wait_for(
+            asyncio.gather(reading, deleting, return_exceptions=True), 30,
+        )
+
+        # Neither side is a deadlock victim, and the delete returns cleanly.
+        assert not isinstance(deleted, asyncpg.exceptions.DeadlockDetectedError), repr(deleted)
+        assert not isinstance(
+            read_result, asyncpg.exceptions.DeadlockDetectedError,
+        ), repr(read_result)
+        assert deleted == {"deleted": True, "vault": name}
+        await _assert_nothing_of_the_vault_is_left(pool, vault_id)
