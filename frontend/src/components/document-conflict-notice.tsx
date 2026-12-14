@@ -7,6 +7,8 @@ interface DocumentConflictNoticeProps {
   /** The draft changed the body, so saving it replaces the server's body. */
   replacesBody: boolean;
   rebasing: boolean;
+  /** A save is in flight; its result decides whether this notice still applies. */
+  disabled?: boolean;
   onRebase: () => void;
 }
 
@@ -14,6 +16,7 @@ export function DocumentConflictNotice({
   latestHref,
   replacesBody,
   rebasing,
+  disabled = false,
   onRebase,
 }: DocumentConflictNoticeProps) {
   return (
@@ -33,7 +36,7 @@ export function DocumentConflictNotice({
           size="sm"
           className="shrink-0 focus-ring-instant"
           onClick={onRebase}
-          disabled={rebasing}
+          disabled={rebasing || disabled}
           loading={rebasing}
         >
           Apply draft to latest

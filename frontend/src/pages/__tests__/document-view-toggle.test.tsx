@@ -1938,6 +1938,12 @@ describe("DocumentPage view toggle", () => {
     );
     expect(discardAssetMock).not.toHaveBeenCalled();
 
+    // The server moves again after the notice: applying must read it then.
+    serverDoc = makeDoc({
+      title: "Server title",
+      content: "Server changed body again",
+      current_commit: "server-commit-2",
+    });
     await user.click(screen.getByRole("button", { name: "Apply draft to latest" }));
     await user.click(screen.getByRole("button", { name: "Save changes" }));
 
@@ -1945,10 +1951,44 @@ describe("DocumentPage view toggle", () => {
       expect(updateDocumentMock).toHaveBeenLastCalledWith(
         "v",
         "notes/hello.md",
-        expect.objectContaining({ expected_commit: "server-commit" }),
+        expect.objectContaining({ expected_commit: "server-commit-2" }),
       ),
     );
     expect(discardAssetMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a body edit typed while the latest version is being read", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    let held: Promise<unknown> | null = null;
+    getDocumentMock.mockImplementation(() => held ?? Promise.resolve(makeDoc({ summary: "Before" })));
+    renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    await user.clear(await screen.findByRole("textbox", { name: "Summary" }));
+    await user.type(screen.getByRole("textbox", { name: "Summary" }), "Local summary");
+    updateDocumentMock
+      .mockRejectedValueOnce(new ApiError("revision moved", 409, { code: "conflict" }))
+      .mockResolvedValueOnce({ current_commit: "ccccccccccccc", commit_hash: "ccccccccccccc" });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const apply = await screen.findByRole("button", { name: "Apply draft to latest" });
+
+    let release!: (document: unknown) => void;
+    held = new Promise((resolve) => { release = resolve; });
+    await user.click(apply);
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeDisabled();
+    await user.type(screen.getByRole("textbox", { name: "Document body (markdown)" }), " typed during the read");
+    release(makeDoc({ content: "New server body", summary: "Before", current_commit: "bbbbbbbbbbbbb" }));
+    held = null;
+
+    await waitFor(() => expect(screen.queryByText("This document changed on the server")).not.toBeInTheDocument());
+    const body = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Document body (markdown)" }).value;
+    expect(body).toContain("typed during the read");
+    expect(body).not.toContain("New server body");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(updateDocumentMock).toHaveBeenLastCalledWith("v", "notes/hello.md", {
+        summary: "Local summary", content: body, expected_commit: "bbbbbbbbbbbbb",
+      }),
+    );
   });
 
   it("keeps the conflict and the draft when the latest version cannot be read", async () => {

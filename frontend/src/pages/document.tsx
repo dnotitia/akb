@@ -1058,24 +1058,35 @@ function DocumentPageContent({
     setRebasing(true);
     try {
       // Read at the moment of the choice: an earlier read could already be stale.
-      const latest = await getDocument(name!, docId).catch(() => null);
+      let missing = false;
+      const latest = await getDocument(name!, docId).catch((error: unknown) => {
+        missing = error instanceof ApiError && error.status === 404;
+        return null;
+      });
       if (!latest || !validRevision(latest.current_commit)) {
-        setBodyError("The latest version could not be loaded. Your draft is still here; try again.");
+        setBodyError(missing
+          ? "This document is no longer at this location. Your draft is still here; copy it before leaving."
+          : "The latest version could not be loaded. Your draft is still here; try again.");
         return;
       }
+      // The draft can change while the read is in flight; rebase what is in
+      // the editor now, not what was there when the action was chosen.
+      const draft = editingSnapshotRef.current;
+      const draftChangesBody = draft.content !== originalContent;
+      const draftChangesTitle = documentTitleKey(draft.title) !== documentTitleKey(originalTitle);
       const baseBody = typeof latest.content === "string" ? latest.content : "";
       const baseTitle = typeof latest.title === "string" ? latest.title : "";
-      const nextBody = contentChanged ? editingContent : baseBody;
-      const nextTitle = titleChanged ? editingTitle : baseTitle;
+      const nextBody = draftChangesBody ? draft.content : baseBody;
+      const nextTitle = draftChangesTitle ? draft.title : baseTitle;
       setEditingTitle(nextTitle);
-      if (!contentChanged) {
+      if (!draftChangesBody) {
         setEditingContent(nextBody);
         setEditorInitialContent(nextBody);
         editorHydrationModeRef.current = "draft";
         setEditorKey((key) => key + 1);
       }
       const baseDetails = documentDetailsFrom(latest);
-      const rebasedDetails = documentDetailsFrom({ ...baseDetails, ...changedDocumentDetails(editingDetails, originalDetails) });
+      const rebasedDetails = documentDetailsFrom({ ...baseDetails, ...changedDocumentDetails(draft.details, originalDetails) });
       setOriginalDetails(baseDetails);
       setEditingDetails(rebasedDetails);
       setOriginalContent(baseBody);
@@ -1096,8 +1107,8 @@ function DocumentPageContent({
         details: rebasedDetails,
         title: nextTitle,
         body: nextBody,
-        assetIds: editingAssetIds,
-        assetExpiresAt: editingAssetExpirations,
+        assetIds: draft.assetIds,
+        assetExpiresAt: draft.assetExpirations,
       });
     } finally {
       setRebasing(false);
@@ -1116,7 +1127,7 @@ function DocumentPageContent({
   async function handleSaveDocument(
     titleConflictPolicy: "allow" | "reject" = "reject",
   ) {
-    if (!name || !docId || uploadingImage) return;
+    if (!name || !docId || uploadingImage || rebasing) return;
     if (!canEdit) {
       setBodyError("Editing is unavailable with the current vault access. Your draft is preserved.");
       return;
@@ -1522,7 +1533,7 @@ function DocumentPageContent({
           {inEditMode ? <>
             <Button ref={cancelEditButtonRef} type="button" variant="outline" size="sm" data-reader-control onClick={handleCancelBody} disabled={savingBody}>Cancel</Button>
             <Button type="button" variant="accent" size="sm" aria-label="Save changes" loading={savingBody}
-              data-reader-control onClick={() => void handleSaveDocument("reject")} disabled={!canEdit || uploadingImage || !isDirty}>
+              data-reader-control onClick={() => void handleSaveDocument("reject")} disabled={!canEdit || uploadingImage || !isDirty || rebasing}>
               {savingBody ? "Saving…" : "Save changes"}
             </Button>
           </> : <>
@@ -1874,6 +1885,7 @@ function DocumentPageContent({
                         latestHref={readingDocumentHref(name!, docId)}
                         replacesBody={contentChanged}
                         rebasing={rebasing}
+                        disabled={savingBody}
                         onRebase={() => void applyDraftToLatest()}
                       />
                     )}
