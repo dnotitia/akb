@@ -25,6 +25,9 @@ those two the fourth test fails.
 
 Requires the extension-capable server (AKB_VCHORD_TEST_DSN, the image
 deploy/postgres builds). Each test creates and drops its own database.
+Autovacuum is off for the probe table, so only the tests' own VACUUMs change
+it, and every wait for a VACUUM has a deadline: a VACUUM that ends early or
+stops making progress fails its test with the phases it went through.
 """
 
 from __future__ import annotations
@@ -46,6 +49,9 @@ from tests.helpers.pg_database import TestDatabase, database_template, temporary
 pytestmark = [pytest.mark.asyncio, pytest.mark.live_services]
 
 _DSN = os.environ.get("AKB_VCHORD_TEST_DSN", "")
+# The longest a test waits for one VACUUM to reach a phase or to end. A pass
+# here takes seconds; the deadline only turns a stuck VACUUM into a failure.
+_VACUUM_DEADLINE_S = 120.0
 _SEARCH = """
     SELECT id FROM vacuum_probe
     ORDER BY v <&> bm25_catalog.to_bm25query('vacuum_probe_bm25'::regclass, $1::bm25_catalog.bm25vector)
@@ -55,7 +61,10 @@ _SEARCH = """
 
 async def _initialize_schema(conn: asyncpg.Connection) -> None:
     await conn.execute("CREATE EXTENSION IF NOT EXISTS vchord_bm25")
-    await conn.execute("CREATE TABLE vacuum_probe (id int, v bm25_catalog.bm25vector)")
+    # An autovacuum worker that takes the table between a test's DELETE and its
+    # VACUUM, or after a cancel, removes dead rows the test counts on.
+    await conn.execute(
+        "CREATE TABLE vacuum_probe (id int, v bm25_catalog.bm25vector) WITH (autovacuum_enabled = off)")
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -141,6 +150,25 @@ async def _phase(conn: asyncpg.Connection, pid: int) -> str | None:
     return await conn.fetchval("SELECT phase FROM pg_stat_progress_vacuum WHERE pid = $1", pid)
 
 
+async def _wait_for_phase(watch: asyncpg.Connection, pid: int, task: asyncio.Task, phase: str) -> None:
+    """Wait until the VACUUM in backend `pid` reports `phase`.
+
+    Fails, instead of waiting for ever, when the VACUUM ends first or does not
+    get there within the deadline. The message lists the phases it reported.
+    """
+    seen: list[str] = []
+    deadline = time.monotonic() + _VACUUM_DEADLINE_S
+    while (current := await _phase(watch, pid)) != phase:
+        if current is not None and current not in seen:
+            seen.append(current)
+        if task.done():
+            task.result()  # a VACUUM that failed shows its own error
+            pytest.fail(f"VACUUM ended before {phase!r}; phases seen: {seen}")
+        if time.monotonic() > deadline:
+            pytest.fail(f"VACUUM did not reach {phase!r} in {_VACUUM_DEADLINE_S:.0f} s; phases seen: {seen}")
+        await asyncio.sleep(0.005)
+
+
 async def _vacuum_while_searching(dsn: str, *, cost_delay_ms: int) -> tuple[float, dict[str, float]]:
     """Run VACUUM while one session searches back to back.
 
@@ -157,6 +185,8 @@ async def _vacuum_while_searching(dsn: str, *, cost_delay_ms: int) -> tuple[floa
         task = asyncio.create_task(vac.execute("VACUUM vacuum_probe"))
         longest: dict[str, float] = {}
         while not task.done():
+            if time.monotonic() - started > _VACUUM_DEADLINE_S:
+                pytest.fail(f"VACUUM did not end in {_VACUUM_DEADLINE_S:.0f} s; phases seen: {list(longest)}")
             phase = await _phase(watch, pid)
             took = await _search(probe, "{3:1}")  # 200 documents, quick by itself
             if phase:
@@ -185,13 +215,12 @@ async def test_a_cancelled_bulk_delete_stops_at_once_and_the_next_vacuum_counts_
             pid = await vac.fetchval("SELECT pg_backend_pid()")
             await vac.execute("SET vacuum_cost_delay = '2ms'")
             task = asyncio.create_task(vac.execute("VACUUM vacuum_probe"))
-            while await _phase(conn, pid) != "vacuuming indexes":
-                await asyncio.sleep(0.005)
+            await _wait_for_phase(conn, pid, task, "vacuuming indexes")
             await asyncio.sleep(0.1)
             cancelled = time.monotonic()
             await conn.execute("SELECT pg_cancel_backend($1)", pid)
             with pytest.raises(asyncpg.QueryCanceledError):
-                await task
+                await asyncio.wait_for(task, _VACUUM_DEADLINE_S)
             stopped = time.monotonic() - cancelled
         finally:
             await vac.close()
@@ -278,13 +307,16 @@ async def _vacuum_cancelled_in(dsn: str, phase: str) -> str:
         await vac.execute("SET vacuum_cost_delay = '2ms'")
         await vac.execute("SET vacuum_cost_limit = 10")
         task = asyncio.create_task(vac.execute("VACUUM vacuum_probe"))
+        deadline = time.monotonic() + _VACUUM_DEADLINE_S
         while not task.done() and await _phase(watch, pid) != phase:
+            if time.monotonic() > deadline:
+                pytest.fail(f"VACUUM neither reached {phase!r} nor ended in {_VACUUM_DEADLINE_S:.0f} s")
             await asyncio.sleep(0.005)
         await asyncio.sleep(0.05)
         landed = await _phase(watch, pid)
         await watch.execute("SELECT pg_cancel_backend($1)", pid)
         try:
-            await task
+            await asyncio.wait_for(task, _VACUUM_DEADLINE_S)
         except asyncpg.QueryCanceledError:
             return landed or "finished"
         return "finished"
@@ -321,7 +353,6 @@ async def test_a_vacuum_that_removes_nothing_finishes_a_recount_an_interrupted_o
     """
     rare = 600_000
     async with _database(schema_template) as (conn, dsn):
-        await conn.execute("ALTER TABLE vacuum_probe SET (autovacuum_enabled = off)")
         await conn.execute(
             "INSERT INTO vacuum_probe SELECT i, ('{1:1,' || (i % 5000 + 2) || ':1,'"
             f" || (5002 + (i::bigint * 7919) % {rare}) || ':1}}')::bm25_catalog.bm25vector"

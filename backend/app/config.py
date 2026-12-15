@@ -9,11 +9,25 @@ Lookup order (first hit wins):
 The split exists so that `app.yaml` is safe to commit/share (no
 secrets) and `secret.yaml` stays out of source control. Both files
 are flat YAML mappings using the same keys as the Settings model
-below — no environment variables are read, with one deliberate
-exception: the AKB_PG_POOL_MIN_SIZE / AKB_PG_POOL_MAX_SIZE pool-sizing
-overrides read in app/db/postgres.py, a deployment-layer knob so
-k8s operators and the akb-platform control plane can tune the pool
-per deployment without re-rendering config files.
+below. No environment variable sets a key, with a few deliberate
+exceptions: deployment-layer knobs that k8s operators and the
+akb-platform control plane set per deployment without re-rendering
+config files. Each overrides its key and is read, and validated,
+where it is used:
+
+  - AKB_PG_POOL_MIN_SIZE / AKB_PG_POOL_MAX_SIZE: `pg_pool_min_size` /
+    `pg_pool_max_size` (app/db/postgres.py)
+  - AKB_STATS_PORT: `stats.port` (app/stats/listener.py)
+  - AKB_TOKENIZER_PROCESSES: `tokenizer_processes`
+    (app/services/lifecycle.py)
+  - AKB_EVENT_TAIL_MAX_STREAMS: `event_tail_max_streams`
+    (app/services/event_tail_service.py)
+  - AKB_EVENT_TAIL_MAX_STREAMS_PER_USER: `event_tail_max_streams_per_user`
+    (app/services/event_tail_service.py)
+  - AKB_EVENT_TAIL_DB_CONCURRENCY: `event_tail_db_concurrency`
+    (app/services/event_tail_service.py)
+  - AKB_VAULT_HEALTH_CACHE_TTL_SECS: `vault_health_cache_ttl_secs`
+    (app/services/health.py; read once, when the module is imported)
 """
 
 import ipaddress
@@ -25,7 +39,16 @@ from typing import Literal, cast
 from urllib.parse import quote, urlsplit
 
 import yaml
-from pydantic import AnyHttpUrl, AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    AnyHttpUrl,
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 from app.services.sparse_shapes import SparseShape, SparseShapeDecision, SparseShapeSetting
 
@@ -53,6 +76,11 @@ def parse_git_version(text: str) -> tuple[int, int, int] | None:
 
 
 NATIVE_REVISION_M1_MEASUREMENT_DATABASE_NAME = "akb_revision_m1_measurement"
+
+# Upper bound of `vault_health_cache_ttl_secs`. Shared with the
+# AKB_VAULT_HEALTH_CACHE_TTL_SECS override in app/services/health.py so the
+# YAML key and the environment variable enforce one range.
+VAULT_HEALTH_CACHE_TTL_MAX_SECS = 3600.0
 
 _DNS1123_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _NATIVE_RUNTIME_IMAGE_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -547,9 +575,21 @@ class Settings(BaseModel):
     # max_connections is 100 and the pgvector driver holds its own pool of
     # up to 8 — while giving concurrent write bursts more headroom. The
     # AKB_PG_POOL_MIN_SIZE / AKB_PG_POOL_MAX_SIZE env vars take precedence
-    # over these keys (the one deliberate env exception; module docstring).
+    # over these keys (deliberate env exceptions, all listed in the module
+    # docstring).
     pg_pool_min_size: int = 2
     pg_pool_max_size: int = 30
+    # /readyz fails on a saturated main pool (every connection it may open is
+    # open and lent out) only once every probe has found it saturated for this
+    # many seconds AND no acquire has completed within them: the pool is
+    # wedged, a leak or a stall. A saturated pool whose connections keep
+    # changing hands is busy and stays ready. A client burst saturates every
+    # replica's pool at the same moment, so failing on saturation alone would
+    # take every replica out of the Service at once while the database is fine.
+    # Also the window in which recent acquires vouch for the database when the
+    # server refuses the probe's own connection at max_connections. 0 fails
+    # readiness at the first saturated probe; it is not recommended.
+    readyz_pool_saturation_grace_secs: float = Field(default=30.0, ge=0.0)
 
     # Runtime safety budgets. Kiwi keeps a large model resident in every child,
     # so an implicit CPU-count-sized pool can exhaust a 4 GiB pod as workers
@@ -1302,6 +1342,28 @@ class Settings(BaseModel):
     # embedding API's rate limit or PG pool budget caps it. 1 keeps the
     # legacy single-task behavior; 4-8 is the typical production knob.
     indexing_concurrency: int = 1
+    # Per-vault indexing health (`GET /health/vault/{name}`) is a set of
+    # aggregates over the vault's whole chunk and queue population, so its
+    # cost grows with the vault, and the web console polls it for each of the
+    # user's vaults on a timer, from every open tab. Each API process reuses
+    # one result per vault for this many seconds; concurrent misses share one
+    # computation, and neither a failure nor a result missing a part that
+    # failed is reused. The reader-role check still
+    # runs on every request. 0 disables the cache. The
+    # AKB_VAULT_HEALTH_CACHE_TTL_SECS env var takes precedence (a
+    # deployment-layer knob, the same class as AKB_PG_POOL_MIN_SIZE/MAX_SIZE);
+    # see app/services/health.py.
+    vault_health_cache_ttl_secs: float = Field(default=30.0, ge=0.0, le=VAULT_HEALTH_CACHE_TTL_MAX_SECS)
+
+    @field_validator("vault_health_cache_ttl_secs", mode="before")
+    @classmethod
+    def refuse_boolean_vault_health_cache_ttl(cls, value: object) -> object:
+        # YAML reads true/false (and on/off, yes/no) as booleans, which a float
+        # field takes as 1 and 0, so `false` would quietly turn the cache off.
+        # The AKB_VAULT_HEALTH_CACHE_TTL_SECS override refuses the same words.
+        if isinstance(value, bool):
+            raise ValueError("vault_health_cache_ttl_secs must be a number of seconds, not a boolean")
+        return value
 
     # ── Write-lane admission (design/proposal/command-lane-write-path,
     # round-05). Git-committing writes pass a two-stage gate BEFORE
@@ -1330,6 +1392,43 @@ class Settings(BaseModel):
     # otherwise pins a lane slot + commit thread + pool connection until
     # the 60s idle-in-transaction reaper fires.
     git_write_timeout_secs: float = 30.0
+
+    # ── Vault write admission (services/vault_write_admission.py). Every
+    # transaction that writes a Vault's events is admitted for that Vault
+    # before it takes a pool connection. Such transactions of one Vault run
+    # one at a time on the Vault's event lock (migration 132), and a waiter
+    # would hold its connection, so a busy Vault could take the whole pool.
+    #
+    # Transactions of one Vault that may hold a pool connection at once, per
+    # process. The others wait without one. Keep well under pg_pool_max_size.
+    vault_write_concurrency: int = 4
+    # How long a transaction waits for admission before it fails with a
+    # retryable write_busy (HTTP 429, Retry-After), having done no work.
+    vault_write_queue_timeout_secs: float = 10.0
+    # Transactions that may wait for admission at once, per process, over all
+    # Vaults: a backstop that keeps the queue, and each pass over it,
+    # bounded. One more fails at once with write_busy.
+    vault_write_max_waiters: int = 1000
+    # A raw SQL write reads its plan (EXPLAIN) on a pool connection before its
+    # admission, to admit the Vaults it writes. At most this many plans are
+    # read at once per process, and at most one for each Vault a statement
+    # declares; the others wait without a connection.
+    akb_sql_plan_concurrency: int = 2
+    # How long reading a plan waits for a table lock before the write fails
+    # with a retryable write_busy instead of holding its connection.
+    akb_sql_plan_lock_timeout_ms: int = 500
+    # How long reading a plan may take in all once it has its slot, from the
+    # wait for a connection to the end of EXPLAIN, before the write fails
+    # with a retryable write_busy and gives the slot back: a plan waiting for
+    # one table lock after another cannot keep the slots from other Vaults.
+    akb_sql_plan_timeout_ms: int = 2000
+    # Raw SQL writes that may wait for a plan slot at once, per process: a
+    # backstop like vault_write_max_waiters. One more fails at once.
+    akb_sql_plan_max_waiters: int = 1000
+    # How long the app rollout worker waits for a target's Vault admission.
+    # A busy Vault's targets are then deferred, all of them, and the worker
+    # takes other Vaults' targets, so keep it short.
+    app_rollout_admission_wait_secs: float = 1.0
 
     # BM25 corpus tuning (driver-neutral; lives in main PG vocab).
     bm25_k1: float = 1.5
@@ -1371,12 +1470,46 @@ class Settings(BaseModel):
     # table) is always the source of truth; when redis_url is set the
     # events_publisher worker drains the outbox to a Redis Stream so
     # external consumers can subscribe. Empty redis_url disables the
-    # publisher entirely (no worker started, events still accumulate
-    # in PG and are sweepable).
+    # publisher entirely (no worker started; events are still written to
+    # PG, and the sweeper still deletes them after event_retention_days).
     redis_url: str = ""  # e.g. redis://redis:6379/0
     redis_password: str = ""
     redis_event_stream: str = "akb:events"
     redis_stream_maxlen: int = 100_000  # XADD MAXLEN ~ ceiling
+    # Days the `events` outbox keeps an event before the sweeper, which runs
+    # with or without Redis, deletes it. With redis_url set the period starts
+    # when the publisher records the event as published (redis_published_at:
+    # written to the stream, or marked published without it, as the
+    # gardener's bookkeeping events are), and an event not recorded as
+    # published is kept: the window lets an operator debug delivery against
+    # the outbox after the fact. Without redis_url the period starts when the
+    # event occurred. The event tail refuses a cursor that missed a deleted
+    # event with 410 `event_gap`, so a tail client away for longer than this
+    # may get one and should then reconcile.
+    event_retention_days: int = Field(default=7, ge=1, le=3650)
+
+    # Vault Change Event Tail (`GET /api/v1/events/{vault}`). A waiting stream
+    # holds no database connection. To read its next batch, and to check its
+    # reader's access on that same connection, it borrows one from the pool
+    # within the tail's own budget below. Each of these keys has an
+    # environment override, listed in the module docstring.
+    #
+    # The most SSE streams one serving process keeps open at once. Past it a
+    # new stream gets 503 `event_tail_capacity` with Retry-After.
+    event_tail_max_streams: int = Field(default=256, ge=1)
+    # The most of those streams one account may hold open in one process, so
+    # that one client cannot take most of the cap. Past it the account's next
+    # stream gets 429 `event_tail_user_quota` with Retry-After. The status is
+    # a 4xx on purpose: the SDK's change channel retries a 5xx but stops on a
+    # 4xx, so a client over its quota stops opening streams.
+    event_tail_max_streams_per_user: int = Field(default=48, ge=1)
+    # The most pooled connections event tail work holds at once in one
+    # process, however many streams are open and however many events arrive:
+    # the open preflight, batch reads and access checks wait for a slot as
+    # coroutines, holding nothing. Keep it well under pg_pool_max_size (30)
+    # less write_lane_concurrency (8), so other requests and the readiness
+    # probe always find a connection.
+    event_tail_db_concurrency: int = Field(default=6, ge=1)
 
     # Audit log — its own nested section so the surface can grow without
     # littering the flat top level. See AuditSettings above.

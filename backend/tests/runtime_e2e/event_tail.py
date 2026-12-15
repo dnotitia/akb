@@ -150,7 +150,20 @@ def assert_document_change(
             assert identity == resource_id, "Native resource identity changed"
 
 
+def without_start_checkpoint(frames: list[Frame], start: str | None = None) -> list[Frame]:
+    """Drop the checkpoint every stream sends first, at its start position.
+
+    With ``start``, only a first checkpoint at exactly that cursor is dropped.
+    """
+    if frames and frames[0].event == "checkpoint" and start in (None, frames[0].cursor):
+        return frames[1:]
+    return frames
+
+
 def assert_filtered(frames: list[Frame], vault: str) -> None:
+    # The start checkpoint only says where the stream starts; it does not show
+    # that the filter advanced the cursor past an excluded event.
+    frames = without_start_checkpoint(frames)
     changes = [frame for frame in frames if frame.event == "change"]
     assert len(changes) == 1, f"expected one filtered change, got {len(changes)}"
     assert changes[0].data["vault"] == vault, "filtered event came from another Vault"
@@ -159,6 +172,7 @@ def assert_filtered(frames: list[Frame], vault: str) -> None:
 
 
 def retained_cursor(frames: list[Frame], write: dict, vault: str, *, native: bool) -> str:
+    frames = without_start_checkpoint(frames)
     assert all(frame.event == "change" for frame in frames), "unexpected unfiltered frame type"
     kinds = [frame.data["kind"] for frame in frames]
     assert {"document.put", "table.create", "table.rows_changed"} <= set(kinds), (
@@ -178,6 +192,8 @@ def retained_cursor(frames: list[Frame], write: dict, vault: str, *, native: boo
 
 
 def assert_resumed(frames: list[Frame], write: dict, vault: str, after: str, *, native: bool) -> None:
+    # The stream first says where it starts: at the cursor it resumed from.
+    frames = without_start_checkpoint(frames, after)
     assert all(frame.cursor != after for frame in frames), "resume replayed its starting cursor"
     changes = [frame for frame in frames if frame.event == "change"]
     assert len(changes) == 1, "expected exactly one post-cursor document change"

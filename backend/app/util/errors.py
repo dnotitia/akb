@@ -33,6 +33,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.exceptions import (
+    AKBError,
     ConflictError,
     DOCUMENT_TITLE_CONFLICT,
     ForbiddenError,
@@ -90,7 +91,7 @@ CONFLICT = "conflict"  # version / expected-state mismatch
 NATIVE_REVISION_SELECTOR_AMBIGUOUS = "native_revision_selector_ambiguous"
 NATIVE_REVISION_SURFACE_UNSUPPORTED = "native_revision_surface_unsupported"
 DOCUMENT_IDEMPOTENCY_UNSUPPORTED = "document_idempotency_unsupported"
-WRITE_BUSY = "write_busy"  # write-lane admission timed out — retry after backoff
+WRITE_BUSY = "write_busy"  # a write could not get its turn (write lane or a lock wait) — retry after backoff
 UNIQUE_VIOLATION = "unique_violation"  # PG 23505 — INSERT/UPDATE breaks a unique key
 EDIT_FAILED = "edit_failed"  # akb_edit: old_string match / uniqueness failure
 # A reader-authorized first write is intentionally not dispatched until the
@@ -167,6 +168,12 @@ def err(
     return out
 
 
+def _write_busy_envelope(e: "WriteBusyError") -> dict:
+    # The error's own hint and details, as REST gives them: retry_after_secs,
+    # and for a refusal part-way what the operation says about what it did.
+    return err(str(e), code=WRITE_BUSY, hint=e.hint, **(e.details or {}))
+
+
 def exception_envelope(e: Exception) -> dict:
     """Map a bubbled-up exception to the canonical ``err()`` envelope.
 
@@ -183,15 +190,27 @@ def exception_envelope(e: Exception) -> dict:
 
     transient = transient_error(e)
     if transient is not None:
+        # Details an operation added, such as what a recursive delete did
+        # before this error, are kept.
+        extra = transient.details or {}
         if transient.code == OPERATION_TIMEOUT:
-            return err(str(transient), code=OPERATION_TIMEOUT, hint=transient.hint)
-        return err(str(transient), code=SERVICE_UNAVAILABLE, hint=transient.hint)
+            return err(str(transient), code=OPERATION_TIMEOUT, hint=transient.hint, **extra)
+        if transient.code == WRITE_BUSY:
+            return err(
+                str(transient),
+                code=WRITE_BUSY,
+                hint=transient.hint,
+                **{"retry_after_secs": transient.retry_after_secs, **extra},
+            )
+        return err(str(transient), code=SERVICE_UNAVAILABLE, hint=transient.hint, **extra)
     if isinstance(e, ReservedSystemPathError):
         return err(str(e), code=RESERVED_SYSTEM_PATH_CODE)
     if isinstance(e, ForbiddenError):
-        return err(str(e), code=PERMISSION_DENIED)
+        # A refusal that says more, such as a recursive delete refused after
+        # some of its documents went, keeps its hint and details.
+        return err(str(e), code=PERMISSION_DENIED, hint=e.hint, **(e.details or {}))
     if isinstance(e, NotFoundError):
-        return err(str(e), code=NOT_FOUND)
+        return err(str(e), code=NOT_FOUND, hint=e.hint, **(e.details or {}))
     if isinstance(e, ConflictError):
         if e.code == VAULT_NAME_UNAVAILABLE:
             return err(str(e), code=VAULT_NAME_UNAVAILABLE)
@@ -204,7 +223,10 @@ def exception_envelope(e: Exception) -> dict:
             )
         if e.code == NATIVE_REVISION_SELECTOR_AMBIGUOUS:
             return err(str(e), code=NATIVE_REVISION_SELECTOR_AMBIGUOUS)
-        return err(str(e), code=CONFLICT)
+        # A conflict that says more, such as a recursive delete that ran out
+        # of rounds after some of its documents went, keeps its hint and
+        # details.
+        return err(str(e), code=CONFLICT, hint=e.hint, **(e.details or {}))
     if isinstance(e, InvalidColumnTypeError):
         return err(
             str(e),
@@ -213,12 +235,7 @@ def exception_envelope(e: Exception) -> dict:
             **(e.details or {}),
         )
     if isinstance(e, WriteBusyError):
-        return err(
-            str(e),
-            code=WRITE_BUSY,
-            hint="The vault is under heavy write load. Wait a few seconds and retry; no partial write occurred.",
-            retry_after_secs=e.retry_after_secs,
-        )
+        return _write_busy_envelope(e)
     if getattr(e, "code", None) == NATIVE_REVISION_SURFACE_UNSUPPORTED:
         return err(str(e), code=NATIVE_REVISION_SURFACE_UNSUPPORTED)
     if getattr(e, "code", None) == DOCUMENT_IDEMPOTENCY_UNSUPPORTED:
@@ -235,4 +252,8 @@ def exception_envelope(e: Exception) -> dict:
         return err(str(e), code=GREP_SCOPE_TOO_LARGE, hint=e.hint, **(e.details or {}))
     if isinstance(e, ValidationError):
         return err(str(e), code=INVALID_ARGUMENT)
+    if isinstance(e, AKBError):
+        # Still an internal error, keeping the hint and details it carries,
+        # such as what a recursive delete did before it.
+        return err(str(e), code=INTERNAL, hint=e.hint, **(e.details or {}))
     return err(str(e), code=INTERNAL)

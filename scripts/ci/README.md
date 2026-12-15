@@ -105,10 +105,11 @@ user must be able to create and delete disposable Vaults. The second must
 lack access to those Vaults. Leave both variables unset to have the tests
 register local fixture users.
 
-The tests check replay, cursor resume, and access restrictions. The live
-check waits for the first heartbeat before writing a document, then compares
-the event to the write receipt. It checks the Vault, URI, path, and opaque
-revision and verifies that the event omits the display title in Native mode.
+The tests check replay, cursor resume, and access restrictions. Every stream
+starts with a checkpoint at its starting position. The live check waits for
+that checkpoint before writing a document, then compares the event to the
+write receipt. It checks the Vault, URI, path, and opaque revision and
+verifies that the event omits the display title in Native mode.
 
 ### Publication replica budget phase
 
@@ -393,7 +394,8 @@ and `uv`. Prepare the Node dependencies for the suite you select.
 
 - For `mcp` and `runtime`, use the Node version in `.nvmrc`. Run
   `(cd packages/akb-mcp-client && npm ci)` to install the Inspector dependency.
-- For `frontend`, use the Node and pnpm versions in `frontend/package.json`.
+- For `frontend`, use the Node version in `.nvmrc` and the pnpm version in
+  `frontend/package.json`.
   Run `(cd frontend && pnpm install --frozen-lockfile && pnpm exec playwright install chromium)`.
 
 Generate private fixture credentials and name a directory for the runtime logs.

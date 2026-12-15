@@ -26,10 +26,13 @@ import asyncpg
 
 from app.services.role_authority import role_authority_transaction
 from app.db.postgres import get_pool
-from app.exceptions import AKBError, ConflictError, NotFoundError, TransientDependencyError, ValidationError
+from app.exceptions import (
+    AKBError, ConflictError, NotFoundError, TransientDependencyError, ValidationError, WriteBusyError,
+)
 from app.repositories import table_data_repo, table_registry_repo
 from app.repositories.document_repo import CollectionRepository
-from app.repositories.events_repo import emit_event
+from app.repositories.events_repo import EventBuffer, emit_event
+from app.repositories.vault_repo import share_vault_lifecycle
 from app.services.index_service import (
     build_table_chunk, delete_table_chunks, write_source_chunks,
 )
@@ -41,8 +44,10 @@ from app.services.app_resource_service import (
 from app.services.role_sync import get_role_sync
 from app.services import skill_policy
 from app.services.uri_service import table_uri
+from app.services.vault_write_admission import admitted_connection
 from app.services.user_sql_executor import (
     PermissionDeniedError,
+    UndeclaredVaultWriteError,
     UniqueViolationError,
     get_user_sql_executor,
 )
@@ -64,6 +69,7 @@ from app.util.text import fuzzy_hint
 # `table_data_repo`.
 from app.repositories.table_data_repo import (  # noqa: F401
     build_table_name_map,
+    contains_advisory_lock_call,
     contains_pg_settings_identifier,
     contains_set_config_call,
     contains_unicode_escaped_identifier,
@@ -86,12 +92,17 @@ _COLUMN_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 
 @asynccontextmanager
-async def _existing_or_pooled_conn(existing_conn: Any | None) -> AsyncIterator[Any]:
+async def _existing_or_pooled_conn(
+    existing_conn: Any | None, *, admit_vault: uuid.UUID | None = None,
+) -> AsyncIterator[Any]:
+    """Reuse a caller's connection, or take one from the pool after the
+    Vault write admission for ``admit_vault`` (the caller of an existing
+    connection was admitted already)."""
     if existing_conn is not None:
         yield existing_conn
         return
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with admitted_connection(pool, admit_vault) as conn:
         yield conn
 
 
@@ -612,6 +623,10 @@ async def index_table_metadata(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Before the table's chunk: a Vault delete waits for this first
+            # (share_vault_lifecycle). The new chunk's foreign key reaches the
+            # Vault row after the old chunk is gone.
+            await share_vault_lifecycle(conn, vault_id)
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 f"akb:index:table:{table_id}",
@@ -911,7 +926,7 @@ async def create_table(
     now = datetime.now(timezone.utc)
     collection_path = _normalize_collection_path(collection)
 
-    async with pool.acquire() as conn:
+    async with admitted_connection(pool, vault_id) as conn:
         # READ COMMITTED explicitly: the advisory lock only helps if the
         # loser can SEE the winner's row after the wait. Under REPEATABLE
         # READ the vault lookup below would fix a snapshot BEFORE the lock
@@ -1222,7 +1237,7 @@ async def drop_table(
     """Drop a vault-scoped table: registry row + dynamic PG table +
     edges referencing the table URI + metadata chunk."""
     pool = await get_pool()
-    async with pool.acquire() as conn:
+    async with admitted_connection(pool, vault_id) as conn:
         async with role_authority_transaction(conn):
             vault = await conn.fetchrow("SELECT name FROM vaults WHERE id = $1", vault_id)
             if not vault:
@@ -1304,6 +1319,7 @@ async def alter_table(
     _conn: Any | None = None,
     _defer_index: bool = False,
     _ownership_context: TableOwnershipContext | None = None,
+    _events: EventBuffer | None = None,
 ) -> dict:
     """Apply schema changes to a vault table:
        - add_columns: [{name, type}, ...]
@@ -1318,10 +1334,18 @@ async def alter_table(
     All are optional and combine in one TX. Adding a unique key
     PREFLIGHTS existing rows for duplicates BEFORE any DDL — on a
     violation the whole alter rolls back (physical schema + registry
-    unchanged). Emits `table.alter` after the writes commit.
+    unchanged). Emits `table.alter` as the last statement of the alter; the
+    rows an enum value rename rewrites are recorded at commit (migration 132).
+
+    A caller that runs further DDL in the same transaction passes
+    ``_events`` and inserts the collected events after its own last locking
+    statement: an event insert holds the Vault's event lock until commit
+    (migration 132), and later DDL could otherwise wait on a writer that is
+    itself waiting for that lock.
     """
-    async with _existing_or_pooled_conn(_conn) as conn:
+    async with _existing_or_pooled_conn(_conn, admit_vault=vault_id) as conn:
         async with _transaction_if_needed(conn, _conn is None):
+            events = _events if _events is not None else EventBuffer()
             vault = await conn.fetchrow("SELECT name FROM vaults WHERE id = $1", vault_id)
             if not vault:
                 raise NotFoundError("Vault", str(vault_id))
@@ -1859,8 +1883,8 @@ async def alter_table(
                 )
 
             t_uri = table_uri(vault["name"], table_name, collection=table.get("collection"))
-            await emit_event(
-                conn, "table.alter",
+            events.add(
+                "table.alter",
                 vault_id=vault_id,
                 resource_uri=t_uri,
                 actor_id=actor_id,
@@ -1875,6 +1899,8 @@ async def alter_table(
                     "indexes_changed": idx_changed,
                 },
             )
+            if _events is None:
+                await events.flush(conn)
 
     # Refresh the metadata chunk so search reflects the new schema —
     # otherwise the chunk drifts from the ALTER until the table is dropped.
@@ -1939,6 +1965,15 @@ async def execute_sql(
     role and run as the backend service role — matching the existing
     human system-admin trust model. For service accounts and other users, PG
     is the authority.
+
+    ``read_only`` runs the statement in a READ ONLY transaction, which
+    PostgreSQL enforces, without the Vault write admission. Otherwise (the
+    default) it runs once as an admitted write, whatever it does; see
+    ``UserSqlExecutor.execute``.
+
+    Only one SELECT, WITH, INSERT, UPDATE or DELETE statement is accepted, so
+    a caller cannot create a function, run a ``DO`` block or change when a
+    deferred trigger fires (``SET CONSTRAINTS``).
     """
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -1982,6 +2017,12 @@ async def execute_sql(
                 "request.jwt.claims is reserved for service-key claim injection.",
                 code=METHOD_NOT_ALLOWED,
             )
+        if contains_advisory_lock_call(rewritten):
+            return err(
+                "Advisory lock functions are not available via akb_sql; the "
+                "backend uses advisory locks to order its own writes.",
+                code=METHOD_NOT_ALLOWED,
+            )
 
     try:
         return await get_user_sql_executor().execute(
@@ -2015,9 +2056,15 @@ async def execute_sql(
             code=UNIQUE_VIOLATION,
             pg_sqlstate=e.pg_sqlstate,
         )
-    except (NotFoundError, TransientDependencyError):
-        # Preserve a Vault disappearing after name resolution and dependency
-        # failures without acquiring another connection for SQL hints.
+    except UndeclaredVaultWriteError as e:
+        # The statement changed rows of a Vault it did not declare, through a
+        # function its plan does not show; its transaction was rolled back.
+        return err(str(e), code=INVALID_ARGUMENT, undeclared_vaults=e.vaults)
+    except (ConflictError, NotFoundError, TransientDependencyError, WriteBusyError):
+        # Preserve a Vault disappearing after name resolution, or replaced
+        # under its name twice while the statement waited, dependency
+        # failures and a busy Vault's admission (a retryable write_busy)
+        # without acquiring another connection for SQL hints.
         raise
     except Exception as e:  # noqa: BLE001 — fall through to enrichment
         msg = str(e)

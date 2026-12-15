@@ -21,6 +21,7 @@ import TaskList from '@tiptap/extension-task-list'
 import { common, createLowlight } from 'lowlight'
 import { createMarkdownParser } from './markdown-parser.js'
 import { MarkdownFootnoteDefinition, MarkdownFootnoteReference } from './footnotes.js'
+import { isAllowedMarkdownLinkUrl } from './link.js'
 
 import type {
   MarkdownImageOptions,
@@ -619,7 +620,9 @@ const RUNTIME_LINK_ATTRIBUTES = new Set([
 /**
  * Product adapters add runtime-only link attributes to the editable DOM. Keep
  * those writes out of ProseMirror's document parser; the mark model and
- * Markdown continue to own the canonical href.
+ * Markdown continue to own the canonical href. A destination outside the link
+ * policy keeps its mark and text but renders without an href, so it never
+ * navigates.
  */
 const MarkdownLink = Link.extend({
   parseHTML() {
@@ -635,6 +638,7 @@ const MarkdownLink = Link.extend({
       const dom = document.createElement('a')
       for (const [name, value] of Object.entries(HTMLAttributes)) {
         if (value === null || value === undefined || value === false) continue
+        if (name === 'href' && !isAllowedMarkdownLinkUrl(String(value))) continue
         dom.setAttribute(name, value === true ? '' : String(value))
       }
 

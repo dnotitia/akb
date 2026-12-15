@@ -455,6 +455,12 @@ performs the Markdown edit. Product-specific text is provided through
 product's design system. Search results must return canonical
 `MarkdownSearchResult.target` values, never signed or runtime URLs.
 
+Rendered links in the editor and viewer navigate only to relative URLs and the
+`http`, `https`, `mailto`, `tel`, and `akb` schemes. A link with any other
+destination, including a protocol-relative URL, keeps its text and canonical
+Markdown but renders as an `<a>` without an `href`. A product `normalizeUrl`
+cannot widen this rendering policy.
+
 Use `profile="structured"` for CommonMark + GFM structure editing. The default `preserve` profile
 adds explicit raw HTML/MDX nodes while keeping math and Mermaid fences as semantic nodes. Both
 surfaces use the same extension set for a stable viewer/editor meaning model.

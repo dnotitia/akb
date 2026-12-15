@@ -53,7 +53,7 @@ from app.repositories.native_revision_repo import (
     NativeRevisionRepository,
     NativeRevisionSelectorAmbiguousError,
 )
-from app.repositories.vault_repo import VaultRepository
+from app.repositories.vault_repo import VaultRepository, share_vault_lifecycle
 from app.services import document_counters, skill_policy
 from app.services.access_service import checked_vault_id
 from app.services.document_idempotency import DocumentIdempotency
@@ -84,6 +84,7 @@ from app.services.native_revision_service import (
 from app.services.resource_hash import HASH_ALGORITHM
 from app.services.role_sync import get_role_sync
 from app.services.uri_service import coll_uri, doc_uri, file_uri, table_uri, vault_uri
+from app.services.vault_write_admission import admitted_connection
 from app.util.errors import NATIVE_REVISION_SURFACE_UNSUPPORTED
 from app.util.text import (
     doc_path,
@@ -101,6 +102,21 @@ logger = logging.getLogger("akb.native_documents")
 
 def _display_title(frontmatter: dict, path: str) -> str:
     return frontmatter.get("title") or path.rsplit("/", 1)[-1]
+
+
+def _canonical_user_id(value: object) -> uuid.UUID | None:
+    """The user id `value` names, if it is a UUID in PostgreSQL's text form.
+
+    Only that form can equal `users.id::text`, so it is the only form the id
+    lookup may accept and still match exactly what the cast comparison did.
+    """
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return None
+    return parsed if str(parsed) == value else None
 
 
 class NativeRevisionUnsupportedSurfaceError(AKBError):
@@ -215,6 +231,9 @@ class NativeDocumentService(DocumentService):
         pool = await self._pool()
         async with pool.acquire() as conn:
             async with conn.transaction():
+                # Before the Resource: a Vault delete deletes the Vault's
+                # edges and then waits for its Resources (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 if resource_id is None:
                     resource_id = await self._resource_that_held(
                         conn, vault_id, new_path, old_path,
@@ -534,17 +553,35 @@ class NativeDocumentService(DocumentService):
         return None
 
     async def _created_by_name(self, created_by: str | None) -> str | None:
+        """Display name for `created_by`, which holds a user id or a username.
+
+        One predicate, `id::text = $1 OR username = $1`, could use neither the
+        primary key nor the username index, so every document read scanned
+        `users`. Each form now gets its own indexed equality. A username may
+        itself look like a UUID, so a UUID that names no user still falls back
+        to the username lookup.
+        """
         if not created_by:
             return None
         pool = await self._pool()
         async with pool.acquire() as conn:
+            # Precedence: the id, then the username. When a UUID-shaped
+            # username equals another user's id, the old predicate's LIMIT 1
+            # had no ORDER BY, so either user could come back; there is no
+            # established answer to keep. The id wins because the server
+            # assigns it and nobody chooses it, so a username cannot change
+            # the author shown for documents recorded under an existing
+            # account's id.
+            user_id = _canonical_user_id(created_by)
+            if user_id is not None:
+                name = await conn.fetchval(
+                    "SELECT COALESCE(display_name, username) FROM users WHERE id = $1",
+                    user_id,
+                )
+                if name is not None:
+                    return name
             return await conn.fetchval(
-                """
-                SELECT COALESCE(display_name, username)
-                  FROM users
-                 WHERE id::text = $1 OR username = $1
-                 LIMIT 1
-                """,
+                "SELECT COALESCE(display_name, username) FROM users WHERE username = $1",
                 created_by,
             )
 
@@ -1727,8 +1764,11 @@ class NativeDocumentService(DocumentService):
         # These strict same-connection hooks observe the uncommitted catalog
         # row while scoped PAT memberships are computed, and PostgreSQL rolls
         # back both the row and role DDL if either hook fails or is cancelled.
+        new_vault_id = uuid.uuid4()
         try:
-            async with pool.acquire() as conn:
+            # Admitted before its connection like every event write; nothing
+            # else can reach the Vault before this transaction commits.
+            async with admitted_connection(pool, new_vault_id, vault=name) as conn:
                 async with role_authority_transaction(conn):
                     vault_id = await vault_repo.create(
                         name=name,
@@ -1737,6 +1777,7 @@ class NativeDocumentService(DocumentService):
                         owner_id=uid,
                         public_access=public_access,
                         conn=conn,
+                        vault_id=new_vault_id,
                     )
                     role_sync = get_role_sync()
                     await role_sync.on_vault_create_in_conn(conn, vault_id, uid)

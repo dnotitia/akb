@@ -1018,7 +1018,10 @@ akb_grep(pattern="v(\\d+)\\.1", vault="eng", regex=true, replace="v\\1.2")
 `max_replacements` set high enough for the intended scope.
 Each changed document gets its own revision. If a write fails, replacement
 stops. Earlier writes remain committed and are listed in `replacements`.
-`details.failed_uri` identifies the document that stopped the batch.
+`details.failed_uri` identifies the document that stopped the batch, and
+`details.partially_applied` is true when earlier writes committed. Then do not
+send the same request again, which would replace the text again in a replaced
+document that still matches; replace only the documents not replaced yet.
 Bulk replacement cannot edit the vault guide. Its owner can edit it with `akb_update`.
 
 ## Result Structure
@@ -1200,6 +1203,29 @@ file, and table under `P/`.
   all files (s3 outbox). If any table is included, admin or owner role
   is required and the physical PostgreSQL tables are dropped.
 - A path with no row and no descendants returns a NotFound error.
+- On a Vault cut over to the Native authority, a collection that preserved
+  pre-cutover documents reference keeps its row; the response counts it in
+  `retained_collection_count`, with a `hint`, and lists it in
+  `retained_collections` if you can read the Vault.
+- If a recursive delete fails after some documents went, those stay deleted
+  and the error says so, whatever its code, `internal` included
+  (`details.partially_applied`, `details.deleted_docs`, and
+  `details.deleted_uris` if you can read the Vault); act on its code as
+  usual, and the same call continues with the rest. `details.uncertain_docs`
+  (and `uncertain_uris`) counts deletions whose commit went unanswered:
+  read those documents to see whether they went. `final_step_uncertain`
+  says the last step's commit went unanswered (collections, files, tables,
+  and the documents in `final_step_uris` on a Bare Git Vault); what the
+  prefix holds now does not settle it. The same call sent again is checked
+  as the first was and may be refused; only if it succeeds does it finish
+  the delete. A recursive retry also deletes whatever was written under the
+  prefix since, and with the first call may record `collection.delete`
+  twice; a non-recursive one is refused if the collection is no longer
+  empty. If the step went, a retry may answer not found: a non-recursive
+  one, a recursive one on a Bare Git Vault, and on a Native one when no
+  recursive delete of the prefix ever deleted a document. If a table appears
+  under the prefix while a writer's delete runs, only an admin or owner can
+  finish that delete.
 
 ## Parameters
 | Param | Required | Description |
@@ -1711,7 +1737,16 @@ akb_sql(vaults=["sales","external-projects"],
 Permissions: SELECT requires a Vault reader role; writes require a writer role.
 A credential with read authority but no write authority runs SQL in a PostgreSQL
 read-only transaction. Database mutations are denied even when the account has
-write privileges. Write-authorized credentials retain the existing write path.""",
+write privileges. Write-authorized credentials retain the existing write path.
+
+`read_only=true` runs the statement in a PostgreSQL read-only transaction
+without waiting for the vault's write admission; use it for queries, so they
+are not held back while the vault is busy with writes. Without it (the default)
+the statement runs once as a write, admitted for the vaults it names and those
+whose tables it changes.
+```
+akb_sql(vault="sales", sql="SELECT stage, COUNT(*) FROM pipeline GROUP BY stage", read_only=true)
+```""",
 
     "images": """# Inline Document Images
 

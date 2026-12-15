@@ -10,7 +10,7 @@ import pytest
 
 from app.services.role_sync import user_role_name
 from app.services.user_sql_executor import PermissionDeniedError, UserSqlExecutor
-from tests.helpers.pg_database import temporary_database
+from tests.helpers.pg_database import initialize_application_schema, temporary_database
 
 pytestmark = pytest.mark.live_services
 
@@ -28,6 +28,9 @@ async def test_reused_connection_resets_read_only_and_role_after_success_and_fai
             admin = await asyncpg.connect(_DSN)
             conn = await asyncpg.connect(database.dsn)
             try:
+                # A write checks the dynamic-table row changes it queued for
+                # events (migration 132), so the executor needs the schema.
+                await initialize_application_schema(conn)
                 await conn.execute(f'CREATE ROLE "{role}" NOLOGIN')
                 await conn.execute("CREATE TABLE executor_pool_test (value text NOT NULL)")
                 await conn.execute("INSERT INTO executor_pool_test VALUES ('original')")

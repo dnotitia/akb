@@ -255,8 +255,8 @@ def test_frontend_owns_package_script_and_toolchain_contract():
     package = json.loads((REPO_ROOT / "frontend" / "package.json").read_text())
 
     assert package["packageManager"] == "pnpm@11.21.0"
-    assert package["engines"]["node"] == "22.23.4"
-    assert (REPO_ROOT / ".nvmrc").read_text().strip() == package["engines"]["node"]
+    assert package["engines"]["node"] == "^22.23.4 || ^24.22.1"
+    assert (REPO_ROOT / ".nvmrc").read_text().strip() == "22.23.4"
     assert package["scripts"]["dev"] == "vite"
 
 

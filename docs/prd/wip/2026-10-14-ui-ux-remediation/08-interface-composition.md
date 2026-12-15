@@ -38,7 +38,7 @@ Frontend Design의 의도적인 시각 계층과 UI/UX Pro Max의 포커스·반
 | UX06 | Agent connection은 도구를 선택하기 전에도 기존 3단계 흐름을 보여준다. 계정/지원 조건·폼 오류·미저장/처리 중 상태를 일관되게 표시한다. |
 | UX07 | Search result 간격·요약을 압축하되 multi-Vault/Collection 범위·필터·viewer 복귀 상태와 접근성은 유지한다. |
 | UX08 | Members의 역할·public policy·managed/archived 제한을 구분한다. Public links는 30개씩 펼치고 링크 주소는 선택적으로 확인한다. Activity는 최신 로드 범위를 명시한다. |
-| UX09 | File info는 overlay로 Fit/Actual size/Refresh/download를 제공한다. JSON 비용 제한과 Table cell 원문/Schema/row form의 키보드·터치 접근성을 보완한다. |
+| UX09 | File info는 overlay로 Fit/Actual size/Refresh/download를 제공한다. JSON 비용 제한과 Table cell 원문/Schema/row form의 키보드·터치 접근성을 보완한다. 이후 Table cell 원문은 inspector 대신 셀 안에서 펼쳐 보게 됐다(2026-12, dnotitia/akb#740): 펼친 값은 grid를 가리지 않고, 열 너비를 유지하며, 큰 JSON은 셀 안에서 스크롤한다. |
 | UX10 | floating 도구·kind 구분·지도 중심을 유지하면서 선택한 숨김 리소스를 복구한다. |
 | UX11 | 이동 가능한 알림은 semantic link, 정보 전용은 Notice only로 구별한다. 읽음 실패는 독립된 Shell 피드백으로 남긴다. |
 | UX12 | Admin row action을 `…`로 모으고 display name·handle 계층을 구분한다. 공개 문서는 제목·작성자/날짜를 합치고 보조 metadata를 펼치기로 제공한다. Auth 설명은 version history/agent 기능 중심으로 정리한다. |

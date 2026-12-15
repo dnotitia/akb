@@ -7,6 +7,384 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- Deleting a Vault while its documents are indexed or written no longer fails
+  with a deadlock (HTTP 500). The delete locks the Vault row and then deletes
+  the Vault's rows. Several writers locked one of those rows first and needed
+  a row the delete held only later:
+  - the derived worker that indexes Native documents and Files;
+  - a Native document's update or move, and the edge relink after a move;
+  - a File's confirmation, replacement or delete;
+  - the re-index of a File's or a table's metadata chunk.
+
+  The delete and such a writer waited for each other until PostgreSQL failed
+  one of them. These writers now take a per-Vault lifecycle lock first (a
+  shared, transaction-level advisory lock), and the delete takes it
+  exclusively before the Vault row. The delete waits for the writers already
+  running; a writer that starts later waits for the delete and then finds the
+  Vault gone (a Native document write answers not found). Access changes and
+  the other locks of the Vault row do not take
+  this lock, so they do not wait for these writers. The derived worker also no
+  longer waits for an intent another transaction holds when it closes a
+  document's older intents; a later pass closes it.
+
+- Reading two of a Vault's tables through `akb_sql` while that Vault is being
+  deleted no longer fails with a deadlock (HTTP 500). A read takes a share lock
+  on each table it reads; the delete drops the Vault's tables. Taken in
+  opposite orders, the read and the delete could each hold a table lock the
+  other needed, and PostgreSQL failed one of them. A vault-scoped read now
+  shares the same per-Vault lifecycle lock before any table lock, so it waits
+  for a delete already in progress and a delete waits for a read already
+  running, instead of forming a cycle. The lock is uncontended unless a delete
+  is in progress; a read adds a bounded id lookup and one batched advisory-lock
+  call on the connection it already holds, with no added connection and no
+  steady-state lock contention.
+
+- A burst of writes to one Vault no longer takes the whole database pool.
+  Transactions that write a Vault's events wait for that Vault's event lock,
+  and they used to wait holding their pool connection, so requests for other
+  Vaults waited for a connection until the writers gave up at the lock's
+  5-second deadline. Every event-writing path (documents, collections, Files,
+  tables and their rows, `akb_sql`, access and Vault settings, app rollouts,
+  external Git synchronization) is now admitted for its Vault before it takes
+  a connection: each process admits at most `vault_write_concurrency`
+  (default 4) transactions of one Vault at a time, and the others wait without
+  a connection. A transaction of several Vaults is admitted for all of them at
+  once. A wait longer than `vault_write_queue_timeout_secs` (default
+  10 seconds) fails with a retryable `write_busy` (HTTP 429, `Retry-After: 1`)
+  before the write's own event, Git commit, document or prepared Native
+  payload; a File upload confirmation refused at its publication keeps the
+  lease renewal it committed before, and a refused File replacement keeps its
+  upload for the same confirmation to be sent again. An admin override's
+  audit event, which the access check commits before the write, stays when the
+  write is refused. A Native recursive collection delete refused after some of
+  its documents went says so: `partially_applied`, `deleted_docs` and, to a
+  caller who may read the Vault, `deleted_uris`, and a hint that sending it
+  again continues it; MCP now keeps a `write_busy`'s details as REST does. A grep replacement refused after some documents were
+  replaced sets `partially_applied` too, and its hint names those documents
+  with their new revisions and asks to replace only the rest, not to send the
+  same request again.
+
+  A refused write's REST body now carries the `write_busy` code, with
+  `retry_after_secs` (and `partially_applied` when it applies) in its
+  details and a hint; it used to carry `internal`. Its legacy `detail` field
+  is therefore an object (`message`, `code`, `hint`, `details`), as for
+  other coded errors, where a plain refusal used to give the message as a
+  string; the top-level `message` and `error` are unchanged.
+
+  Contract change: raw SQL (`akb_sql`, `POST /api/v1/tables/{vault}/sql`)
+  may write only the Vaults its request declares. A statement whose plan
+  (`EXPLAIN`) modifies a dynamic table of an undeclared Vault is now refused
+  before it runs, with `invalid_argument` naming that Vault in
+  `undeclared_vaults`, administrators' statements included; it used to be
+  admitted for that Vault as well and run.
+
+  Compiled table reads (`GET /api/v1/tables/{vault}/{table}/rows` and its
+  `query` form) run in a read-only transaction and are not admitted, and
+  `akb_sql` and `POST /api/v1/tables/{vault}/sql` take a new `read_only`
+  option, false by default, that runs the statement in a read-only
+  transaction without admission. Without it a statement, a `SELECT`
+  included, is a write: it waits for admission and runs once, admitted for the
+  Vaults it declares.
+  An MCP `akb_sql` call whose credential has read but not write scope always
+  runs read-only. Reading the plan is limited by `akb_sql_plan_concurrency`
+  (default 2) and to one plan per declared Vault, every declared Vault's
+  token taken at once, so plans waiting for one Vault's locked table do not
+  hold back another Vault; by `akb_sql_plan_lock_timeout_ms` (default 500)
+  for each table lock; and by `akb_sql_plan_timeout_ms` (default 2000) in
+  all, one deadline over everything after the plan slot, from the wait for a
+  connection through the transaction's start and settings to the end of the
+  plan. Past either the write fails with `write_busy` and gives its plan slot
+  back (a plan read whose connection's release then fails reports that
+  error instead), so a plan waiting for one lock after another, or whose
+  statements each finish within their own limits, cannot keep the slots
+  from other Vaults. At its deadline, or when cancelled, a plan closes its
+  connection before any rollback or reset waits on it; it keeps its slot until its
+  connection is back in the pool, closing it when the reset runs half a
+  second past, and never closes a connection already back in the pool. Every
+  admitted transaction likewise gives its connection back before its
+  admission, cancelled or not, and so does code that runs inside an admission
+  entered without a connection (a Native mutation preparing its payload,
+  Vault creation through its seed) with each connection it takes, so a Vault
+  never has more connections in use than admitted transactions. That release
+  is asyncpg's own, bounded by the grace: a reset, or a cancelled statement's
+  cancellation that does not complete, runs no longer than that before
+  asyncpg closes the connection, and the connection is never closed under
+  its release, so a late release cannot close another request's connection.
+  A release that still has not ended is left to the pool with a warning,
+  so it never keeps an admission or a Vault creation's lane gate; its error,
+  and that of a release whose request was cancelled, before the connection
+  went back or meanwhile, is logged. A release ending in a timeout without
+  an errno, a slow reset whose connection asyncpg closed, is logged as a
+  warning and never raised, so a committed write keeps its result; a
+  socket's timeout, or any other release error, is reported.
+  The plan slots and the admission alike serve waiters first come, first
+  served, by capacity: the
+  first waiter blocked on a Vault reserves one slot of each of its Vaults
+  against later requests, which use the slots left, so waiters blocked on a
+  full Vault hold at most one slot of another; and one that leaves the
+  queue, at its deadline or cancelled, lets the requests behind it go on at
+  once. Single-Vault requests therefore cannot starve a multi-Vault one. At
+  most `vault_write_max_waiters` and `akb_sql_plan_max_waiters` (default
+  1000 each) requests wait in each queue; one more fails at once with
+  `write_busy`. A write that changes rows of an undeclared Vault
+  through a function is rolled back with an `invalid_argument` error naming
+  it. An unscoped system administrator's raw SQL runs under the backend's
+  role and is admitted only for those Vaults, not for another Vault whose
+  `events` it writes or whose event lock it takes directly.
+
+  A new Bare Git Vault holds its write-lane gate and admission through its
+  seed document but takes a global write-lane slot only for each Git
+  operation; after its first Git commit, the seed and the compensation of a
+  failed creation wait for their slot without the lane's deadline, so a busy
+  lane no longer leaves a half-created Vault. A write whose Vault was replaced
+  under its name starts again for the new Vault, or fails with a conflict when
+  it was replaced twice. An app rollout waits at most
+  `app_rollout_admission_wait_secs` (default 1 second) for a target's Vault;
+  a refusal defers every pending target of that Vault for 5 seconds, and the
+  worker claims the next eligible target at once instead of sleeping.
+  Eligible targets are claimed first in, first out, by when they became
+  ready: when its batch became claimable, the request or the end of the
+  batch before, recorded when that batch really finished, or a deferral's
+  end when later; a backfill's target when it was made pending again. A refused target therefore waits behind every target that
+  became ready before its deferral ended, and goes before the rest. A File
+  upload cancel is admitted for its Vault before it takes a connection, as a
+  confirmation is.
+
+- On the Native authority a recursive collection delete is now atomic per
+  document and completes when run again. Each document's delete commits with
+  its `document.delete` event in a short transaction that locks the Vault's
+  row and then only that document, in the order a Vault delete locks them;
+  the collections, files and tables follow with `collection.delete`
+  once no live document is left under the prefix. The delete does not lock
+  every document of the prefix before deleting the first. A failure part-way
+  returns the error and leaves the documents deleted so far deleted, each with
+  its event; the same delete run again continues with the rest. Whatever
+  error ends a delete after it deleted documents says which ones:
+  `partially_applied`, `deleted_docs` and `deleted_uris` in its details, with
+  a hint, while the error keeps its own code, status and retry information (a
+  busy Vault is still a retryable `write_busy`); an internal error, such as a
+  deadlock, is reported as `internal` with exactly the generic message and
+  the same details, MCP keeps them for any error, and the REST 404 keeps them
+  too. A deletion counts as soon as its transaction commits, even if the
+  connection then fails to reset; one whose COMMIT went unanswered is counted
+  apart as `uncertain_docs` (and `uncertain_uris` for a reader), with a hint
+  that its outcome is unknown, and a last transaction whose COMMIT went
+  unanswered adds `final_step_uncertain: true` and a hint naming what that
+  step deletes, with its Bare Git documents in `final_step_docs` (and
+  `final_step_uris`); the hint says that what the prefix holds does not
+  settle that step, which on a prefix an earlier delete emptied only records
+  `collection.delete`, and that the same request sent again is checked as
+  the first was: only if it succeeds does it finish the delete, a recursive
+  retry also deletes whatever was written under the prefix since and may
+  record `collection.delete` a second time, a non-recursive one is refused
+  if the collection is no longer empty, and either may answer not found once
+  the step went (a recursive one always on Bare Git, and on Native when no
+  recursive delete of the prefix deleted a document). Only a server error response counts as an answer; a
+  connection error (class 08) leaves the outcome unknown. Once the last transaction has committed, a failure while
+  giving its connection back is logged and the delete answers with its
+  result.
+  `deleted_docs` counts a document restored and deleted again by the same
+  call once. A writer's
+  delete refused at a table that another request created under the prefix
+  after the delete checked for one can be finished only by an admin or
+  owner. The paths
+  (`deleted_uris`, `retained_collections`) go only to a caller who may read
+  the Vault; a write-only caller gets the counts. A document that
+  another request deletes or moves out of the collection meanwhile is left as
+  it is and not counted in `deleted_docs`; such a document used to fail the
+  delete or be deleted at its new path. Run again after it deleted every
+  document but stopped before its last transaction, it succeeds with zero
+  counts and records `collection.delete`, instead of reporting the collection
+  as not found; that event is at least once and can repeat for one prefix. A
+  document's graph edges are removed in its own delete transaction, and its
+  chunks by the derived worker, which skips a document restored or moved again
+  since; the delete used to remove both right after its commit and could take
+  a restored document's new links with them. Abandoned derived intents whose
+  Revision is still the Head can be re-opened with
+  `native_derived_worker.requeue_abandoned`, which closes those of earlier
+  Revisions as superseded; a stalled claim of a re-opened intent can no
+  longer abandon it again or replace the new claim's work. In a database cut
+  over from Bare Git the delete used to fail every time on the preserved
+  `documents` rows; it now leaves them, and the collection rows they
+  reference, in place, and reports them in its response as
+  `retained_collection_count`, with a hint, and to a reader as
+  `retained_collections` (MCP, REST and the TypeScript client's type).
+
+- A recursive collection delete no longer deletes the documents of a
+  sub-collection that another request created under its prefix while it ran
+  and leaves that collection behind, with its count unchanged. Creating a
+  collection now locks its existing ancestor collections until the creating
+  transaction ends, in id order with the other collections it locks, and the
+  delete reads the collections under its prefix again after reading their
+  contents, starting over when one appeared. This holds for what the delete
+  selected, where a collection and its contents are created together; on the
+  Native authority a collection's row is registered after its document and
+  `docs/operations/change-events.md` lists the races that remain.
+
+- The SSE event tail (`GET /api/v1/events/{vault}`) no longer skips an event
+  whose transaction committed after an event with a larger id. Within a Vault,
+  event ids now follow commit order, so the tail delivers every committed event
+  of the Vault in commit order. Migration 132 adds a `BEFORE INSERT` trigger on
+  `events` that locks the event's Vault until commit and then assigns the id.
+  `events.id` loses its column default (an INSERT that names no id still
+  works) and its sequence cache is set to 1. Events without a Vault take no
+  lock. A dynamic table's `table.rows_changed` event is now inserted when its
+  transaction commits. The cursor format, `Last-Event-ID` resume and
+  `410 event_gap` are unchanged, and the Redis stream still makes no order
+  promise.
+
+  The cost: transactions that write events for the same Vault run one at a
+  time from taking the Vault's lock to their commit, so writes insert their
+  events after their other locking statements. Bare Git document writes
+  instead lock their collection, then their document (the order of a
+  recursive collection delete), then the edges they change (an update or edit
+  rewrites its implicit edges here), then the Vault's lock, then commit to
+  Git, so a busy Vault fails them before Git changes; they hold the lock
+  through the Git work. Moves and recursive collection deletes lock several
+  collections in id order, and a write whose document moved meanwhile
+  retries from a released savepoint. A
+  transaction waits at most 5 seconds in total for its Vault, also when the
+  Vault's lock row has to be created; every Vault gets its row when it is
+  created (and existing Vaults in the migration) and loses it when it is
+  deleted. Past 5 seconds the wait fails with SQLSTATE 55P03 and the
+  constraint name `akb_event_lock_timeout`, which alone returns a retryable
+  `write_busy` (HTTP 429, `Retry-After: 1`) instead of an internal error.
+  Other lock timeouts and deadlocks (`40P01`) stay internal errors. The
+  Vault's lock is a row lock that no SQL role can take, and `akb_sql` refuses
+  PostgreSQL's advisory lock functions. Waiting transactions keep their
+  database connections for up to 5 seconds; the number of waiters is not
+  bounded.
+
+  The migration takes its table lock in short attempts, so event inserts keep
+  flowing while a transaction of the previous release is open, and stops the
+  start with an error after 40 attempts. During a rolling deployment,
+  processes still on the previous release take the Vault lock too, their Bare
+  Git document writes only after the Git commit, so until they are replaced
+  a busy Vault can leave such a commit in Git and not in the database. An
+  image rollback keeps the trigger and that exposure. A data-only restore
+  needs writes stopped and `pg_restore --data-only --disable-triggers
+  --single-transaction`; `docs/operations/change-events.md` lists the checks
+  to run afterwards.
+
+- The events sweeper removes the retention marks of Vaults that no longer
+  exist. An ordinary Vault delete leaves the Vault's events behind, and
+  sweeping them later wrote a mark for the deleted Vault, which then stayed
+  for good: inert, as Vault ids are never reused, but one row for every such
+  Vault. Once a pass has nothing left to delete, the sweeper deletes the
+  marks of Vaults that are gone when its statement's snapshot holds no event
+  of theirs; a mark whose Vault id still has an event there stays. An event of
+  such a Vault id inserted after that snapshot can make a later delete write
+  the mark again, for a later pass to remove. The delete locks the marks in
+  Vault id order with SKIP LOCKED, so it waits for no other writer of marks.
+
+- Without `redis_url`, `GET /health` no longer counts the `events` outbox's
+  events as waiting to be published. Nothing publishes them, yet each was
+  reported as pending, and the top-level `status` stayed `reconciling` for as
+  long as any event existed. The `events` section now reports `publishing:
+  "off"` with its counters at 0, and does not read the outbox; with Redis it
+  reports `publishing: "on"` and the counters as before.
+
+- An open `GET /api/v1/events/{vault}` tail no longer skips events deleted
+  after it opened. It read on by cursor and checked the Vault's retention
+  watermark only when it opened, so a tail behind a deletion, as of events
+  the retention sweep removed while the tail caught up, sent the next event
+  and a cursor past the gap, and its reconnect was not refused. Each batch
+  read now reads the watermark in the same statement; when it is above the
+  tail's position, the tail ends with no further frame, and the reconnect
+  from the last cursor it received is refused with 410 `event_gap`.
+
+- Without `redis_url`, the `events` outbox no longer grows without bound. Its
+  sweep ran inside the Redis publisher, which starts only with Redis; it now
+  has a worker of its own that every worker process runs either way. An event
+  is kept for `event_retention_days` (new, default 7). With Redis the period
+  starts when the publisher records the event as published, as before: when
+  it writes it to the stream, or marks gardener bookkeeping published
+  without writing it. An event not recorded as published is kept. Without
+  Redis the period starts when the event occurred. Either way the sweeper
+  reads events from the oldest id, at most 1,000 per statement and
+  transaction, deletes those of the ids it read that are past retention, and
+  locks them with SKIP LOCKED first: the Redis sweep no longer deletes every
+  published event past the period in one statement, which could wait for,
+  and deadlock with, an operator's delete of the same events, and a sweep
+  waits for no event row another statement holds. A transaction that deletes
+  events in more than one statement can still deadlock with a sweep, as with
+  any other delete. Ids drawn before migration 133 may be out of order, which
+  can only delay the deletion of such events, never make one early; workers
+  that disagree about `redis_url` each apply their own rule, so set it alike
+  on every worker. Every deletion raises the Vault's retention watermark
+  through the `events` delete trigger, so a tail cursor that missed a deleted
+  event is refused with 410 `event_gap`. On an installation that ran without
+  Redis, the first pass deletes the backlog it can reach, in those batches; an
+  event another statement holds, or one behind an event that is not yet old,
+  waits for a later pass.
+
+- Open `GET /api/v1/events/{vault}` SSE tails no longer hold request-pool
+  connections. Each server process wakes them from one dedicated PostgreSQL
+  `LISTEN` connection. A tail borrows one pooled connection to read a batch
+  and, when the batch has rows, checks access on that same connection; it no
+  longer runs an access query for every event it sends. All tail database work
+  in a process shares at most `event_tail_db_concurrency` connections (default
+  6, overridden by `AKB_EVENT_TAIL_DB_CONCURRENCY`), and a connection counts
+  against it until it is back in the pool, even when its stream was cancelled;
+  one that takes more than five seconds to go back is closed instead.
+  Opening a tail checks access within the same budget, after admission is
+  decided, so many open tails, a burst of events or a burst of reconnects can
+  no longer exhaust the pool and fail readiness; a caller without access still
+  gets 403 or 404 before any capacity error. An access check that took longer
+  than a second is repeated before the next event, with heartbeats in the
+  meantime. A tail whose checks keep taking that long, or keep failing on a
+  transient database fault, ends after three in a row, the first check of a
+  batch included, with no further frame. Every tail now starts with a
+  checkpoint at its starting position, part of the response to the authorized
+  open: built on the access check that opened it and sent before anything
+  else, so a client that brought no cursor still has one to resume from. When
+  access cannot be confirmed in time to build it, the open fails with a
+  retryable 503 `event_tail_unavailable`; once the response has started, the
+  checkpoint is always sent, and access is enforced from the first event on.
+  Heartbeats also keep their interval while a batch is read, and each
+  heartbeat sent during an empty read is followed by an access check before
+  the tail waits again. A cursor is refused with 410 `event_gap` only when an
+  event it never received was deleted: migration 133 adds a trigger that
+  records the highest deleted event id per Vault in every statement that
+  deletes, whichever release issues it. It asks for its lock on `events` with
+  a 500 ms timeout and backs off between attempts, so a long transaction that
+  wrote an event does not hold up other event writes during the upgrade; it
+  takes the lock on `vaults` its other trigger needs only when it is free; and
+  it reads no events under that lock: migration 134 sets the starting marks
+  afterwards, without it. Recording a deletion reads and locks no Vault, so
+  it never waits for a Vault's delete or cleanup; a Vault's delete removes its
+  mark. A cursor taken before a Vault's first event, which other Vaults'
+  events usually leave far below it, is no longer refused.
+  A process serves at most `event_tail_max_streams` tails (default 256,
+  `AKB_EVENT_TAIL_MAX_STREAMS`); past that a new tail gets 503
+  `event_tail_capacity` with `Retry-After`. One account may hold at most
+  `event_tail_max_streams_per_user` of them (default 48,
+  `AKB_EVENT_TAIL_MAX_STREAMS_PER_USER`); past that its next tail gets 429
+  `event_tail_user_quota`, on which the SDK's change channel stops instead of
+  retrying. `GET /health` reports the tail counters under `event_tail`.
+  Migration 131 makes the `events` trigger's notification name the event's
+  Vault, so an event wakes only that Vault's tails instead of every open tail.
+  Startup logs a warning when the pool leaves fewer than four connections
+  beside the tail budget and `write_lane_concurrency`. The formats of frames,
+  cursors and heartbeats are unchanged; only the start checkpoint is new.
+
+- Migration 130 drops `idx_tokens_hash`, a plain index that duplicated the
+  UNIQUE index PostgreSQL keeps on `tokens.token_hash`. Token lookups use the
+  unique index. The drop runs in the migration transaction (not
+  `CONCURRENTLY`) and briefly locks `tokens`; new installations never create
+  the duplicate.
+
+- `GET /health/vault/{name}` reuses each Vault's counts for 30 seconds per
+  API process, so a console polling many Vaults from several tabs no longer
+  repeats the full aggregate on every request. The reader-role check still
+  runs on every request. Concurrent requests for one Vault share one
+  computation, and neither a failed computation nor a response missing a part
+  that failed is reused. Tune or disable it with
+  `vault_health_cache_ttl_secs` (`0` disables) or the
+  `AKB_VAULT_HEALTH_CACHE_TTL_SECS` environment variable. The response shape
+  is unchanged; `search_update_status.observed_at` reports when the reused
+  counts were taken.
+
 - Security dependency updates: `pillow==13.0.0`, `pyjwt==2.15.1`,
   `gitpython==3.2.1`, `mcp[cli]==2.2.0` / `mcp-types==2.2.0`. Bearer routing
   by audience now reads the token payload directly, so a token with a
@@ -81,6 +459,12 @@ specifically; the proxy has its own log in
   non-null bodies before storage access. Metadata-only/null updates, empty
   body replacements and existing revision/hash preconditions retain their
   semantics. Local file input remains proxy-only.
+
+- Cross-origin responses now expose `Retry-After` and `Date` through
+  `Access-Control-Expose-Headers`, so a browser script on another origin can
+  read when a refusal asks it to retry. The SDK's change channel waits at
+  least that long and measures an HTTP-date from `Date`. Allowed origins,
+  methods and headers are unchanged.
 
 ### Relations carry a strength: `edge_type` is strong or weak
 
@@ -247,6 +631,66 @@ specifically; the proxy has its own log in
 - Bound readiness DB initialization and ping together, preserve the successful
   30-second readiness cache and soft vector-store check, and omit connection
   details from public probe errors. See `docs/operations/database-recovery.md`.
+- A briefly saturated request pool no longer makes every replica fail
+  `/readyz` at once. The readiness ping runs on a dedicated connection
+  (`application_name` `akb-readiness-probe`) instead of borrowing from the
+  pool, so a pool that clients have fully checked out no longer times the
+  probe out while the database is fine. Each API process holds one more
+  PostgreSQL connection. A saturated pool (every connection open and checked
+  out) whose connections keep changing hands stays ready. Readiness fails only
+  when the pool has stayed saturated for `readyz_pool_saturation_grace_secs`
+  (default 30) with no acquire completing in that time; the pool counts
+  completed acquires in its `setup` hook, leaving out readiness's own. A value
+  of 0 fails readiness at the first saturated probe and is not recommended.
+  `detail.pool` adds `idle`,
+  `saturated_for_secs` and `last_acquire_age_secs` and keeps `free`; it is
+  reported whenever the probe obtained the pool, including when the database
+  check fails. The acquire count stays internal. While the pool
+  is saturated, a ready result is shared only for one second and the soft
+  vector check is
+  skipped as `skipped:pool_saturated`. See
+  `docs/operations/database-recovery.md`.
+- Every `/readyz` result, ready or not, now answers all callers for one
+  second, and callers that arrive while an evaluation runs wait for it and
+  reuse its result. The endpoint needs no authentication, and failures,
+  saturated pools and pool-vouched results are not cached beyond that, so any
+  number of callers now causes about one database evaluation per second per
+  process. A plain success is still cached for 30 seconds.
+- The soft vector-store check in `/readyz` runs as a task that the probe waits
+  on for at most 5 seconds. A check that has not finished by then is reported
+  as `degraded:timeout` and cancelled without waiting for its cleanup; asyncpg
+  can wait without limit for the answer to a cancel request, which used to
+  hold the readiness lock and every caller behind it past kubelet's 8-second
+  timeout. At most one check is outstanding. The check no longer takes a
+  request-pool connection, which readiness would then count against the
+  pool: pgvector on the main database is checked on the probe's dedicated
+  connection, which a failed check discards as a failed ping does. pgvector's
+  health check also terminates a borrowed connection whose query fails or is
+  cut off, instead of holding its pool slot, and bounds the return of one
+  whose query answered. A check given up on during that return stays
+  outstanding until the return ends, so the next probe does not start a
+  second one.
+- When the request pool shows nothing that proves it could serve a request (no
+  idle connection, room to open one, and no acquire within the grace),
+  readiness takes one connection through it within the probe's remaining
+  budget and runs `SELECT 1`. A pool that cannot open that connection reports
+  `db: error:pool_unavailable` or `db: error:pool_timeout` and is not ready,
+  even while the probe's own connection still answers. An acquire that a
+  request or background work completes after the probe decided to check the
+  pool proves the pool and ends the wait, also when the server refuses the
+  probe's extra connection at the same moment. A connection the probe already
+  holds by then goes back to the pool in the background, bounded to 2 seconds
+  of its own; the verdict does not wait for that return, and until it ends
+  the connection does not count toward saturation.
+- When the server refuses the readiness probe's connection at
+  `max_connections`, readiness asks the pool instead. With an idle connection
+  it runs `SELECT 1` on that connection within the probe's remaining budget
+  and reports `db: ok:pool_idle`; the connection is given back within the same
+  budget or terminated. A request that takes the idle connection first proves
+  the pool instead, as `db: ok:pool_progress`. With none, it reports
+  `db: ok:pool_progress` if an acquire has completed within the grace. Neither
+  result is cached beyond one second. A failed ping on the idle connection, a
+  pool with neither, and every other connection error still fail readiness.
 
 ### Search
 

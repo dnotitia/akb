@@ -137,15 +137,13 @@ command -v node >/dev/null 2>&1 \
   || die "Node.js executable is unavailable after package installation"
 command -v npm >/dev/null 2>&1 \
   || die "npm executable is unavailable after package installation"
-FRONTEND_PACKAGE_JSON="$CHECKOUT/frontend/package.json"
-[ -f "$FRONTEND_PACKAGE_JSON" ] \
-  || die "frontend package.json is required for Node.js toolchain discovery"
-FRONTEND_NODE_VERSION=$(node -e \
-  'const fs=require("fs"); const p=JSON.parse(fs.readFileSync(process.argv[1], "utf8")); process.stdout.write(p.engines?.node ?? "")' \
-  "$FRONTEND_PACKAGE_JSON") \
-  || die "Node.js version could not be read from frontend/package.json"
+NODE_VERSION_FILE="$CHECKOUT/.nvmrc"
+[ -f "$NODE_VERSION_FILE" ] \
+  || die ".nvmrc is required for Node.js toolchain discovery"
+FRONTEND_NODE_VERSION=$(tr -d '[:space:]' < "$NODE_VERSION_FILE") \
+  || die "Node.js version could not be read from .nvmrc"
 [[ "$FRONTEND_NODE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-  || die "frontend engines.node must declare a pinned Node.js version"
+  || die ".nvmrc must declare a pinned Node.js version"
 "${SUDO[@]}" npm install --global --prefix /usr/local "node@$FRONTEND_NODE_VERSION" \
   || die "Node.js toolchain installation failed"
 export PATH="/usr/local/bin:$PATH"

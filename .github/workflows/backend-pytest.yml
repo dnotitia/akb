@@ -190,6 +190,9 @@ jobs:
 
       - name: Run the backend suite against the live services
         working-directory: backend
+        # The suite takes about 8 minutes. A stuck test fails the job here
+        # instead of holding the runner until the 6-hour job limit.
+        timeout-minutes: 30
         env:
           # Matches the fixture default + the dev compose override.
           AKB_TEST_DSN: postgresql://akb:akb@localhost:15432/akb  # pragma: allowlist secret
@@ -215,7 +218,32 @@ jobs:
         # migration. A fake agrees with whatever SQL it is handed, so those
         # claims are only checked here.
         # Keep each file in one worker so its database fixtures can be reused.
+        # A test still running after 10 minutes prints every thread's stack.
         run: >-
           pytest tests/ --ignore=tests/mcp_e2e --ignore=tests/runtime_e2e
           -n 2 --dist loadfile --strict-markers
           -m 'live_services and not needs_resource' -v --tb=short
+          -o faulthandler_timeout=600
+
+      # After a failure or a timeout, show what each PostgreSQL server was
+      # doing: the sessions that were not idle, running VACUUMs, lock waits,
+      # and the BM25 extension server's recent log.
+      - name: Show the database servers' activity after a failure
+        if: failure()
+        run: |
+          activity="SELECT pid, datname, backend_type, state, wait_event_type, wait_event,
+            now() - query_start AS running_for, left(query, 160) AS query
+            FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid() AND state IS DISTINCT FROM 'idle'
+            ORDER BY query_start"
+          vacuums="SELECT pid, datname, relid, phase, heap_blks_scanned, heap_blks_total,
+            num_dead_tuples FROM pg_stat_progress_vacuum"
+          waits="SELECT locktype, database, relation, pid, mode FROM pg_locks WHERE NOT granted"
+          for server in "$(docker ps --quiet --filter publish=15432)" vchord; do
+            echo "::group::$server"
+            for query in "$activity" "$vacuums" "$waits"; do
+              docker exec "$server" psql -U akb -d akb -X -c "$query" || true
+            done
+            echo "::endgroup::"
+          done
+          docker logs --tail 200 vchord 2>&1 || true

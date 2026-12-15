@@ -142,7 +142,8 @@ async def test_cursor_free_tail_waits_for_new_writes(api, create_vault, tail_aut
     started = monotonic()
     async with open_tail(api, vault, owner) as stream:
         async with asyncio.timeout(20):
-            assert (await anext(stream)).event == "heartbeat"
+            # Every stream first says where it starts; a change here would be an old event replayed.
+            assert (await anext(stream)).event == "checkpoint", "cursor-free tail replayed an old event"
         assert monotonic() - started <= 20
         write = await write_document(api, owner, vault, "live")
         assert_document_change(await next_change(stream), write, vault, native=native)
@@ -187,6 +188,14 @@ async def test_other_vault_writes_cannot_starve_heartbeat(api, create_vault, tai
         try:
             opened = monotonic()
             async with open_tail(api, quiet, owner) as stream:
+                # Every stream first says where it starts. The first heartbeat
+                # window still counts from before the open.
+                try:
+                    async with asyncio.timeout(max(0, opened + 20 - monotonic())):
+                        start = await anext(stream)
+                except TimeoutError:
+                    pytest.fail(f"the start checkpoint exceeded 20s; writes={len(writes)}")
+                assert start.event == "checkpoint", "quiet Vault stream did not start with its checkpoint"
                 while len(windows) < 8:
                     try:
                         async with asyncio.timeout(max(0, opened + 20 - monotonic())):

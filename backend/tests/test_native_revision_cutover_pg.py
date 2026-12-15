@@ -89,6 +89,8 @@ async def _initialize_legacy_schema(conn: asyncpg.Connection) -> None:
         "060_native_revision_migration_bridge.py",
         "061_native_revision_authority.py",
         "105_bridge_body_digest.py",
+        # Bare Git document writes take the Vault's event lock it defines.
+        "132_events_commit_order.py",
     ):
         await _load(filename).migrate(conn=conn)
 

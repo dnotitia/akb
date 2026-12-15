@@ -195,3 +195,45 @@ async def test_frames_exceeding_the_capture_budget_are_rejected(monkeypatch):
     monkeypatch.setattr(helper, "MAX_FRAME_BYTES", 64)
     with pytest.raises(AssertionError, match="exceeds the test budget"):
         await receive(sse(EVENT))
+
+
+def checkpoint(cursor):
+    return sse({"version": 1, "cursor": cursor}, event="checkpoint")
+
+
+async def test_resume_accepts_the_start_checkpoint_at_its_cursor():
+    """Every stream first sends a checkpoint where it starts: for a resume, at the cursor it resumed from."""
+    frames = await receive(checkpoint("opaque-before") + sse(EVENT))
+    helper.assert_resumed(frames, WRITE, VAULT, "opaque-before", native=True)
+
+
+async def test_resume_rejects_a_starting_cursor_after_the_start_checkpoint():
+    replayed = dict(EVENT, cursor="opaque-before")
+    # Refused as a replay of the starting cursor, or already as a duplicate cursor.
+    with pytest.raises(AssertionError, match="starting cursor|duplicate event cursor"):
+        frames = await receive(checkpoint("opaque-before") + sse(replayed))
+        helper.assert_resumed(frames, WRITE, VAULT, "opaque-before", native=True)
+
+
+async def test_the_start_checkpoint_does_not_stand_in_for_a_filtered_events_checkpoint():
+    selected = dict(EVENT, kind="table.rows_changed", cursor="opaque-selected")
+    frames = await receive(checkpoint("opaque-start") + sse(selected))
+    with pytest.raises(AssertionError, match="did not advance the cursor"):
+        helper.assert_filtered(frames, VAULT)
+    helper.assert_filtered(frames + await receive(checkpoint("opaque-excluded")), VAULT)
+
+
+def retained(cursor, kind, resource):
+    return sse(dict(EVENT, cursor=cursor, kind=kind, resource_uri=f"akb://{VAULT}/table/{resource}"))
+
+
+async def test_retained_events_start_after_the_start_checkpoint():
+    backlog = sse(EVENT) + retained("opaque-create", "table.create", "items") + retained(
+        "opaque-rows", "table.rows_changed", "items",
+    )
+    frames = await receive(checkpoint("opaque-start") + backlog)
+    assert helper.retained_cursor(frames, WRITE, VAULT, native=True) == "opaque-rows"
+    # Only the first frame may be a checkpoint in an unfiltered replay.
+    frames = await receive(sse(EVENT) + checkpoint("opaque-later") + backlog.removeprefix(sse(EVENT)))
+    with pytest.raises(AssertionError, match="unexpected unfiltered frame type"):
+        helper.retained_cursor(frames, WRITE, VAULT, native=True)

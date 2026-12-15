@@ -77,6 +77,9 @@ async def identity_operations_template(admin_auth_template):
         installation = await conn.fetchval("SELECT installation_id FROM sso_operation_installation")
         await apply_auth_migrations(conn, "121_sso_identity_operations.py", "121_sso_identity_operations.py")
         assert await conn.fetchval("SELECT installation_id FROM sso_operation_installation") == installation
+        # A raw SQL write checks the row changes it queued for events, in the
+        # queue this migration creates; every installation has it.
+        await apply_auth_migrations(conn, "132_events_commit_order.py")
 
     async with auth_database_template(admin_auth_template, "akb_sso_ops_template_", initialize) as template:
         yield template

@@ -29,16 +29,43 @@ class TransientDependencyError(AKBError):
 
     code: str
 
-    def __init__(self, *, code: str, message: str):
+    def __init__(
+        self,
+        *,
+        code: str,
+        message: str,
+        status_code: int = 503,
+        hint: str | None = None,
+        retry_after_secs: int | None = None,
+    ):
+        # Set: surfaced as Retry-After for every method, writes included.
+        self.retry_after_secs = retry_after_secs
         super().__init__(
             message,
-            status_code=503,
+            status_code=status_code,
             code=code,
-            hint=(
+            hint=hint or (
                 "Retry a read after a brief delay. For writes, check the operation's "
                 "result and use its CAS/idempotency contract before retrying; "
                 "completion may be unknown."
             ),
+        )
+
+
+class InternalError(AKBError):
+    """An internal error → HTTP 500, code ``internal``, with the generic
+    message an unhandled error gets.
+
+    For a request that must still say what it did when an internal error
+    ends it, such as a recursive delete that had committed deletions: its
+    hint and details carry that. The original error is its ``__cause__``
+    and is logged where it is raised.
+    """
+
+    def __init__(self, *, hint: str | None = None, details: dict | None = None):
+        # app.util.errors.INTERNAL; that module imports this one.
+        super().__init__(
+            "Internal server error", status_code=500, code="internal", hint=hint, details=details,
         )
 
 
@@ -447,21 +474,56 @@ class ExternalProfileReadOnlyError(AKBError):
         )
 
 
+# The hints a write_busy response carries, over REST and MCP.
+WRITE_BUSY_HINT = (
+    "The vault is under heavy write load. Wait a few seconds and retry; no partial write occurred."
+)
+WRITE_BUSY_PARTIAL_HINT = (
+    "The vault is under heavy write load. Part of the operation may have completed already; "
+    "wait a few seconds and send the same request again to continue it."
+)
+
+
 class WriteBusyError(AKBError):
     """Write admission timed out → HTTP 429.
 
     Raised by the write lane (services/write_lane.py) when a git-committing
     write waited out its queue deadline (per-vault gate + global lane), or
-    when the global waiter backstop is full. The request performed no work —
-    retrying after a short backoff is always safe. ``retry_after_secs`` is
-    surfaced as the HTTP ``Retry-After`` header and in the MCP error envelope.
+    when the global waiter backstop is full, and by the Vault write admission.
+    The request performed no work — retrying after a short backoff is always
+    safe. ``retry_after_secs`` is surfaced as the HTTP ``Retry-After`` header
+    and in the MCP error envelope.
+
+    ``partially_applied`` marks an operation that commits in several
+    transactions, such as a recursive collection delete on the Native
+    authority, and was refused after some of them committed: the same request
+    sent again continues it. ``progress`` adds what the operation says about
+    the part that committed to the details, and ``progress_hint`` opens the
+    hint with it.
     """
 
-    def __init__(self, vault: str, waited_secs: float, retry_after_secs: int = 5):
+    def __init__(
+        self, vault: str, waited_secs: float, retry_after_secs: int = 5,
+        *, partially_applied: bool = False, progress: dict | None = None,
+        progress_hint: str | None = None,
+    ):
         self.retry_after_secs = retry_after_secs
+        self.partially_applied = partially_applied
+        message = f"Write queue for vault '{vault}' is saturated (gave up after {waited_secs:.0f}s); retry shortly"
+        details: dict = {"retry_after_secs": retry_after_secs}
+        hint = WRITE_BUSY_HINT
+        if partially_applied:
+            message += "; part of the operation has completed, and sending it again continues it"
+            details.update(progress or {})
+            details["partially_applied"] = True
+            hint = f"{progress_hint} {WRITE_BUSY_PARTIAL_HINT}" if progress_hint else WRITE_BUSY_PARTIAL_HINT
         super().__init__(
-            f"Write queue for vault '{vault}' is saturated (gave up after {waited_secs:.0f}s); retry shortly",
+            message,
             status_code=429,
+            # app.util.errors.WRITE_BUSY; that module imports this one.
+            code="write_busy",
+            hint=hint,
+            details=details,
         )
 
 

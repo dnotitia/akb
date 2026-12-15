@@ -15,7 +15,8 @@ async def test_probe_payloads(api):
     assert ready["status"] == "ready"
     assert {"pool", "db"} <= ready["detail"].keys()
     vector_status = ready["detail"]["vector_store"]
-    assert vector_status == "ok" or vector_status.startswith("degraded:")
+    # skipped:* while the request pool is saturated.
+    assert vector_status == "ok" or vector_status.startswith(("degraded:", "skipped:"))
 
     health = await api.get("/health")
     assert health.status_code == 200

@@ -31,11 +31,11 @@ import anyio
 
 from app.config import settings
 from app.db.postgres import get_pool
-from app.exceptions import AKBError, ConflictError, NotFoundError, ValidationError
+from app.exceptions import AKBError, ConflictError, NotFoundError, ValidationError, WriteBusyError
 from app.repositories import vault_files_repo
 from app.repositories.document_repo import CollectionRepository
 from app.repositories.events_repo import emit_event
-from app.repositories.vault_repo import lock_vault_for_child_write
+from app.repositories.vault_repo import lock_vault_for_child_write, share_vault_lifecycle
 from app.services.adapters import s3_adapter
 from app.services.index_service import (
     build_file_chunk, delete_file_chunks, write_source_chunks,
@@ -52,6 +52,7 @@ from app.services.s3_delete_worker import REPLACEMENT_STAGING_PREFIX, REPLACEMEN
 from app.services.s3_delete_worker import enqueue_pending_upload_delete
 from app.services import skill_policy
 from app.services.uri_service import file_uri
+from app.services.vault_write_admission import admitted_connection
 from app.services.m1_file_measurement import MeasurementFileService, measurement_enabled
 from app.services.native_file_projection import (
     enqueue_native_file_projection,
@@ -911,8 +912,10 @@ class FileService:
         ready_to_commit = False
 
         try:
-            async with pool.acquire() as conn:
+            async with admitted_connection(pool, vault_id, vault=vault_name) as conn:
                 async with conn.transaction():
+                    # Before the File's row: a Vault delete waits for this first (share_vault_lifecycle).
+                    await share_vault_lifecycle(conn, vault_id)
                     locked = await vault_files_repo.find_by_id_for_update(conn, vault_id, fid)
                     if not locked:
                         raise NotFoundError("File", file_id)
@@ -949,6 +952,19 @@ class FileService:
                         await _cancel_s3_delete(conn, candidate_cleanup_id)
                         await _enqueue_s3_delete(conn, locked["s3_key"])
                         await _enqueue_s3_delete(conn, staging_key)
+                        await enqueue_native_file_projection(
+                            conn,
+                            file_id=fid,
+                            namespace_id=vault_id,
+                            collection=locked["collection"],
+                            name=locked["name"],
+                            mime_type=mime_type,
+                            content_hash=server_content_hash,
+                            byte_size=size_bytes,
+                            s3_key=final_key,
+                            actor=actor_id,
+                        )
+                        # Last locking statement (Vault event lock, migration 132).
                         await emit_event(
                             conn,
                             "file.update",
@@ -974,18 +990,6 @@ class FileService:
                                 **_delegated_actor_event_fields(delegated_actor),
                             },
                         )
-                        await enqueue_native_file_projection(
-                            conn,
-                            file_id=fid,
-                            namespace_id=vault_id,
-                            collection=locked["collection"],
-                            name=locked["name"],
-                            mime_type=mime_type,
-                            content_hash=server_content_hash,
-                            byte_size=size_bytes,
-                            s3_key=final_key,
-                            actor=actor_id,
-                        )
                         result_row = {
                             **locked,
                             "s3_key": final_key,
@@ -999,13 +1003,17 @@ class FileService:
                     # From this point onward, an exception can be an ambiguous
                     # COMMIT result rather than a known rollback.
                     ready_to_commit = True
-        except Exception:
-            # Staging is never database-owned and can be removed immediately.
+        except Exception as exc:
+            # Staging is never database-owned and can be removed immediately,
+            # except when the Vault's admission refused the publication before
+            # it began: the same confirmation can then be retried with the
+            # bytes the client already uploaded.
             # Do not blindly delete final_key: after the transaction body
             # finishes, COMMIT may have succeeded even when the connection
             # reports an error. Its delayed outbox row is cancelled atomically
             # iff publication committed.
-            await _discard_replacement_objects(staging_key)
+            if not isinstance(exc, WriteBusyError):
+                await _discard_replacement_objects(staging_key)
             if not ready_to_commit:
                 # The transaction body did not finish, so asyncpg enters its
                 # rollback path and the candidate cannot have been adopted.
@@ -1085,7 +1093,9 @@ class FileService:
             vault_name = await conn.fetchval("SELECT name FROM vaults WHERE id = $1", vault_id)
             return _upload_confirmation_envelope(current, vault_name)
 
-        async with pool.acquire() as conn:
+        # The lease waits for the File's row, which a confirmation of the same
+        # File holds while it waits for the Vault's event lock: admitted too.
+        async with admitted_connection(pool, vault_id) as conn:
             async with conn.transaction():
                 row = await vault_files_repo.lease_file_upload_confirmation(
                     conn, vault_id, fid,
@@ -1115,8 +1125,10 @@ class FileService:
             ):
                 inspection_error = ConflictError("Uploaded file hash mismatch; file record was cleaned up.")
 
-        async with pool.acquire() as conn:
+        async with admitted_connection(pool, vault_id) as conn:
             async with conn.transaction():
+                # Before the File's row: a Vault delete waits for this first (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 locked = await vault_files_repo.find_by_id_for_update(conn, vault_id, fid)
                 if locked is None:
                     raise NotFoundError("File", file_id)
@@ -1181,6 +1193,12 @@ class FileService:
         size_bytes, server_content_hash = row["size_bytes"], row["content_hash"]
         etag, storage_version = row["etag"], row["storage_version"]
         vault_name = vault_row["name"] if vault_row else None
+        await enqueue_native_file_projection(
+            conn, file_id=fid, namespace_id=vault_id, collection=row["collection"],
+            name=row["name"], mime_type=row["mime_type"], content_hash=server_content_hash,
+            byte_size=size_bytes, s3_key=row["s3_key"], actor=actor_id,
+        )
+        # Last locking statement (Vault event lock, migration 132).
         await emit_event(
             conn, "file.put", vault_id=vault_id,
             resource_uri=file_uri(vault_name, file_id, collection=row["collection"]) if vault_name else None,
@@ -1193,11 +1211,6 @@ class FileService:
                 **_delegated_actor_event_fields(delegated_actor),
             },
         )
-        await enqueue_native_file_projection(
-            conn, file_id=fid, namespace_id=vault_id, collection=row["collection"],
-            name=row["name"], mime_type=row["mime_type"], content_hash=server_content_hash,
-            byte_size=size_bytes, s3_key=row["s3_key"], actor=actor_id,
-        )
 
     async def cancel_upload(self, vault_id: uuid.UUID, file_id: str, *, actor_id: str) -> dict:
         """Idempotent pending-only cleanup; never deletes a confirmed File."""
@@ -1208,7 +1221,10 @@ class FileService:
         if self._measurement is not None:
             return await self._measurement.cancel_upload(vault_id, file_id)
         pool = await get_pool()
-        async with pool.acquire() as conn:
+        # Admitted before the connection, as a confirmation is: the delete
+        # waits for the File's row, which a confirmation holds while it waits
+        # for the Vault's event lock, and must not hold a connection meanwhile.
+        async with admitted_connection(pool, vault_id) as conn:
             async with conn.transaction():
                 deleted = await vault_files_repo.delete_pending_file(conn, vault_id, fid)
                 if deleted:
@@ -1483,8 +1499,10 @@ class FileService:
         # s3_delete_worker after the TX commits, so a crash between
         # commit and S3 cannot leave us with an orphan blob (or a
         # missing-blob row). The outbox row carries the s3_key.
-        async with pool.acquire() as conn:
+        async with admitted_connection(pool, vault_id) as conn:
             async with conn.transaction():
+                # Before the File's row: a Vault delete waits for this first (share_vault_lifecycle).
+                await share_vault_lifecycle(conn, vault_id)
                 # Serialize with confirm_replace.  Reading the key before this
                 # transaction can enqueue a stale object if a replacement wins
                 # the race, leaving the newly published object orphaned.
@@ -1530,7 +1548,16 @@ class FileService:
                 await delete_file_chunks(conn, file_id)
 
                 await _enqueue_s3_delete(conn, row["s3_key"])
+                await enqueue_native_file_projection_delete(
+                    conn,
+                    file_id=fid,
+                    namespace_id=vault_id,
+                    collection=row["collection"],
+                    name=row["name"],
+                    actor=actor_id,
+                )
 
+                # Last locking statement (Vault event lock, migration 132).
                 await emit_event(
                     conn, "file.delete",
                     vault_id=vault_id,
@@ -1546,14 +1573,6 @@ class FileService:
                         "s3_key": row["s3_key"],
                         "size_bytes": row["size_bytes"],
                     },
-                )
-                await enqueue_native_file_projection_delete(
-                    conn,
-                    file_id=fid,
-                    namespace_id=vault_id,
-                    collection=row["collection"],
-                    name=row["name"],
-                    actor=actor_id,
                 )
 
         logger.info("Deleted file %s (s3://%s/%s)", file_id, self._bucket, row["s3_key"])
@@ -1617,6 +1636,10 @@ async def index_file_metadata(
     pool = await get_pool()
     async with pool.acquire() as conn:
         async with conn.transaction():
+            # Before the File's chunk: a Vault delete waits for this first
+            # (share_vault_lifecycle). The new chunk's foreign key reaches the
+            # Vault row after the old chunk is gone.
+            await share_vault_lifecycle(conn, vault_id)
             await conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
                 f"akb:index:file:{file_id}",
