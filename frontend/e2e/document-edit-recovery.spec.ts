@@ -501,6 +501,8 @@ test.describe("document edit recovery mock contract", () => {
 
     await page.getByRole("button", { name: "Cancel" }).click();
     await page.getByRole("button", { name: "Discard changes" }).click();
+    // The editor shows the body's own top heading until the read view replaces it.
+    await expect(page.getByRole("button", { name: "Edit" })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Recovery document", level: 1, exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Edit" }).click();
     await expect(page.getByRole("textbox", { name: "Document title" })).toHaveValue("Recovery document");
