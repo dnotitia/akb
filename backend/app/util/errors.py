@@ -42,6 +42,8 @@ from app.exceptions import (
     NotFoundError,
     RESERVED_SYSTEM_PATH_CODE,
     ReservedSystemPathError,
+    UNAVAILABLE_IMAGE_REFERENCE,
+    UnavailableImageReferenceError,
     VAULT_NAME_UNAVAILABLE,
     ValidationError,
     WriteBusyError,
@@ -250,6 +252,8 @@ def exception_envelope(e: Exception) -> dict:
         return err(str(e), code=GIT_HISTORY_ENTRY_CAPPED)
     if isinstance(e, GrepScopeTooLargeError):
         return err(str(e), code=GREP_SCOPE_TOO_LARGE, hint=e.hint, **(e.details or {}))
+    if isinstance(e, UnavailableImageReferenceError):
+        return err(str(e), code=UNAVAILABLE_IMAGE_REFERENCE, **(e.details or {}))
     if isinstance(e, ValidationError):
         return err(str(e), code=INVALID_ARGUMENT)
     if isinstance(e, AKBError):

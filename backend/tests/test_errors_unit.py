@@ -18,9 +18,11 @@ doesn't trigger import of the full handler chain. Same pattern as
 from __future__ import annotations
 
 import ast
+import uuid
 from pathlib import Path
 
-from app.exceptions import DocumentTitleConflictError
+from app.exceptions import DocumentTitleConflictError, UnavailableImageReferenceError
+from app.mcp_monitoring.errors import REASONS
 from app.util import errors as errors_mod
 from app.util.errors import (
     DOCUMENT_TITLE_CONFLICT,
@@ -32,6 +34,7 @@ from app.util.errors import (
     exception_envelope,
     NOT_FOUND,
     PERMISSION_DENIED,
+    UNAVAILABLE_IMAGE_REFERENCE,
     UNKNOWN_ARGUMENT,
     VAULT_ARCHIVED,
 )
@@ -118,6 +121,19 @@ def test_document_title_conflict_keeps_structured_mcp_details():
             "existing_title": "API Guide",
         },
     }
+
+
+def test_unavailable_image_reference_keeps_code_and_asset_ids():
+    asset_id = uuid.UUID("123e4567-e89b-42d3-a456-426614174000")
+    error = UnavailableImageReferenceError([asset_id])
+
+    assert exception_envelope(error) == {
+        "error": str(error),
+        "code": UNAVAILABLE_IMAGE_REFERENCE,
+        "details": {"asset_ids": [str(asset_id)]},
+    }
+    # Monitoring records only the codes it has a reason for.
+    assert UNAVAILABLE_IMAGE_REFERENCE in REASONS
 
 
 # ── Catalogue enforcement ─────────────────────────────────────
