@@ -333,7 +333,7 @@ test.describe("document edit recovery mock contract", () => {
     );
   });
 
-  test("keeps a dirty body through refetch and exposes a three-way OCC conflict", async ({
+  test("keeps a dirty body through refetch and reports a revision conflict", async ({
     page,
     request,
   }) => {
@@ -367,28 +367,10 @@ test.describe("document edit recovery mock contract", () => {
       .getByRole("alert")
       .filter({ hasText: "This document changed on the server" });
     await expect(conflict).toBeVisible();
-    const snapshots = conflict.locator("[data-conflict-snapshot]");
-    await expect(snapshots).toHaveCount(3);
-    const snapshotWidths = await snapshots.evaluateAll((elements) =>
-      elements.map((element) => Math.round(element.getBoundingClientRect().width)),
-    );
-    expect(Math.min(...snapshotWidths)).toBeGreaterThanOrEqual(240);
-    const metadata = await conflict.locator("[data-conflict-metadata]").evaluateAll((elements) =>
-      elements.map((element) => {
-        const style = getComputedStyle(element);
-        return {
-          textOverflow: style.textOverflow,
-          whiteSpace: style.whiteSpace,
-        };
-      }),
-    );
-    expect(metadata).toHaveLength(9);
-    expect(
-      metadata.every(
-        ({ textOverflow, whiteSpace }) =>
-          textOverflow !== "ellipsis" && whiteSpace !== "nowrap",
-      ),
-    ).toBe(true);
+    await expect(conflict).toContainText("saving it will replace the body now on the server");
+    const latestLink = conflict.getByRole("link", { name: /Open latest version/ });
+    await expect(latestLink).toHaveAttribute("target", "_blank");
+    expect(new URL(page.url()).pathname).toBe(await latestLink.getAttribute("href"));
     const actionStyles = await conflict.getByRole("button").evaluateAll((buttons) =>
       buttons.map((button) => getComputedStyle(button).whiteSpace),
     );

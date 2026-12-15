@@ -92,10 +92,7 @@ import { DocumentMoveDialog } from "@/components/document-move-dialog";
 import { DocumentRenameDialog } from "@/components/document-rename-dialog";
 import { ArchiveVerificationError, changeDocumentArchiveState, checkDocumentArchiveState, documentArchiveDisabledReason } from "@/lib/document-archive";
 import { DocumentTitleConflictNotice } from "@/components/document-title-conflict-notice";
-import {
-  DocumentConflictNotice,
-  type DocumentConflictSnapshot,
-} from "@/components/document-conflict-notice";
+import { DocumentConflictNotice } from "@/components/document-conflict-notice";
 import {
   clearDocumentEditDraft,
   createDocumentEditDraftId,
@@ -308,13 +305,7 @@ function DocumentPageContent({
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [moveNotice, setMoveNotice] = useState<{ collection: string } | null>(null);
   const [editBaseCommit, setEditBaseCommit] = useState<string | null>(null);
-  const [latestServerDocument, setLatestServerDocument] = useState<any>(null);
-  const [saveConflict, setSaveConflict] = useState<{
-    base: DocumentConflictSnapshot;
-    local: DocumentConflictSnapshot;
-    latest: DocumentConflictSnapshot | null;
-    latestError?: string;
-  } | null>(null);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [rebasing, setRebasing] = useState(false);
   const [draftStatus, setDraftStatus] = useState<
     "idle" | "restored" | "saving" | "saved" | "error" | "expired" | "incompatible" | "unavailable"
@@ -336,8 +327,6 @@ function DocumentPageContent({
   const skipNextDraftSaveRef = useRef(false);
   const restoredDraftRevisionRef = useRef<number | null>(null);
   const draftRevisionRef = useRef(0);
-  const latestServerDocumentRef = useRef<any>(null);
-  const latestServerErrorRef = useRef("");
   const storageSaveTimerRef = useRef<number | null>(null);
   const latestDraftInputRef = useRef<DocumentEditDraftInput | null>(null);
   const editingSnapshotRef = useRef({
@@ -353,10 +342,10 @@ function DocumentPageContent({
   const isDirty = contentChanged || titleChanged || !documentDetailsEqual(editingDetails, originalDetails);
   const hasUnsavedWork = isDirty || uploadingImage || unclaimedAssetIds.length > 0;
   const requestEditorExit = useCallback((proceed: () => void) => {
-    if (view === "edit" && (hasUnsavedWork || savingBody)) setPendingNavigation({ proceed });
+    if (view === "edit" && (hasUnsavedWork || savingBody || rebasing)) setPendingNavigation({ proceed });
     else proceed();
-  }, [hasUnsavedWork, savingBody, view]);
-  useDocumentHistoryGuard(active && !leavingEditor && view === "edit" && (hasUnsavedWork || savingBody),
+  }, [hasUnsavedWork, rebasing, savingBody, view]);
+  useDocumentHistoryGuard(active && !leavingEditor && view === "edit" && (hasUnsavedWork || savingBody || rebasing),
     (proceed) => setPendingNavigation({ proceed, history: true }));
   usePreviewEditorSession(view === "edit" ? {
     requestExit: requestEditorExit,
@@ -376,7 +365,7 @@ function DocumentPageContent({
     return false;
   }, []);
   const continueNavigation = useResourceNavigationGuard(
-    view === "edit" && (hasUnsavedWork || savingBody)
+    view === "edit" && (hasUnsavedWork || savingBody || rebasing)
       ? confirmResourceNavigation
       : null,
   );
@@ -403,12 +392,6 @@ function DocumentPageContent({
   function setBaseCommit(commit: string | null) {
     editBaseCommitRef.current = commit;
     setEditBaseCommit(commit);
-  }
-
-  function setLatestServer(document: any, error = "") {
-    latestServerDocumentRef.current = document;
-    latestServerErrorRef.current = error;
-    setLatestServerDocument(document);
   }
 
   function currentDraftInput(
@@ -778,7 +761,7 @@ function DocumentPageContent({
         draftStatus === "saved" ||
         draftStatus === "error" ||
         draftStatus === "expired" ||
-        saveConflict !== null);
+        saveConflict);
 
     if (identityChanged) {
       documentIdentityRef.current = identity;
@@ -790,8 +773,7 @@ function DocumentPageContent({
       setBodyError("");
       setTitleTouched(false);
       setServerTitleConflict(null);
-      setSaveConflict(null);
-      setLatestServer(null);
+      setSaveConflict(false);
       setDraftRecovery(null);
       setDraftStatus("idle");
       setDraftNotice("");
@@ -810,14 +792,7 @@ function DocumentPageContent({
       hydratedKey.current = null;
       setBaseCommit(validRevision(d.current_commit) ? d.current_commit : null);
       setEditorKey((k) => k + 1);
-    } else if (preserveEditState) {
-      if (
-        validRevision(d.current_commit) &&
-        d.current_commit !== editBaseCommitRef.current
-      ) {
-        setLatestServer(d);
-      }
-    } else {
+    } else if (!preserveEditState) {
       // A clean editor can follow an external refresh. Once the user has a
       // dirty draft, this branch is never used, so the base revision remains
       // pinned until the user explicitly reapplies it to the latest version.
@@ -1079,48 +1054,46 @@ function DocumentPageContent({
     window.requestAnimationFrame(() => titleConflictRef.current?.focus());
   }
 
-  function makeConflictSnapshot(
-    label: string,
-    commit: string | null,
-    title: string,
-    body: string,
-    details?: DocumentDetailsValues,
-  ): DocumentConflictSnapshot {
-    return { label, commit, title, body, details };
-  }
-
-  async function readLatestForConflict(): Promise<any | null> {
-    try {
-      const latest = await getDocument(name!, docId);
-      setLatestServer(latest);
-      return latest;
-    } catch {
-      setLatestServer(
-        null,
-        "The latest version could not be loaded. Your draft remains available.",
-      );
-      return null;
-    }
-  }
-
   async function applyDraftToLatest() {
-    const latest = latestServerDocument || (await readLatestForConflict());
-    if (!latest || !validRevision(latest.current_commit)) return;
     setRebasing(true);
     try {
+      // Read at the moment of the choice: an earlier read could already be stale.
+      let missing = false;
+      const latest = await getDocument(name!, docId).catch((error: unknown) => {
+        missing = error instanceof ApiError && error.status === 404;
+        return null;
+      });
+      if (!latest || !validRevision(latest.current_commit)) {
+        setBodyError(missing
+          ? "This document is no longer at this location. Your draft is still here; copy it before leaving."
+          : "The latest version could not be loaded. Your draft is still here; try again.");
+        return;
+      }
+      // An old path can still resolve after a move. Adopting that document
+      // here would reset the editor to it and strand the draft under the old
+      // location, so the draft stays put and the user is told.
+      if (documentIdentity(name!, latest) !== documentIdentityRef.current) {
+        setBodyError("This document was moved while you were editing. Your draft is still here; copy it before leaving.");
+        return;
+      }
+      // Editing and leaving are locked while the read is in flight, so this
+      // is the draft the action was chosen for.
+      const draft = editingSnapshotRef.current;
+      const draftChangesBody = draft.content !== originalContent;
+      const draftChangesTitle = documentTitleKey(draft.title) !== documentTitleKey(originalTitle);
       const baseBody = typeof latest.content === "string" ? latest.content : "";
       const baseTitle = typeof latest.title === "string" ? latest.title : "";
-      const nextBody = contentChanged ? editingContent : baseBody;
-      const nextTitle = titleChanged ? editingTitle : baseTitle;
+      const nextBody = draftChangesBody ? draft.content : baseBody;
+      const nextTitle = draftChangesTitle ? draft.title : baseTitle;
       setEditingTitle(nextTitle);
-      if (!contentChanged) {
+      if (!draftChangesBody) {
         setEditingContent(nextBody);
         setEditorInitialContent(nextBody);
         editorHydrationModeRef.current = "draft";
         setEditorKey((key) => key + 1);
       }
       const baseDetails = documentDetailsFrom(latest);
-      const rebasedDetails = documentDetailsFrom({ ...baseDetails, ...changedDocumentDetails(editingDetails, originalDetails) });
+      const rebasedDetails = documentDetailsFrom({ ...baseDetails, ...changedDocumentDetails(draft.details, originalDetails) });
       setOriginalDetails(baseDetails);
       setEditingDetails(rebasedDetails);
       setOriginalContent(baseBody);
@@ -1131,8 +1104,7 @@ function DocumentPageContent({
         ["document", name, docId, undefined, currentUser?.user_id, accessRevision],
         latest,
       );
-      setLatestServer(null);
-      setSaveConflict(null);
+      setSaveConflict(false);
       setBodyError("");
       persistEditDraft({
         baseCommit: latest.current_commit,
@@ -1142,8 +1114,8 @@ function DocumentPageContent({
         details: rebasedDetails,
         title: nextTitle,
         body: nextBody,
-        assetIds: editingAssetIds,
-        assetExpiresAt: editingAssetExpirations,
+        assetIds: draft.assetIds,
+        assetExpiresAt: draft.assetExpirations,
       });
     } finally {
       setRebasing(false);
@@ -1162,7 +1134,7 @@ function DocumentPageContent({
   async function handleSaveDocument(
     titleConflictPolicy: "allow" | "reject" = "reject",
   ) {
-    if (!name || !docId || uploadingImage) return;
+    if (!name || !docId || uploadingImage || rebasing) return;
     if (!canEdit) {
       setBodyError("Editing is unavailable with the current vault access. Your draft is preserved.");
       return;
@@ -1236,8 +1208,7 @@ function DocumentPageContent({
       if (!hasFollowupEdits) setEditingTitle(titleToSave);
       setTitleTouched(false);
       setServerTitleConflict(null);
-      setSaveConflict(null);
-      setLatestServer(null);
+      setSaveConflict(false);
       if (hasFollowupEdits) {
         // Keep later edits in a new draft whose base is the commit that just
         // succeeded. The accepted snapshot alone is the one being claimed.
@@ -1298,33 +1269,7 @@ function DocumentPageContent({
         return;
       }
       if (isRevisionConflict(e)) {
-        const latest = await readLatestForConflict();
-        setSaveConflict({
-          base: makeConflictSnapshot(
-            "Original base",
-            baseCommit,
-            originalTitle,
-            originalContent,
-            originalDetails,
-          ),
-          local: makeConflictSnapshot(
-            "Your draft",
-            baseCommit,
-            normalizedEditingTitle,
-            contentToSave,
-            editingDetails,
-          ),
-          latest: latest
-            ? makeConflictSnapshot(
-                "Latest server version",
-                validRevision(latest.current_commit) ? latest.current_commit : null,
-                latest.title || "",
-                latest.content || "",
-                documentDetailsFrom(latest),
-              )
-            : null,
-          latestError: latest ? undefined : latestServerErrorRef.current,
-        });
+        setSaveConflict(true);
         setDraftNotice("Your local draft is preserved after the conflict.");
         return;
       }
@@ -1415,7 +1360,7 @@ function DocumentPageContent({
     setDraftRecovery(null);
     setDraftStatus("idle");
     setDraftNotice("");
-    setSaveConflict(null);
+    setSaveConflict(false);
   }
 
   // Same-account access verification can temporarily remove authorized query
@@ -1428,6 +1373,8 @@ function DocumentPageContent({
       title="Leave this document?"
       description={savingBody
         ? "Your document is still saving. Wait for the save to finish before leaving."
+        : rebasing
+          ? "The latest version is still loading. Wait for it to finish before leaving."
         : uploadingImage
           ? "An image is still uploading. Wait for the upload to finish before leaving."
           : hasUnsavedWork
@@ -1436,15 +1383,17 @@ function DocumentPageContent({
               : "Your changes have not been saved to the Vault. A local draft may be available in this browser, but recovery depends on browser storage and draft or attachment expiry."
             : "There are no unsaved document changes. You can now leave this page."}
       confirmLabel="Leave document"
-      confirmDisabled={savingBody || uploadingImage}
+      confirmDisabled={savingBody || rebasing || uploadingImage}
       cancelLabel="Keep editing"
       variant="destructive"
-      returnFocusRef={doc && view === "edit" && !savingBody ? editTitleRef : navigationFocusRef}
+      returnFocusRef={doc && view === "edit" && !savingBody && !rebasing ? editTitleRef : navigationFocusRef}
       onConfirm={() => {
-        if (savingBody || uploadingImage) {
+        if (savingBody || rebasing || uploadingImage) {
           throw new Error(savingBody
             ? "Wait for the document save to finish before leaving."
-            : "Wait for the image upload to finish before leaving.");
+            : rebasing
+              ? "Wait for the latest version to load before leaving."
+              : "Wait for the image upload to finish before leaving.");
         }
         const destination = pendingNavigation;
         setPendingNavigation(null);
@@ -1593,9 +1542,9 @@ function DocumentPageContent({
           ) : !readingChrome ? metadata : undefined}
         >
           {inEditMode ? <>
-            <Button ref={cancelEditButtonRef} type="button" variant="outline" size="sm" data-reader-control onClick={handleCancelBody} disabled={savingBody}>Cancel</Button>
+            <Button ref={cancelEditButtonRef} type="button" variant="outline" size="sm" data-reader-control onClick={handleCancelBody} disabled={savingBody || rebasing}>Cancel</Button>
             <Button type="button" variant="accent" size="sm" aria-label="Save changes" loading={savingBody}
-              data-reader-control onClick={() => void handleSaveDocument("reject")} disabled={!canEdit || uploadingImage || !isDirty}>
+              data-reader-control onClick={() => void handleSaveDocument("reject")} disabled={!canEdit || uploadingImage || !isDirty || rebasing}>
               {savingBody ? "Saving…" : "Save changes"}
             </Button>
           </> : <>
@@ -1781,7 +1730,7 @@ function DocumentPageContent({
                       idPrefix="document-edit"
                       value={editingDetails}
                       onChange={(next) => { setEditingDetails(next); draftRevisionRef.current += 1; }}
-                      disabled={savingBody || !canEdit}
+                      disabled={savingBody || rebasing || !canEdit}
                       showStatus
                       firstFieldRef={(node) => {
                         summaryFieldRef.current = node;
@@ -1810,7 +1759,7 @@ function DocumentPageContent({
                             setBodyError("");
                           }}
                           onBlur={() => setTitleTouched(true)}
-                          disabled={savingBody}
+                          disabled={savingBody || rebasing}
                           aria-invalid={Boolean(titleError || titleConflict) || undefined}
                           aria-describedby={titleDescriptionIds || undefined}
                           className="h-11 rounded-[var(--radius-sm)] border-0 bg-transparent px-0 font-display text-xl font-semibold shadow-none sm:text-2xl"
@@ -1880,7 +1829,7 @@ function DocumentPageContent({
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
-                        readOnly={savingBody || !canEdit}
+                        readOnly={savingBody || rebasing || !canEdit}
                         vault={name!}
                         document={doc?.path}
                         commit={editBaseCommit ?? undefined}
@@ -1944,13 +1893,11 @@ function DocumentPageContent({
                     )}
                     {saveConflict && (
                       <DocumentConflictNotice
-                        base={saveConflict.base}
-                        local={saveConflict.local}
-                        latest={saveConflict.latest}
-                        latestError={saveConflict.latestError}
+                        latestHref={readingDocumentHref(name!, docId)}
+                        replacesBody={contentChanged}
                         rebasing={rebasing}
+                        disabled={savingBody || uploadingImage}
                         onRebase={() => void applyDraftToLatest()}
-                        onRetryLatest={() => void readLatestForConflict()}
                       />
                     )}
                     {bodyError && <Alert variant="destructive" className="mt-4">{bodyError}</Alert>}
@@ -2208,6 +2155,7 @@ function DocumentPageContent({
         title="Discard changes and open the existing document?"
         description="Your unsaved title or body changes will be lost."
         confirmLabel="Discard and open"
+        confirmDisabled={rebasing}
         cancelLabel="Keep editing"
         variant="destructive"
         returnFocusRef={editTitleRef}
