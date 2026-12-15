@@ -97,7 +97,7 @@ test.describe("common Markdown image rendering mock contract", () => {
     const state = await stateResponse.json();
     expect(state.document.content).toBe(canonicalMarkdown);
 
-    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
     await page.getByRole("button", { name: /^Editor mode:/ }).click();
     await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
     await expect(page.getByRole("textbox", { name: "Document body (markdown)" })).toHaveValue(

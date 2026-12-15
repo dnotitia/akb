@@ -83,8 +83,8 @@ jobs:
     runs-on: ubuntu-24.04
     # The specs that answer their own HTTP need no backend. They run against a
     # production build, one test at a time per job, split across shards.
-    # Shard 2 reuses Chromium for live browser smoke. Shard 3 runs three mock commands.
-    timeout-minutes: ${{ matrix.shard == 3 && 60 || 30 }}
+    # Shard 2 reuses Chromium for live browser smoke. Shard 3 runs four mock commands.
+    timeout-minutes: ${{ matrix.shard == 3 && 70 || 30 }}
     strategy:
       fail-fast: false
       matrix:
@@ -192,6 +192,14 @@ jobs:
           CI: "1"
           AKB_FE_E2E_SCENARIO: document-edit-recovery
         run: pnpm run test:e2e:mock e2e/document-edit-recovery.spec.ts
+
+      - name: Check inline images in the editor and the reader
+        if: ${{ !cancelled() && steps.mock.outcome == 'success' }}
+        working-directory: frontend
+        env:
+          CI: "1"
+          AKB_FE_E2E_SCENARIO: markdown-image-rendering
+        run: pnpm run test:e2e:mock e2e/markdown-image-rendering.spec.ts
 
   keycloak-theme:
     name: keycloak login theme (real Keycloak)

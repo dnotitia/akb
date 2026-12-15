@@ -504,11 +504,12 @@ did not scale: two to four workers saved a third of the time at most and broke
 timing assertions, so the suite scales by shards.
 
 After fixture mode, shard 3 builds the frontend bundle and runs the mock
-suite, the Markdown reference scenario and the document edit recovery
-scenario with MSW. The 10 edit recovery tests, which include the two-tab
-draft tests, took 26-28 seconds locally (three runs). Each mock command has a
-10-minute Playwright budget. Shard 3 has a 60-minute job budget. Shards 1
-and 2 each have a 30-minute job budget.
+suite and the three mock scenarios (Markdown reference, document edit
+recovery, Markdown image rendering) with MSW. The 10 edit recovery tests,
+which include the two-tab draft tests, took 26-28 seconds locally (three
+runs) and 1.7 minutes in CI. The 2 image rendering tests took 3 seconds
+locally. Each mock command has a 10-minute Playwright budget. Shard 3 has a
+70-minute job budget. Shards 1 and 2 each have a 30-minute job budget.
 
 A suite timeout fails the job. Shard 2 uploads the runtime logs and live
 browser results on failure. Each shard uploads its fixture traces and
