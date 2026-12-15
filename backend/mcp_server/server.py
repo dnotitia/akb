@@ -342,6 +342,21 @@ _TOOL_ARG_NAMES: dict[str, set[str]] = {
     for t in TOOLS
 }
 
+# Arguments removed on purpose: {old_name: (replacement, hint)}. The
+# spelling-based hint would point at unrelated names (`include_archived`
+# is closest to `include_hashes`), and a retry with those succeeds with
+# the wrong result. Used only where the tool accepts the replacement.
+_REMOVED_ARG_HINTS: dict[str, tuple[str, str]] = {
+    "include_archived": (
+        "archive_scope",
+        "`include_archived` was removed. Use `archive_scope`: \"all\" for true, \"unarchived\" for false.",
+    ),
+    "measurement_include_text_files": (
+        "include_text_files",
+        "`measurement_include_text_files` was removed. Use `include_text_files`.",
+    ),
+}
+
 
 def _h(name: str):
     """Register an MCP tool handler."""
@@ -2022,10 +2037,11 @@ async def _dispatch(name: str, args: dict, user: "_MCPUser"):
         if unknown:
             bad = unknown[0]
             capture_unknown_argument(bad, allowed)
+            replacement, removed_hint = _REMOVED_ARG_HINTS.get(bad, (None, None))
             return err(
                 f"Unknown argument '{bad}' for {name}",
                 code=UNKNOWN_ARGUMENT,
-                hint=fuzzy_hint(bad, sorted(allowed), label="arguments"),
+                hint=removed_hint if replacement in allowed else fuzzy_hint(bad, sorted(allowed), label="arguments"),
                 available_arguments=sorted(allowed),
             )
 

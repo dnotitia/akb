@@ -46,7 +46,7 @@ Both `/api/v1/search` and `/api/v1/grep` accept repeated `vault`, repeated
 
 Native grep defaults to Document bodies. The UI can explicitly request
 `include_text_files=true`; the earlier `measurement_include_text_files` alias has
-been removed. REST/MCP grep
+been removed (MCP rejects it as an unknown argument, REST answers 422). REST/MCP grep
 limit is 1–50. Document type/tag filters and archived-only scope exclude Files;
 unarchived scope permits Files. Pending or stale File projections return a
 readiness error, never a successful incomplete count. File grep replacement is

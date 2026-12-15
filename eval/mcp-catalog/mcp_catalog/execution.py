@@ -1439,9 +1439,11 @@ def _registered_browse_observation(
     content_type = arguments.get("content_type")
     if content_type is not None and content_type not in {"all", "documents", "tables", "files"}:
         return False
+    if arguments.get("archive_scope", "all") not in {"unarchived", "archived", "all"}:
+        return False
     if any(
         key in arguments and not isinstance(arguments[key], str)
-        for key in ("archive_scope", "collection", "filter", "uri", "vault")
+        for key in ("collection", "filter", "uri", "vault")
     ):
         return False
     if any(

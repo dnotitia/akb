@@ -130,3 +130,14 @@ def test_mcp_schema_accepts_vault_lists_and_exposes_filters():
               "doc_types": ["note"], "tags": ["todo"], "archive_scope": "archived"}, tool.input_schema)
     assert "include_archived" not in tool.input_schema["properties"]
     assert tool.input_schema["properties"]["archive_scope"]["default"] == "all"
+
+
+def test_rest_grep_refuses_the_removed_alias_instead_of_ignoring_it():
+    from app.api.deps import get_current_user
+    from app.api.routes import search
+    app = FastAPI()
+    app.include_router(search.router)
+    app.dependency_overrides[get_current_user] = lambda: object()
+    response = TestClient(app).get("/grep", params={"q": "x", "measurement_include_text_files": "true"})
+    assert response.status_code == 422
+    assert "include_text_files" in response.json()["detail"]

@@ -97,3 +97,25 @@ async def test_offset_jumps_to_a_position_in_the_legacy_listing(browse):
     assert [it["name"] for it in response["items"]] == ["2"]
     assert response["total"] == 3 and response["returned"] == 1
     assert "offset" in server._TOOL_ARG_NAMES["akb_browse"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool,args,old,new", [
+    ("akb_browse", {"vault": "v"}, "include_archived", "archive_scope"),
+    ("akb_search", {"query": "x"}, "include_archived", "archive_scope"),
+    ("akb_grep", {"pattern": "x"}, "include_archived", "archive_scope"),
+    ("akb_grep", {"pattern": "x"}, "measurement_include_text_files", "include_text_files"),
+])
+async def test_a_removed_argument_is_pointed_at_its_replacement(tool, args, old, new):
+    """The spelling-based hint would suggest include_hashes / include_summary on browse."""
+    user = server._MCPUser(user_id="reader", username="tester")
+    result = await server._dispatch(tool, {**args, old: True}, user)
+    assert result["code"] == "unknown_argument"
+    assert new in result["hint"] and "Did you mean" not in result["hint"]
+
+
+@pytest.mark.asyncio
+async def test_a_removed_name_keeps_the_spelling_hint_where_no_replacement_exists():
+    user = server._MCPUser(user_id="reader", username="tester")
+    result = await server._dispatch("akb_get", {"uri": "akb://v/doc/a.md", "include_archived": True}, user)
+    assert result["code"] == "unknown_argument" and "archive_scope" not in result["hint"]
