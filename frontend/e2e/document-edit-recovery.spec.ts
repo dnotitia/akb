@@ -541,6 +541,16 @@ test.describe("document edit recovery mock contract", () => {
     expect(uploaded).toHaveLength(1);
     expect(uploaded[0].status).toBe("unclaimed");
     const assetId = uploaded[0].id;
+    // The notice may still be the one from the text typed earlier, so wait for
+    // the stored draft that carries the image before another tab reads it.
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (id) => Object.values(localStorage).some((value) => value.includes(id)),
+          assetId,
+        ),
+      )
+      .toBe(true);
 
     const second = await page.context().newPage();
     const deleteRequests: string[] = [];
