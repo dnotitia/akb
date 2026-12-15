@@ -853,6 +853,12 @@ function DocumentPageContent({
             draftId: createDocumentEditDraftId(),
             tabId: draftTabIdRef.current,
           };
+      // A copy restored from another tab shares that tab's uploads before its
+      // first edit. Store this tab's reference now, so the other tab's
+      // cleanup can see it. If storage refuses, behavior is as before.
+      if (!sameTab && result.status === "restored") {
+        saveDocumentEditDraft(draftSessionRef.current);
+      }
       skipNextDraftSaveRef.current = true;
       restoredDraftRevisionRef.current = draftRevisionRef.current;
       setOriginalContent(stored.baseBody);
@@ -1828,6 +1834,8 @@ function DocumentPageContent({
                           setEditingAssetExpirations(expirations);
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
+                        isAssetReferencedByOtherDraft={(assetId) =>
+                          protectedDraftAssetIds(draftSessionRef.current?.draftId).has(assetId)}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
                         readOnly={savingBody || rebasing || !canEdit}
                         vault={name!}
