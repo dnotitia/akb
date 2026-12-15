@@ -6,10 +6,12 @@ from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import uuid
 
 from jsonschema import Draft202012Validator
 import pytest
 
+from app.exceptions import UnavailableImageReferenceError
 from mcp_server.tools import TOOLS
 
 
@@ -99,3 +101,32 @@ async def test_backend_put_missing_and_null_body_are_caller_errors(args, reason,
     result = await server._handle_put(args, "user", SimpleNamespace(username="writer"))
     assert result["code"] == "invalid_argument"
     assert result["details"] == {"field": "/content", "reason": reason}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raised, code, details", [
+    (
+        UnavailableImageReferenceError([uuid.UUID("123e4567-e89b-42d3-a456-426614174000")]),
+        "unavailable_image_reference",
+        {"asset_ids": ["123e4567-e89b-42d3-a456-426614174000"]},
+    ),
+    (ValueError("bad slug"), "invalid_argument", None),
+])
+async def test_put_failure_reaches_the_mcp_caller_with_its_own_code(raised, code, details, monkeypatch, tmp_path):
+    from app.config import settings
+    monkeypatch.setattr(settings, "git_storage_path", str(tmp_path))
+    from mcp_server import server
+    monkeypatch.setattr(server, "_get_user", AsyncMock(return_value=server._MCPUser()))
+    monkeypatch.setattr(server, "check_vault_access", AsyncMock())
+    monkeypatch.setattr(server.audit_log, "record_tool", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(server.tool_usage, "record", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(server.doc_service, "put", AsyncMock(side_effect=raised))
+
+    response = await server.call_tool(
+        "akb_put", {"vault": "v", "collection": "c", "title": "t", "content": "body"},
+    )
+
+    envelope = json.loads(response.content[0].text)
+    assert response.is_error is True
+    assert envelope["code"] == code
+    assert envelope.get("details") == details

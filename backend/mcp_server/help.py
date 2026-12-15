@@ -1803,7 +1803,9 @@ The backend accepts PNG, JPEG, GIF, and WebP up to 10 MiB and verifies the
 decoded content before storing it. A document write atomically claims every
 available same-vault image for Git revision history. A new unavailable,
 expired, or cross-vault asset URL is rejected by `akb_put`, `akb_update`, and
-`akb_edit`; upload it to the same vault first. Existing broken references from
+`akb_edit`; upload it to the same vault first. The rejection has code
+`unavailable_image_reference`, and `details.asset_ids` lists the rejected ids.
+Existing broken references from
 an imported or previously stored document remain as unavailable placeholders
 so unrelated edits are still possible. Always use the exact `markdown`
 returned by `akb_put_image` rather than constructing an asset URL.

@@ -44,7 +44,9 @@ from mcp.types import (
 from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, MODERN_PROTOCOL_VERSIONS
 
 from app.db.postgres import get_pool, init_db, close_pool
-from app.exceptions import ConflictError, NotFoundError, ValidationError, WriteBusyError
+from app.exceptions import (
+    ConflictError, NotFoundError, UnavailableImageReferenceError, ValidationError, WriteBusyError,
+)
 from app.services.document_service import EditError
 from app.services.document_idempotency import document_actor_options
 from app.services.grep_replace import DEFAULT_MAX_REPLACEMENTS
@@ -565,6 +567,9 @@ async def _handle_put(args: dict, uid: str, user: _MCPUser) -> dict:
             req, agent_id=user.username,
             **document_actor_options(req.idempotency_key, uid),
         )
+    except UnavailableImageReferenceError:
+        # Keeps its own code and asset ids, like akb_update and akb_edit.
+        raise
     except ValueError as e:
         return err(str(e), code=INVALID_ARGUMENT)
     return result.model_dump()
