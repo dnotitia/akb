@@ -160,7 +160,7 @@ test.describe("document edit recovery mock contract", () => {
     await page.getByRole("button", { name: "Save changes" }).click();
     await expect(page.getByRole("button", { name: "Save changes" })).toHaveCount(0);
 
-    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
     await page.getByRole("button", { name: /^Editor mode:/ }).click();
     await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
     await expect(
@@ -198,7 +198,7 @@ test.describe("document edit recovery mock contract", () => {
     const readUrl = new URL(recovery.identity!.start_url!);
     readUrl.searchParams.delete("view");
     await page.goto(readUrl.toString());
-    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
 
     await expect(page.getByText("No changes", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
@@ -324,7 +324,7 @@ test.describe("document edit recovery mock contract", () => {
     await expect(page.getByRole("heading", { name: title })).toBeVisible();
     await expect(page.getByText("persisted", { exact: true })).toBeVisible();
 
-    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
     await page.getByRole("button", { name: /^Editor mode:/ }).click();
     await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
     await expect(
@@ -501,10 +501,12 @@ test.describe("document edit recovery mock contract", () => {
 
     await page.getByRole("button", { name: "Cancel" }).click();
     await page.getByRole("button", { name: "Discard changes" }).click();
-    // The editor shows the body's own top heading until the read view replaces it.
-    await expect(page.getByRole("button", { name: "Edit" })).toBeVisible();
+    // The editor shows the body's own top heading until the read view replaces
+    // it. Only the read view has a button named exactly "Edit"; a looser match
+    // also finds the editor's "Editor mode" button.
+    await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
     await expect(page.getByRole("heading", { name: "Recovery document", level: 1, exact: true })).toBeVisible();
-    await page.getByRole("button", { name: "Edit" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).click();
     await expect(page.getByRole("textbox", { name: "Document title" })).toHaveValue("Recovery document");
     const reopenedEditor = page.getByRole("textbox", { name: "Document body (markdown)" });
     await expect(reopenedEditor).toContainText("The original body is safe to edit.");
@@ -566,7 +568,7 @@ test.describe("document edit recovery mock contract", () => {
     await expect(secondTabImage).toHaveCount(0);
     await second.getByRole("button", { name: "Save changes" }).click();
     await expect(second.getByRole("button", { name: "Save changes" })).toHaveCount(0);
-    await expect(second.getByRole("button", { name: "Edit" })).toBeVisible();
+    await expect(second.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
 
     // The editor asks for the delete while the save completes, before the read
     // view is shown, so a request would have been sent by now.
@@ -612,7 +614,7 @@ test.describe("document edit recovery mock contract", () => {
     await expect(editor).toContainText(draftBody);
     await second.getByRole("button", { name: "Cancel" }).click();
     await second.getByRole("button", { name: "Discard changes" }).click();
-    await expect(second.getByRole("button", { name: "Edit" })).toBeVisible();
+    await expect(second.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
 
     await second.goto(recovery.identity!.start_url!);
     await expect(editor).toContainText("The original body is safe to edit.");
@@ -661,7 +663,7 @@ test.describe("document edit recovery mock contract", () => {
     await expect(second.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
     await second.getByRole("button", { name: "Cancel" }).click();
     await second.getByRole("button", { name: "Discard changes" }).click();
-    await expect(second.getByRole("button", { name: "Edit" })).toBeVisible();
+    await expect(second.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
     // The renders that follow the discard are where a delete would be sent.
     await second.waitForTimeout(500);
 
@@ -671,5 +673,62 @@ test.describe("document edit recovery mock contract", () => {
       expect.objectContaining({ id: assetId, status: "unclaimed" }),
     ]);
     await expect(firstTabImage).toBeVisible();
+  });
+
+  test("discarding a restored copy edited back to the saved text does not bring it back", async ({
+    page,
+    request,
+  }) => {
+    const recovery = await fixture(request);
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Document body (markdown)" })
+      .fill("Draft left behind by a tab that was closed");
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Visual", exact: true }).click();
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    await expect(page.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    const assetId = uploaded[0].id;
+    // The stored draft carries the saved text it was started from.
+    const draftBase = () =>
+      page.evaluate((id) => {
+        const stored = Object.values(localStorage).find((value) => value.includes(id));
+        return stored ? (JSON.parse(stored).baseBody as string) : null;
+      }, assetId);
+    await expect.poll(draftBase).not.toBeNull();
+    const savedBody = (await draftBase())!;
+    const second = await page.context().newPage();
+    await page.close();
+
+    const deleteRequests: string[] = [];
+    second.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await second.goto(recovery.identity!.start_url!);
+    await expect(second.getByText("Local draft restored")).toBeVisible();
+    await second.getByRole("button", { name: /^Editor mode:/ }).click();
+    await second.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
+    const editor = second.getByRole("textbox", { name: "Document body (markdown)" });
+    await editor.fill(savedBody);
+    await expect(second.getByText("No changes", { exact: true })).toBeVisible();
+    // The restored upload still counts as unsaved work, so Cancel asks first.
+    await second.getByRole("button", { name: "Cancel" }).click();
+    await second.getByRole("button", { name: "Discard changes" }).click();
+    await expect(second.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+    await second.goto(recovery.identity!.start_url!);
+    await expect(editor).toContainText("The original body is safe to edit.");
+    await expect(second.getByText("Local draft restored")).toHaveCount(0);
   });
 });
