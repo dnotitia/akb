@@ -335,10 +335,11 @@ function DocumentPageContent({
   // or a discard here settles them too. Kept apart from the draft session,
   // which is dropped whenever no changes are left.
   const restoredFromRef = useRef<StoredDocumentEditDraft["supersedes"]>(undefined);
-  // Leaving edit mode forgets them: a later, unrelated edit on this page must
-  // leave the source drafts stored.
+  // Leaving edit mode with no unsaved draft forgets them: a later, unrelated
+  // edit on this page must leave the source drafts stored. A draft kept by
+  // "Leave document" is still that restored edit.
   useEffect(() => {
-    if (view !== "edit") restoredFromRef.current = undefined;
+    if (view !== "edit" && !draftSessionRef.current) restoredFromRef.current = undefined;
   }, [view]);
   // Uploads of the other tabs' drafts this page removed. Their tab may still
   // be showing them, and no stored draft says so any more.
