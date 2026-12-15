@@ -8,7 +8,7 @@ import { VaultRefreshProvider } from "@/contexts/vault-refresh-context";
 import { CurrentUserProvider } from "@/contexts/current-user-context";
 import DocumentPage from "@/pages/document";
 import { readRecentDocumentViews } from "@/lib/recent-document-views";
-import { documentEditDraftStorageKey, listDocumentEditDrafts } from "@/lib/document-draft";
+import { DOCUMENT_EDIT_DRAFT_EDITOR_VERSION, DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE, documentEditDraftStorageKey, listDocumentEditDrafts, saveDocumentEditDraft } from "@/lib/document-draft";
 import { ResourceNavigationProvider, useResourceNavigation } from "@/contexts/resource-navigation-context";
 
 const editorAssetIds = vi.hoisted(() => ({ value: [] as readonly string[] }));
@@ -2136,8 +2136,78 @@ describe("DocumentPage view toggle", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(message)).not.toBeInTheDocument();
-    expect(screen.getByText("Your local draft is preserved. Retry when the server is available.")).toBeInTheDocument();
+    expect(screen.getByText("Your local draft is preserved.")).toBeInTheDocument();
     expect(editor).toHaveValue(`Intro\n\n![diagram](/api/assets/${assetId})`);
+
+    fireEvent.change(editor, { target: { value: "Intro" } });
+    expect(screen.queryByText(/no longer available on the server/)).not.toBeInTheDocument();
+  });
+
+  it.each(["save", "discard"] as const)(
+    "puts back a draft another tab removed while this tab is editing, but not after its own %s",
+    async (settle) => {
+      const user = userEvent.setup();
+      getVaultInfoMock.mockResolvedValue({ role: "writer" });
+      renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+      await user.type(
+        await screen.findByRole("textbox", { name: "Document body (markdown)" }),
+        " still editing",
+      );
+      await screen.findByText("Draft saved locally");
+      const [draft] = listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md");
+      const key = documentEditDraftStorageKey(draft.userId, draft.vault, draft.document, draft.tabId, draft.draftId);
+      const oldValue = localStorage.getItem(key)!;
+      // What this tab observes when another tab removes the record.
+      const removeFromAnotherTab = () => {
+        localStorage.removeItem(key);
+        window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue: null }));
+      };
+
+      removeFromAnotherTab();
+      expect(localStorage.getItem(key)).toBe(oldValue);
+
+      if (settle === "save") {
+        await user.click(screen.getByRole("button", { name: "Save changes" }));
+      } else {
+        await user.click(screen.getByRole("button", { name: "Cancel" }));
+        await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+      }
+      await screen.findByRole("button", { name: "Edit" });
+      removeFromAnotherTab();
+      expect(localStorage.getItem(key)).toBeNull();
+    },
+  );
+
+  it("settles the source draft when its restored copy is edited back to the server text, edited again and saved", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    saveDocumentEditDraft({
+      draftId: "source-draft",
+      tabId: "other-tab",
+      userId: CURRENT_USER.user_id,
+      vault: "v",
+      document: "v:notes/hello.md",
+      baseCommit: "abcdef1234567",
+      baseTitle: "DocTitle",
+      baseBody: SAMPLE_CONTENT,
+      title: "DocTitle",
+      body: "Draft from the other tab",
+      assetIds: [],
+      editorVersion: DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
+      markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
+    });
+    renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
+    const editor = screen.getByRole("textbox", { name: "Document body (markdown)" });
+
+    fireEvent.change(editor, { target: { value: SAMPLE_CONTENT } });
+    await screen.findByText("No changes");
+    fireEvent.change(editor, { target: { value: "A later edit" } });
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await screen.findByRole("button", { name: "Edit" });
+
+    expect(updateDocumentMock).toHaveBeenCalledTimes(1);
+    expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")).toEqual([]);
   });
 
   it("does not resurrect a draft after explicit discard and a later reopen", async () => {

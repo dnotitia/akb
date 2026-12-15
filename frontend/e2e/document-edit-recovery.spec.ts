@@ -579,6 +579,13 @@ test.describe("document edit recovery mock contract", () => {
         `/api/assets/${assetId}`,
       ),
     ).toBe(200);
+
+    // The first tab is still editing, so its draft outlives the other tab's
+    // save and a reload brings the unsaved work back.
+    page.once("dialog", (dialog) => void dialog.accept());
+    await page.reload();
+    await expect(page.getByText("Local draft restored")).toBeVisible();
+    await expect(firstTabImage).toBeVisible();
   });
 
   test("discarding a draft restored from a closed tab does not bring it back", async ({
@@ -609,5 +616,58 @@ test.describe("document edit recovery mock contract", () => {
     await expect(editor).toContainText("The original body is safe to edit.");
     await expect(editor).not.toContainText(draftBody);
     await expect(second.getByText("Local draft restored")).toHaveCount(0);
+  });
+
+  test("discarding a restored copy keeps the other tab's upload", async ({ page, request }) => {
+    const recovery = await fixture(request);
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Document body (markdown)" })
+      .fill("Text the first tab wrote before attaching an image");
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Visual", exact: true }).click();
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    const firstTabImage = page.getByRole("button", { name: /Remove image: recovery/ });
+    await expect(firstTabImage).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    const assetId = uploaded[0].id;
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (id) => Object.values(localStorage).some((value) => value.includes(id)),
+          assetId,
+        ),
+      )
+      .toBe(true);
+
+    const second = await page.context().newPage();
+    const deleteRequests: string[] = [];
+    second.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await second.goto(recovery.identity!.start_url!);
+    await expect(second.getByText("Local draft restored")).toBeVisible();
+    await expect(second.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
+    await second.getByRole("button", { name: "Cancel" }).click();
+    await second.getByRole("button", { name: "Discard changes" }).click();
+    await expect(second.getByRole("button", { name: "Edit" })).toBeVisible();
+    // The renders that follow the discard are where a delete would be sent.
+    await second.waitForTimeout(500);
+
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+    const afterDiscard = await operate(request, recovery.operations!.state);
+    expect(afterDiscard.assets).toEqual([
+      expect.objectContaining({ id: assetId, status: "unclaimed" }),
+    ]);
+    await expect(firstTabImage).toBeVisible();
   });
 });
