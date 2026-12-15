@@ -852,13 +852,15 @@ function DocumentPageContent({
             ...stored,
             draftId: createDocumentEditDraftId(),
             tabId: draftTabIdRef.current,
+            // Saving or discarding this copy also settles the draft it came
+            // from, so a reload does not restore that one again.
+            ...(result.status === "restored" && {
+              supersedes: [
+                { tabId: stored.tabId, draftId: stored.draftId, updatedAt: stored.updatedAt },
+                ...(stored.supersedes ?? []),
+              ],
+            }),
           };
-      // A copy restored from another tab shares that tab's uploads before its
-      // first edit. Store this tab's reference now, so the other tab's
-      // cleanup can see it. If storage refuses, behavior is as before.
-      if (!sameTab && result.status === "restored") {
-        saveDocumentEditDraft(draftSessionRef.current);
-      }
       skipNextDraftSaveRef.current = true;
       restoredDraftRevisionRef.current = draftRevisionRef.current;
       setOriginalContent(stored.baseBody);
@@ -1215,7 +1217,13 @@ function DocumentPageContent({
       setTitleTouched(false);
       setServerTitleConflict(null);
       setSaveConflict(false);
+      const savedSession = draftSessionRef.current;
       if (hasFollowupEdits) {
+        // This save settles the superseded drafts once, below; the draft that
+        // carries the later edits must not keep pointing at them.
+        if (savedSession?.supersedes) {
+          draftSessionRef.current = { ...savedSession, supersedes: undefined };
+        }
         // Keep later edits in a new draft whose base is the commit that just
         // succeeded. The accepted snapshot alone is the one being claimed.
         persistEditDraft({
@@ -1256,6 +1264,9 @@ function DocumentPageContent({
         setSavingBody(false);
         setClaimedAssetIds(assetIdsToClaim);
       });
+      // Only now: the editor cleanup that just ran still had to see these
+      // drafts, so it would not delete an upload their tab may be showing.
+      clearSupersededDrafts(savedSession);
       const p = new URLSearchParams(searchParams);
       if (returnReadModeRef.current === "raw") p.set("view", "raw");
       else p.delete("view");
@@ -1340,6 +1351,19 @@ function DocumentPageContent({
     );
   }
 
+  // Removes the other tabs' drafts this one was restored from, unless their
+  // own tab has written them again since and is therefore still editing.
+  function clearSupersededDrafts(session: StoredDocumentEditDraft | null) {
+    if (!session?.supersedes?.length) return;
+    const stored = listDocumentEditDrafts(session.userId, session.vault, session.document);
+    for (const source of session.supersedes) {
+      const record = stored.find(
+        (draft) => draft.tabId === source.tabId && draft.draftId === source.draftId,
+      );
+      if (record?.updatedAt === source.updatedAt) clearDocumentEditDraft(record);
+    }
+  }
+
   async function discardEditDraft() {
     if (storageSaveTimerRef.current !== null) window.clearTimeout(storageSaveTimerRef.current);
     storageSaveTimerRef.current = null;
@@ -1361,6 +1385,9 @@ function DocumentPageContent({
         .filter((assetId) => !protectedAssets.has(assetId))
         .map((assetId) => discardAsset(name!, assetId)),
     );
+    // After the discards above, which had to treat these drafts as still
+    // referencing their uploads.
+    clearSupersededDrafts(draft);
     draftSessionRef.current = null;
     setEditingAssetExpirations({});
     setDraftRecovery(null);

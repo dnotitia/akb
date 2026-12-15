@@ -173,26 +173,53 @@ describe("DocumentPage uploads shared with another tab's draft", () => {
     expect(vi.mocked(updateDocument).mock.calls[0][2].content).not.toContain(ASSET_ID);
     await screen.findByRole("button", { name: "Edit" });
     // Give the editor's post-save and unmount cleanup time to issue a delete.
+    // The negative assertion on discardAsset below depends on this wait.
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    expect(otherTabDraft()?.assetIds).toEqual([ASSET_ID]);
     expect(discardAsset).not.toHaveBeenCalled();
-    // The retained upload belongs to the other tab now; this tab is clean.
+    // The other tab's draft was unchanged since this tab restored it, so the
+    // save settles it too and a reload does not bring it back.
+    expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
+    // After the save this tab has no unsaved work left to warn about.
     expect(leavingIsBlocked()).toBe(false);
   });
 
-  it("records this tab's restored copy so the other tab's cleanup can see it", async () => {
+  it("leaves the other tab's draft alone when that tab wrote it again after the restore", async () => {
+    const user = userEvent.setup();
+    seedOtherTabDraft();
+    const restoredAt = otherTabDraft()!.updatedAt;
+    renderEditor();
+
+    expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
+    await screen.findByRole("img", { name: "diagram" });
+    // The other tab is still open and saves its draft again.
+    await waitFor(() => expect(Date.now()).toBeGreaterThan(Date.parse(restoredAt)));
+    seedOtherTabDraft();
+    expect(otherTabDraft()!.updatedAt).not.toBe(restoredAt);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await waitFor(() => expect(screen.queryByRole("img", { name: "diagram" })).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(updateDocument).toHaveBeenCalledTimes(1));
+    await screen.findByRole("button", { name: "Edit" });
+
+    expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([
+      expect.objectContaining({ tabId: OTHER_TAB, assetIds: [ASSET_ID] }),
+    ]);
+  });
+
+  it("stores nothing under this tab for a restore that is never edited", async () => {
     seedOtherTabDraft();
     renderEditor();
 
     expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
+    await screen.findByRole("img", { name: "diagram" });
 
-    const copies = listDocumentEditDrafts(USER.user_id, "v", DOCUMENT).filter(
-      (draft) => draft.tabId === documentEditDraftTabId(),
-    );
-    expect(copies).toHaveLength(1);
-    expect(copies[0].assetIds).toEqual([ASSET_ID]);
-    expect(copies[0].draftId).not.toBe(otherTabDraft()?.draftId);
+    expect(
+      listDocumentEditDrafts(USER.user_id, "v", DOCUMENT).filter(
+        (draft) => draft.tabId === documentEditDraftTabId(),
+      ),
+    ).toEqual([]);
   });
 
   it("keeps the other tab's upload when this tab discards its restored copy", async () => {
@@ -205,9 +232,11 @@ describe("DocumentPage uploads shared with another tab's draft", () => {
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await user.click(await screen.findByRole("button", { name: "Discard changes" }));
     await screen.findByRole("button", { name: "Edit" });
+    // The negative assertion on discardAsset below depends on this wait.
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    expect(otherTabDraft()?.assetIds).toEqual([ASSET_ID]);
     expect(discardAsset).not.toHaveBeenCalled();
+    // Unchanged since the restore, so the discard removes it as well.
+    expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
   });
 });

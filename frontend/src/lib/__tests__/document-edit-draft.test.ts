@@ -95,6 +95,46 @@ describe("existing-document draft storage", () => {
     expect(result.draft.body).toBe("Local body");
   });
 
+  it("round-trips the drafts a restored copy supersedes", () => {
+    const supersedes = [{ tabId: "tab-2", draftId: "draft-2", updatedAt: at(-MINUTE) }];
+    expect(saveDocumentEditDraft(draft({ supersedes }))).toBe(true);
+
+    expect(loadDocumentEditDraft(USER, VAULT, DOCUMENT, "tab-1")).toMatchObject({
+      status: "restored",
+      draft: { supersedes },
+    });
+  });
+
+  it("restores a draft that supersedes nothing", () => {
+    expect(saveDocumentEditDraft(draft())).toBe(true);
+
+    const result = loadDocumentEditDraft(USER, VAULT, DOCUMENT, "tab-1");
+    expect(result.status).toBe("restored");
+    if (result.status !== "restored") throw new Error("Expected a restored draft");
+    expect(result.draft).not.toHaveProperty("supersedes");
+  });
+
+  it.each([
+    { supersedes: "tab-2" },
+    { supersedes: [null] },
+    { supersedes: [{ tabId: "tab-2", draftId: "draft-2" }] },
+  ])("keeps a draft with a malformed supersedes list copyable: %j", (malformed) => {
+    const key = documentEditDraftStorageKey(USER, VAULT, DOCUMENT, "tab-1", "draft-1");
+    window.localStorage.setItem(key, JSON.stringify({
+      ...draft(),
+      ...malformed,
+      version: 2,
+      kind: "document-edit",
+      updatedAt: at(0),
+      expiresAt: at(HOUR),
+    }));
+
+    expect(loadDocumentEditDraft(USER, VAULT, DOCUMENT, "tab-1")).toMatchObject({
+      status: "incompatible",
+      draft: { copyTitle: "Local title", copyBody: "Local body" },
+    });
+  });
+
   it.each([
     { details },
     { baseDetails },
