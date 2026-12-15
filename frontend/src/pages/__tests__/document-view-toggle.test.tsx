@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { StrictMode } from "react";
-import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -2107,6 +2107,37 @@ describe("DocumentPage view toggle", () => {
     expect(screen.getByRole("textbox", { name: "Document body (markdown)" })).toHaveValue(
       "Offline draft body",
     );
+  });
+
+  it("names the image a rejected save can no longer find on the server", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "owner" });
+    const assetId = "123e4567-e89b-42d3-a456-426614174000";
+    const message = "Document contains an unavailable image reference; upload the image to this vault first";
+    updateDocumentMock.mockRejectedValueOnce(
+      new ApiError(message, 422, {
+        message,
+        code: "unavailable_image_reference",
+        details: { asset_ids: [assetId] },
+      }),
+    );
+    renderAt("/vault/v/doc/notes%2Fhello.md");
+
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    const editor = await screen.findByRole("textbox", { name: "Document body (markdown)" });
+    // Markdown image syntax uses characters user.type treats as key descriptors.
+    fireEvent.change(editor, { target: { value: `Intro\n\n![diagram](/api/assets/${assetId})` } });
+    await screen.findByText("Draft saved locally");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(
+      await screen.findByText(
+        '1 image in this draft is no longer available on the server: image 1 ("diagram"). Remove or replace it, then save again.',
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(message)).not.toBeInTheDocument();
+    expect(screen.getByText("Your local draft is preserved. Retry when the server is available.")).toBeInTheDocument();
+    expect(editor).toHaveValue(`Intro\n\n![diagram](/api/assets/${assetId})`);
   });
 
   it("does not resurrect a draft after explicit discard and a later reopen", async () => {

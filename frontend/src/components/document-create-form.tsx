@@ -38,6 +38,10 @@ import {
   type DocumentTitleCandidate,
   type DocumentTitleConflict,
 } from "@/lib/document-title-conflict";
+import {
+  unavailableImageIdsFromError,
+  unavailableImageMessage,
+} from "@/lib/unavailable-image-reference";
 
 const MarkdownEditor = lazy(() => import("@/components/markdown-editor"));
 
@@ -313,12 +317,15 @@ export function DocumentCreateForm({
         window.requestAnimationFrame(() => conflictRef.current?.focus());
         return;
       }
+      const unavailableImages = unavailableImageIdsFromError(caught);
       setError(
-        caught instanceof ApiError
-          ? caught.message
-          : caught instanceof Error
+        unavailableImages
+          ? unavailableImageMessage(body, unavailableImages)
+          : caught instanceof ApiError
             ? caught.message
-            : "Failed to create document.",
+            : caught instanceof Error
+              ? caught.message
+              : "Failed to create document.",
       );
     } finally {
       if (!created) setCreating(false);

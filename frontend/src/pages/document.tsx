@@ -113,6 +113,10 @@ import {
   findDocumentTitleConflict,
   type DocumentTitleConflict,
 } from "@/lib/document-title-conflict";
+import {
+  unavailableImageIdsFromError,
+  unavailableImageMessage,
+} from "@/lib/unavailable-image-reference";
 
 // The shared editor package is lazy-loaded so the read-only path
 // (Rendered / Raw) stays cheap.
@@ -1291,11 +1295,13 @@ function DocumentPageContent({
         return;
       }
       const status = e instanceof ApiError ? e.status : 0;
+      const unavailableImages = unavailableImageIdsFromError(e);
       // 5xx responses can carry stack traces or SQL fragments — never
       // surface those verbatim. 4xx are intentional API errors so the
       // message is OK to show.
-      const safe =
-        status >= 500
+      const safe = unavailableImages
+        ? unavailableImageMessage(contentToSave, unavailableImages)
+        : status >= 500
           ? "The server hit an error while saving. Please retry."
           : e instanceof Error
             ? e.message
