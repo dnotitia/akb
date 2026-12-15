@@ -42,6 +42,7 @@ from app.models.vault_scope import (
 )
 from app.repositories import vault_write_policy_repo
 from app.repositories.events_repo import EventBuffer
+from app.repositories.vault_repo import share_vault_lifecycles
 from app.util.errors import VAULT_ARCHIVED, VAULT_WRITE_MANAGED, err
 from app.services.role_sync import token_role_name, user_role_name
 from app.services.vault_write_admission import (
@@ -550,6 +551,11 @@ class UserSqlExecutor:
         self, statement: _Statement, *, read_only: bool, admitted: frozenset[uuid.UUID] | None,
     ) -> dict:
         should_fetch = statement.fetch
+        # The caller's mode. ``read_only`` below can be downgraded to True for a
+        # denied row-returning write; the lifecycle lock keys off this original
+        # value so a downgraded write (already holding its Vault row) does not
+        # take the lock after the row and invert the delete's lock order.
+        caller_read_only = read_only
         overrides = EventBuffer()
         outcome: dict = {}
         statement_error: asyncpg.PostgresError | None = None
@@ -575,6 +581,16 @@ class UserSqlExecutor:
                         # A row-returning statement can have side effects. Keep
                         # reads available and let PostgreSQL enforce the policy.
                         read_only = True
+                if caller_read_only:
+                    # Serialize this vault-scoped read against a concurrent
+                    # vault delete, before any table lock, so the two cannot
+                    # take a vault's table locks in opposite orders and wait for
+                    # each other (see `_share_read_vault_lifecycles`). Taken
+                    # while the connection still holds its default role, and
+                    # keyed on the caller's original mode: a denied row-returning
+                    # write downgraded to read-only already holds its Vault row,
+                    # so taking this lock there would invert the delete's order.
+                    await _share_read_vault_lifecycles(conn, statement.vault_names)
                 await _enter_statement_role(conn, statement, admin_bypass)
 
                 if read_only:
@@ -790,6 +806,35 @@ async def _admin_bypass(conn, statement: _Statement, *, lock: bool = True) -> bo
     return current_vault_scope.get() is None and await human_admin_sql_bypass(
         conn, statement.user_id, statement.is_admin, lock=lock,
     )
+
+
+async def _share_read_vault_lifecycles(conn, vault_names: list[str]) -> None:
+    """Share each declared Vault's lifecycle lock before a read's table locks.
+
+    A read takes ``ACCESS SHARE`` on every table it reads; a Vault delete drops
+    the Vault's tables with ``ACCESS EXCLUSIVE``. A read of two of a Vault's
+    tables and that Vault's delete could take the pair of table locks in
+    opposite orders and wait for each other, which PostgreSQL breaks by failing
+    one of them. The delete holds this same lock exclusively before it drops a
+    table (``hold_vault_lifecycle``), so sharing it here — before any table lock
+    — makes the delete wait for a read already past this point and makes a read
+    that arrives during a delete wait for the delete, instead of forming a
+    lock-order cycle.
+
+    One key per declared Vault, matching the writers' key
+    (``share_vault_lifecycles``) and taken in a stable order: a cross-vault read
+    serializes against each Vault's delete, and a share lock never serializes
+    one read against another, so an uncontended read pays one id lookup and a
+    single batched lock call. Resolved and taken under the connection's default
+    role, before ``_enter_statement_role`` narrows it — a per-user role cannot
+    read ``vaults``.
+    """
+    if not vault_names:
+        return
+    rows = await conn.fetch(
+        "SELECT id FROM vaults WHERE name = ANY($1::text[])", vault_names,
+    )
+    await share_vault_lifecycles(conn, [row["id"] for row in rows])
 
 
 async def _enter_statement_role(conn, statement: _Statement, admin_bypass: bool) -> None:

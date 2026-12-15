@@ -27,6 +27,18 @@ specifically; the proxy has its own log in
   longer waits for an intent another transaction holds when it closes a
   document's older intents; a later pass closes it.
 
+- Reading two of a Vault's tables through `akb_sql` while that Vault is being
+  deleted no longer fails with a deadlock (HTTP 500). A read takes a share lock
+  on each table it reads; the delete drops the Vault's tables. Taken in
+  opposite orders, the read and the delete could each hold a table lock the
+  other needed, and PostgreSQL failed one of them. A vault-scoped read now
+  shares the same per-Vault lifecycle lock before any table lock, so it waits
+  for a delete already in progress and a delete waits for a read already
+  running, instead of forming a cycle. The lock is uncontended unless a delete
+  is in progress; a read adds a bounded id lookup and one batched advisory-lock
+  call on the connection it already holds, with no added connection and no
+  steady-state lock contention.
+
 - A burst of writes to one Vault no longer takes the whole database pool.
   Transactions that write a Vault's events wait for that Vault's event lock,
   and they used to wait holding their pool connection, so requests for other
