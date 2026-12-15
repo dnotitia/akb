@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.exceptions import AKBError, NotFoundError
+from app.exceptions import AKBError, NotFoundError, ValidationError
 from app.services.asset_service import claim_document_assets, extract_asset_ids, inspect_image
 
 
@@ -1074,11 +1074,41 @@ async def test_document_asset_claim_rejects_missing_or_cross_vault_ids(
         )
 
     assert exc.value.status_code == 422
+    assert isinstance(exc.value, ValidationError)
+    assert exc.value.code == "unavailable_image_reference"
+    assert exc.value.details == {"asset_ids": [str(foreign)]}
     assert captured == {
         "vault_id": vault_id,
         "file_ids": {visible, foreign},
         "strict": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_strict_asset_id_claim_names_every_unavailable_id_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.services import asset_service
+
+    visible = uuid.uuid4()
+    missing = [uuid.uuid4(), uuid.uuid4(), uuid.uuid4()]
+
+    async def find_visible(_conn, _vault_id, _file_ids, *, strict):
+        return {visible}
+
+    monkeypatch.setattr(
+        asset_service.vault_files_repo,
+        "claim_attachment_references",
+        find_visible,
+    )
+
+    with pytest.raises(ValidationError, match="unavailable image reference") as exc:
+        await asset_service.claim_document_asset_ids(
+            object(), vault_id=uuid.uuid4(), asset_ids={visible, *missing},
+        )
+
+    assert exc.value.code == "unavailable_image_reference"
+    assert exc.value.details == {"asset_ids": sorted(str(i) for i in missing)}
 
 
 @pytest.mark.asyncio
@@ -1117,6 +1147,9 @@ async def test_document_asset_claim_rejects_only_new_unavailable_references(
             previous_markdown=previous,
         )
     assert exc.value.status_code == 422
+    # The reference the document already carried is not reported.
+    assert exc.value.code == "unavailable_image_reference"
+    assert exc.value.details == {"asset_ids": [str(newly_missing)]}
 
 
 @pytest.mark.asyncio

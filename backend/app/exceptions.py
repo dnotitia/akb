@@ -3,6 +3,9 @@
 Services raise these; the global handler in main.py maps them to HTTP responses.
 """
 
+import uuid
+from collections.abc import Iterable
+
 
 class AKBError(Exception):
     """Base exception for all AKB errors."""
@@ -553,6 +556,28 @@ class GrepScopeTooLargeError(ValidationError):
             status_code=422, code=GREP_SCOPE_TOO_LARGE,
             hint="Use collection=<path> (includes descendants). path is not a supported grep parameter. Do not retry the unchanged broad scope.",
             details={"limit_kind": unit, "candidate_limit": limit},
+        )
+
+
+UNAVAILABLE_IMAGE_REFERENCE = "unavailable_image_reference"
+
+
+class UnavailableImageReferenceError(ValidationError):
+    """A document write references inline images this vault cannot serve.
+
+    ``details.asset_ids`` lists them, sorted, so a client can point at the
+    image instead of parsing prose. They are ids the caller put in the
+    document body, and an id that does not exist is reported exactly like one
+    that belongs to another vault, so the list reveals nothing about either.
+    """
+
+    def __init__(self, asset_ids: Iterable[uuid.UUID]):
+        AKBError.__init__(
+            self,
+            "Document contains an unavailable image reference; upload the image to this vault first",
+            status_code=422,
+            code=UNAVAILABLE_IMAGE_REFERENCE,
+            details={"asset_ids": sorted(str(asset_id) for asset_id in asset_ids)},
         )
 
 

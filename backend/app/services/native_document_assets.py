@@ -13,7 +13,7 @@ import uuid
 
 import frontmatter
 
-from app.exceptions import ValidationError
+from app.exceptions import UnavailableImageReferenceError
 from app.repositories import vault_files_repo
 from app.repositories.vault_files_repo import DocumentAssetOwner
 from app.services import asset_service
@@ -77,9 +77,7 @@ async def publish(
     )
     required = set() if allow_unavailable else asset_ids - previous
     if not required.issubset(found):
-        raise ValidationError(
-            "Document contains an unavailable image reference; upload the image to this vault first"
-        )
+        raise UnavailableImageReferenceError(required - found)
     if previous_revision_id is not None:
         await vault_files_repo.retain_document_asset_ids(
             conn, vault_id=namespace_id, document_path=previous_path or path,
