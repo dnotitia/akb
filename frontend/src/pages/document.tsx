@@ -307,6 +307,9 @@ function DocumentPageContent({
   const [uploadingImage, setUploadingImage] = useState(false);
   const [claimedAssetIds, setClaimedAssetIds] = useState<readonly string[] | null>(null);
   const [bodyError, setBodyError] = useState("");
+  // The unavailable-image message last shown. A body edit clears only that
+  // body error; the others stay in view.
+  const unavailableImageErrorRef = useRef("");
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [moveNotice, setMoveNotice] = useState<{ collection: string } | null>(null);
   const [editBaseCommit, setEditBaseCommit] = useState<string | null>(null);
@@ -331,6 +334,11 @@ function DocumentPageContent({
   // What a session dropped for having no changes left was restored from, for
   // the session the next edit starts.
   const carriedSupersedesRef = useRef<StoredDocumentEditDraft["supersedes"]>(undefined);
+  // Leaving edit mode forgets it: a later, unrelated edit on this page must
+  // leave the source draft stored.
+  useEffect(() => {
+    if (view !== "edit") carriedSupersedesRef.current = undefined;
+  }, [view]);
   // Uploads of the other tabs' drafts this page removed. Their tab may still
   // be showing them, and no stored draft says so any more.
   const settledDraftAssetIdsRef = useRef(new Set<string>());
@@ -861,6 +869,10 @@ function DocumentPageContent({
     if (result.status === "restored" || result.status === "expired") {
       const stored = result.draft;
       const sameTab = stored.tabId === draftTabIdRef.current;
+      // Another tab's draft is copied, and the copy is stored only once edited
+      // (unedited, it would be restored again after its source was saved). Until
+      // then the source tab cannot see this tab shows the same uploads: if it
+      // discards them first, a save here is rejected and names the missing images.
       draftSessionRef.current = sameTab
         ? stored
         : {
@@ -1346,6 +1358,7 @@ function DocumentPageContent({
             ? e.message
             : "Save failed.";
       setBodyError(safe);
+      if (unavailableImages) unavailableImageErrorRef.current = safe;
       setDraftNotice(
         unavailableImages
           ? "Your local draft is preserved."
@@ -1889,7 +1902,9 @@ function DocumentPageContent({
                         onChange={(markdown, assetIds) => {
                           const nextAssetIds = assetIds || [];
                           draftRevisionRef.current += 1;
-                          setBodyError("");
+                          setBodyError((current) =>
+                            current === unavailableImageErrorRef.current ? "" : current,
+                          );
                           editingSnapshotRef.current = {
                             title: editingTitle,
                             content: markdown,

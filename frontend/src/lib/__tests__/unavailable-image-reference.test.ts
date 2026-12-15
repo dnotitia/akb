@@ -44,7 +44,7 @@ describe("unavailableImageMessage", () => {
   it("names one image by its position and alt text", () => {
     const markdown = `![logo](https://example.test/logo.png)\n\nText ![diagram](/api/assets/${A}) more.`;
     expect(unavailableImageMessage(markdown, [A])).toBe(
-      '1 image in this draft is no longer available on the server: image 2 ("diagram"). Remove or replace it, then save again.',
+      '1 image in this draft is not available in this vault: image 2 ("diagram"). Remove or replace it, then save again.',
     );
   });
 
@@ -55,14 +55,14 @@ describe("unavailableImageMessage", () => {
       `![](/api/assets/${B})`,
     ].join("\n\n");
     expect(unavailableImageMessage(markdown, [B, A])).toBe(
-      '2 images in this draft are no longer available on the server: image 1 ("diagram"), image 3. Remove or replace them, then save again.',
+      '2 images in this draft are not available in this vault: image 1 ("diagram"), image 3. Remove or replace them, then save again.',
     );
   });
 
   it("names every place the same image is used", () => {
     const markdown = `![first](/api/assets/${A})\n\n![second](/api/assets/${A})`;
     expect(unavailableImageMessage(markdown, [A])).toBe(
-      '2 images in this draft are no longer available on the server: image 1 ("first"), image 2 ("second"). Remove or replace them, then save again.',
+      '2 images in this draft are not available in this vault: image 1 ("first"), image 2 ("second"). Remove or replace them, then save again.',
     );
   });
 
@@ -75,10 +75,10 @@ describe("unavailableImageMessage", () => {
 
   it("still counts an image it cannot find in the text", () => {
     expect(unavailableImageMessage("No images here.", [A])).toBe(
-      "1 image in this draft is no longer available on the server. Remove or replace it, then save again.",
+      "1 image in this draft is not available in this vault. Remove or replace it, then save again.",
     );
     expect(unavailableImageMessage(`![diagram](/api/assets/${A})`, [A, B])).toBe(
-      '2 images in this draft are no longer available on the server: image 1 ("diagram"), 1 other. Remove or replace them, then save again.',
+      '2 images in this draft are not available in this vault: image 1 ("diagram"), 1 other. Remove or replace them, then save again.',
     );
   });
 

@@ -2,7 +2,7 @@ import { parseMarkdown, type MarkdownNode } from "@akb/markdown-editor";
 import { ApiError } from "@/lib/api";
 import { assetIdFromUrl } from "@/lib/image-assets";
 
-/** The uploads a rejected document write referenced but the server no longer has. */
+/** The images a rejected document write referenced but its vault cannot serve. */
 export function unavailableImageIdsFromError(error: unknown): string[] | null {
   if (!(error instanceof ApiError) || error.status !== 422) return null;
   const detail = error.detail as {
@@ -57,7 +57,7 @@ export function unavailableImageMessage(
   if (names.length > 0 && unlocated > 0) names.push(`${unlocated} other`);
   const one = count === 1;
   return (
-    `${count} ${one ? "image" : "images"} in this draft ${one ? "is" : "are"} no longer available on the server` +
+    `${count} ${one ? "image" : "images"} in this draft ${one ? "is" : "are"} not available in this vault` +
     `${names.length > 0 ? `: ${names.join(", ")}` : ""}. ` +
     `Remove or replace ${one ? "it" : "them"}, then save again.`
   );
