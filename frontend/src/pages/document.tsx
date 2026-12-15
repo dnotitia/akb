@@ -331,13 +331,14 @@ function DocumentPageContent({
   const editBaseCommitRef = useRef<string | null>(null);
   const draftHydratedForRef = useRef<string | null>(null);
   const draftSessionRef = useRef<StoredDocumentEditDraft | null>(null);
-  // What a session dropped for having no changes left was restored from, for
-  // the session the next edit starts.
-  const carriedSupersedesRef = useRef<StoredDocumentEditDraft["supersedes"]>(undefined);
-  // Leaving edit mode forgets it: a later, unrelated edit on this page must
-  // leave the source draft stored.
+  // The other tabs' drafts this visit to edit mode was restored from. A save
+  // or a discard here settles them too. Kept apart from the draft session,
+  // which is dropped whenever no changes are left.
+  const restoredFromRef = useRef<StoredDocumentEditDraft["supersedes"]>(undefined);
+  // Leaving edit mode forgets them: a later, unrelated edit on this page must
+  // leave the source drafts stored.
   useEffect(() => {
-    if (view !== "edit") carriedSupersedesRef.current = undefined;
+    if (view !== "edit") restoredFromRef.current = undefined;
   }, [view]);
   // Uploads of the other tabs' drafts this page removed. Their tab may still
   // be showing them, and no stored draft says so any more.
@@ -449,9 +450,7 @@ function DocumentPageContent({
         markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
         updatedAt: new Date().toISOString(),
         expiresAt: new Date().toISOString(),
-        supersedes: carriedSupersedesRef.current,
       };
-      carriedSupersedesRef.current = undefined;
     }
     const session = draftSessionRef.current;
     return {
@@ -471,6 +470,8 @@ function DocumentPageContent({
         ...(overrides.assetExpiresAt ?? editingAssetExpirations),
       },
       tabId: draftTabIdRef.current || session.tabId,
+      // Stored so this tab still knows them after a reload.
+      supersedes: restoredFromRef.current,
     };
   }
 
@@ -789,7 +790,7 @@ function DocumentPageContent({
       draftHydratedForRef.current = null;
       draftSessionRef.current = null;
       settledDraftAssetIdsRef.current.clear();
-      carriedSupersedesRef.current = undefined;
+      restoredFromRef.current = undefined;
       skipNextDraftSaveRef.current = false;
       draftTabIdRef.current = currentUserId ? documentEditDraftTabId() : null;
       setDocOverride(null);
@@ -875,19 +876,15 @@ function DocumentPageContent({
       // discards them first, a save here is rejected and names the missing images.
       draftSessionRef.current = sameTab
         ? stored
-        : {
-            ...stored,
-            draftId: createDocumentEditDraftId(),
-            tabId: draftTabIdRef.current,
-            // Saving or discarding this copy also settles the draft it came
-            // from, so a reload does not restore that one again.
-            ...(result.status === "restored" && {
-              supersedes: [
-                { tabId: stored.tabId, draftId: stored.draftId, updatedAt: stored.updatedAt },
-                ...(stored.supersedes ?? []),
-              ],
-            }),
-          };
+        : { ...stored, draftId: createDocumentEditDraftId(), tabId: draftTabIdRef.current };
+      // Saving or discarding a copy also settles the draft it came from, so a
+      // reload does not restore that one again.
+      restoredFromRef.current = sameTab || result.status === "expired"
+        ? stored.supersedes
+        : [
+            { tabId: stored.tabId, draftId: stored.draftId, updatedAt: stored.updatedAt },
+            ...(stored.supersedes ?? []),
+          ];
       skipNextDraftSaveRef.current = true;
       restoredDraftRevisionRef.current = draftRevisionRef.current;
       setOriginalContent(stored.baseBody);
@@ -966,7 +963,6 @@ function DocumentPageContent({
             )
             .map((assetId) => discardAsset(name, assetId)),
         );
-        if (existing.supersedes) carriedSupersedesRef.current = existing.supersedes;
       }
       draftSessionRef.current = null;
       setDraftStatus("idle");
@@ -1272,13 +1268,11 @@ function DocumentPageContent({
       setTitleTouched(false);
       setServerTitleConflict(null);
       setSaveConflict(false);
-      const savedSession = draftSessionRef.current;
+      // This save settles them once, below; a draft that carries later edits
+      // must not keep pointing at them.
+      const restoredFrom = restoredFromRef.current;
+      restoredFromRef.current = undefined;
       if (hasFollowupEdits) {
-        // This save settles the superseded drafts once, below; the draft that
-        // carries the later edits must not keep pointing at them.
-        if (savedSession?.supersedes) {
-          draftSessionRef.current = { ...savedSession, supersedes: undefined };
-        }
         // Keep later edits in a new draft whose base is the commit that just
         // succeeded. The accepted snapshot alone is the one being claimed.
         persistEditDraft({
@@ -1321,7 +1315,7 @@ function DocumentPageContent({
       });
       // Only now: the editor cleanup that just ran still had to see these
       // drafts, so it would not delete an upload their tab may be showing.
-      clearSupersededDrafts(savedSession);
+      clearSupersededDrafts(restoredFrom);
       const p = new URLSearchParams(searchParams);
       if (returnReadModeRef.current === "raw") p.set("view", "raw");
       else p.delete("view");
@@ -1417,10 +1411,10 @@ function DocumentPageContent({
 
   // Removes the other tabs' drafts this one was restored from, unless their
   // own tab has written them again since and is therefore still editing.
-  function clearSupersededDrafts(session: StoredDocumentEditDraft | null) {
-    if (!session?.supersedes?.length) return;
-    const stored = listDocumentEditDrafts(session.userId, session.vault, session.document);
-    for (const source of session.supersedes) {
+  function clearSupersededDrafts(sources: StoredDocumentEditDraft["supersedes"]) {
+    if (!sources?.length || !currentUserId || !name || !doc?.path) return;
+    const stored = listDocumentEditDrafts(currentUserId, name, documentIdentity(name, doc));
+    for (const source of sources) {
       const record = stored.find(
         (draft) => draft.tabId === source.tabId && draft.draftId === source.draftId,
       );
@@ -1453,7 +1447,8 @@ function DocumentPageContent({
     );
     // After the discards above, which had to treat these drafts as still
     // referencing their uploads.
-    clearSupersededDrafts(draft);
+    clearSupersededDrafts(restoredFromRef.current);
+    restoredFromRef.current = undefined;
     draftSessionRef.current = null;
     setEditingAssetExpirations({});
     setDraftRecovery(null);
