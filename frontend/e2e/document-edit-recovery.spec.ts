@@ -29,6 +29,11 @@ function expectSameBlockFormattingButtonBounds(
   }
 }
 
+const ONE_PIXEL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+
 type MockOperation = {
   method: "GET" | "POST";
   url: string;
@@ -421,10 +426,7 @@ test.describe("document edit recovery mock contract", () => {
     await input.setInputFiles({
       name: "recovery.png",
       mimeType: "image/png",
-      buffer: Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-        "base64",
-      ),
+      buffer: ONE_PIXEL_PNG,
     });
     await expect(page.getByText("Image upload failed")).toBeVisible();
     await page.getByRole("button", { name: "Retry" }).click();
@@ -509,5 +511,93 @@ test.describe("document edit recovery mock contract", () => {
     await expect(page.getByText("This draft has expired")).toHaveCount(0);
     const state = await operate(request, recovery.operations!.state);
     expect(state.scenario).toBe("document-edit-recovery");
+  });
+
+  // Two pages of one browser context are two tabs of one profile: they share
+  // localStorage, where drafts live, and each has its own sessionStorage,
+  // where the tab identity lives.
+  test("another tab saving without a shared image keeps the upload", async ({ page, request }) => {
+    const recovery = await fixture(request);
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Document body (markdown)" })
+      .fill("Text the first tab wrote before attaching an image");
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Visual", exact: true }).click();
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    const firstTabImage = page.getByRole("button", { name: /Remove image: recovery/ });
+    await expect(firstTabImage).toBeVisible();
+    await expect(page.getByText("Draft saved locally")).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+      status: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    expect(uploaded[0].status).toBe("unclaimed");
+    const assetId = uploaded[0].id;
+
+    const second = await page.context().newPage();
+    const deleteRequests: string[] = [];
+    second.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await second.goto(recovery.identity!.start_url!);
+    await expect(second.getByText("Local draft restored")).toBeVisible();
+    const secondTabImage = second.getByRole("button", { name: /Remove image: recovery/ });
+    await secondTabImage.click();
+    await expect(secondTabImage).toHaveCount(0);
+    await second.getByRole("button", { name: "Save changes" }).click();
+    await expect(second.getByRole("button", { name: "Save changes" })).toHaveCount(0);
+    await expect(second.getByRole("button", { name: "Edit" })).toBeVisible();
+
+    // The editor asks for the delete while the save completes, before the read
+    // view is shown, so a request would have been sent by now.
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+    const afterSave = await operate(request, recovery.operations!.state);
+    expect(afterSave.document.content).not.toContain(assetId);
+    expect(afterSave.assets).toEqual([expect.objectContaining({ id: assetId, status: "unclaimed" })]);
+    await expect(firstTabImage).toBeVisible();
+    expect(
+      await page.evaluate(
+        async (url) => (await fetch(url, { cache: "no-store" })).status,
+        `/api/assets/${assetId}`,
+      ),
+    ).toBe(200);
+  });
+
+  test("discarding a draft restored from a closed tab does not bring it back", async ({
+    page,
+    request,
+  }) => {
+    const draftBody = "Draft left behind by a tab that was closed";
+    const recovery = await fixture(request);
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
+    await page.getByRole("textbox", { name: "Document body (markdown)" }).fill(draftBody);
+    await expect(page.getByText("Draft saved locally")).toBeVisible();
+    const second = await page.context().newPage();
+    // Closing a page does not run the application's unmount cleanup, the same
+    // as closing a real tab.
+    await page.close();
+
+    await second.goto(recovery.identity!.start_url!);
+    await expect(second.getByText("Local draft restored")).toBeVisible();
+    const editor = second.getByRole("textbox", { name: "Document body (markdown)" });
+    await expect(editor).toContainText(draftBody);
+    await second.getByRole("button", { name: "Cancel" }).click();
+    await second.getByRole("button", { name: "Discard changes" }).click();
+    await expect(second.getByRole("button", { name: "Edit" })).toBeVisible();
+
+    await second.goto(recovery.identity!.start_url!);
+    await expect(editor).toContainText("The original body is safe to edit.");
+    await expect(editor).not.toContainText(draftBody);
+    await expect(second.getByText("Local draft restored")).toHaveCount(0);
   });
 });
