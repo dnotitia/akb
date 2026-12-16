@@ -82,6 +82,73 @@ describe('React surfaces', () => {
     unmount()
   })
 
+  async function renderTaskSurface() {
+    let handle: ReturnType<typeof useMarkdownEditor> = null
+    function Surface() {
+      const editor = useMarkdownEditor({
+        initialMarkdown: '- [ ] TASKFOCUS\n  - [x] TASKNESTED\n- [ ] TASKOTHER\n\nparagraph',
+      })
+      useEffect(() => { handle = editor }, [editor])
+      return <MarkdownSurface editor={editor} editable />
+    }
+    const { container } = render(<Surface />)
+    await waitFor(() => expect(container.querySelector('.ProseMirror')).toBeTruthy())
+    const checkbox = (task: string) =>
+      screen.getByRole('checkbox', { name: `Task item checkbox for ${task}` })
+    // ProseMirror reads foreign DOM changes up to 20 ms after they happen,
+    // and deferred focus calls run on later tasks.
+    const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    return { container, editor: getMarkdownEditor(handle)!, checkbox, settle }
+  }
+
+  it('keeps a focused task checkbox in place while the surface maintains its tab stop', async () => {
+    const user = userEvent.setup()
+    const { container, editor, checkbox, settle } = await renderTaskSurface()
+    const taskItems = () => Array.from(container.querySelectorAll('li[data-checked]'))
+    const mounted = taskItems()
+    const keptTaskItems = () => taskItems().map(item => mounted.indexOf(item))
+
+    await settle()
+    expect(keptTaskItems()).toEqual([0, 1, 2])
+
+    const focused = checkbox('TASKFOCUS')
+    focused.focus()
+    // Every transaction makes the surface write the tab stop again.
+    await act(async () => { editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false)) })
+    await settle()
+    expect(keptTaskItems()).toEqual([0, 1, 2])
+    expect(focused).toHaveFocus()
+
+    await user.keyboard(' ')
+    await settle()
+    expect(keptTaskItems()).toEqual([0, 1, 2])
+    expect(focused).toBeChecked()
+    expect(focused).toHaveFocus()
+    expect(editor.getMarkdown()).toContain('- [x] TASKFOCUS')
+  })
+
+  it('leaves focus where it went after a Tab or a task toggle', async () => {
+    const { editor, checkbox, settle } = await renderTaskSurface()
+    await settle()
+
+    // Raw events run back to back, so the next action reaches the page before
+    // any timer the previous one started.
+    editor.view.dom.focus()
+    fireEvent.keyDown(editor.view.dom, { key: 'Tab' })
+    expect(checkbox('TASKFOCUS')).toHaveFocus()
+    fireEvent.keyUp(checkbox('TASKFOCUS'), { key: 'Tab' })
+    checkbox('TASKOTHER').focus()
+    await settle()
+    expect(checkbox('TASKOTHER')).toHaveFocus()
+
+    fireEvent.click(checkbox('TASKOTHER'))
+    expect(checkbox('TASKOTHER')).toBeChecked()
+    checkbox('TASKNESTED').focus()
+    await settle()
+    expect(checkbox('TASKNESTED')).toHaveFocus()
+    expect(editor.getMarkdown()).toContain('- [x] TASKOTHER')
+  })
+
   it('keeps resolved targets when editing unrelated text', async () => {
     const resolve = vi.fn(async (target: string) => ({ target, status: 'available' as const, runtimeUrl: '/resolved' }))
     const resolver = { resolve }

@@ -1255,14 +1255,10 @@ export function MarkdownSurface({
         event.stopImmediatePropagation()
         const pendingFocus = pendingTabFocus
         pendingTabFocus = null
-        const restoreFocus = () => {
-          if (pendingFocus.kind === 'editor') editor.commands.focus()
-          else markdownKeyboardControls(root)[pendingFocus.index]?.focus()
-        }
-        restoreFocus()
-        // Chromium applies native Tab traversal after keyup. One macrotask is
-        // enough to restore the intended embedded control after that traversal.
-        root.ownerDocument.defaultView?.setTimeout(restoreFocus, 0)
+        // Focus now and never from a timer: a later timer would run after the
+        // next key press and pull focus back to this Tab's control.
+        if (pendingFocus.kind === 'editor') editor.commands.focus()
+        else markdownKeyboardControls(root)[pendingFocus.index]?.focus()
         return
       }
 

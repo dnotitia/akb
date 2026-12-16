@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Keep a task checkbox in place while the editor maintains its tab stop.
+  Tabbing into a checkbox, toggling it, or any other editor change rebuilt
+  every task item, which dropped keyboard focus for a few milliseconds and
+  could lose the next key press. Focus after Tab and after a toggle is now
+  set at once instead of from a timer that could pull it back after a later
+  key press.
+
 - Accept Node 24 as well as Node 22, so a pnpm Git dependency installs on
   Node 24. The package `.npmrc` lets npm prepare it although
   `@tiptap/extension-mathematics` still lists KaTeX only up to 0.18.
