@@ -182,6 +182,12 @@ export interface MarkdownEditorProps {
     expirations: Readonly<Record<string, string>>,
   ) => void;
   onUnclaimedAssetIdsChange?: (assetIds: readonly string[]) => void;
+  /**
+   * Asked at cleanup time, never cached: a draft in another browser tab can
+   * share an upload this editor was restored with, and only the caller can
+   * see those drafts.
+   */
+  isAssetReferencedByOtherDraft?: (assetId: string) => boolean;
 }
 
 function MarkdownEditorContent({
@@ -208,6 +214,7 @@ function MarkdownEditorContent({
   initialUnclaimedAssetExpirations = {},
   onAssetExpirationsChange,
   onUnclaimedAssetIdsChange,
+  isAssetReferencedByOtherDraft,
 }: MarkdownEditorProps) {
   const [resolutionMarkdown, setResolutionMarkdown] = React.useState(value);
   const unclaimedAssetIdsRef = React.useRef(new Set(initialUnclaimedAssetIds));
@@ -219,6 +226,7 @@ function MarkdownEditorContent({
   const onUploadingChangeRef = React.useRef(onUploadingChange);
   const onAssetExpirationsChangeRef = React.useRef(onAssetExpirationsChange);
   const onUnclaimedAssetIdsChangeRef = React.useRef(onUnclaimedAssetIdsChange);
+  const isAssetReferencedByOtherDraftRef = React.useRef(isAssetReferencedByOtherDraft);
   const adapters = React.useMemo(
     () => createAkbMarkdownAdapters({ vault, document, commit }),
     [commit, document, vault],
@@ -266,6 +274,12 @@ function MarkdownEditorContent({
     ),
   });
 
+  // A layout effect, declared before the post-save cleanup below, so that
+  // cleanup asks the callback from the same render that reported the save.
+  React.useLayoutEffect(() => {
+    isAssetReferencedByOtherDraftRef.current = isAssetReferencedByOtherDraft;
+  }, [isAssetReferencedByOtherDraft]);
+
   React.useEffect(() => {
     onUploadingChangeRef.current = onUploadingChange;
     onAssetExpirationsChangeRef.current = onAssetExpirationsChange;
@@ -290,7 +304,10 @@ function MarkdownEditorContent({
     (assetId: string) => {
       if (
         !unclaimedAssetIdsRef.current.has(assetId) ||
-        discardingAssetIdsRef.current.has(assetId)
+        discardingAssetIdsRef.current.has(assetId) ||
+        // The server deletes any never-saved upload on request, so the only
+        // protection for another tab's draft is not asking.
+        isAssetReferencedByOtherDraftRef.current?.(assetId)
       )
         return;
       discardingAssetIdsRef.current.add(assetId);
@@ -358,7 +375,10 @@ function MarkdownEditorContent({
     if (claimedAssetIds === null) return;
     const accepted = new Set(claimedAssetIds);
     for (const assetId of unclaimedAssetIdsRef.current) {
-      if (accepted.has(assetId)) {
+      // After a save this editor stops tracking an upload the document now
+      // owns, and one that only another tab's draft still references: that
+      // draft's own cleanup is responsible for it from here on.
+      if (accepted.has(assetId) || isAssetReferencedByOtherDraftRef.current?.(assetId)) {
         unclaimedAssetIdsRef.current.delete(assetId);
         unclaimedAssetExpirationsRef.current.delete(assetId);
       } else discardUnclaimedAsset(assetId);

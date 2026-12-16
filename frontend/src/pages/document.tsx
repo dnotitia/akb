@@ -98,6 +98,7 @@ import {
   createDocumentEditDraftId,
   DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
   DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
+  documentEditDraftStorageKey,
   documentEditDraftTabId,
   loadDocumentEditDraft,
   listDocumentEditDrafts,
@@ -113,6 +114,10 @@ import {
   findDocumentTitleConflict,
   type DocumentTitleConflict,
 } from "@/lib/document-title-conflict";
+import {
+  unavailableImageIdsFromError,
+  unavailableImageMessage,
+} from "@/lib/unavailable-image-reference";
 
 // The shared editor package is lazy-loaded so the read-only path
 // (Rendered / Raw) stays cheap.
@@ -302,6 +307,9 @@ function DocumentPageContent({
   const [uploadingImage, setUploadingImage] = useState(false);
   const [claimedAssetIds, setClaimedAssetIds] = useState<readonly string[] | null>(null);
   const [bodyError, setBodyError] = useState("");
+  // The unavailable-image message last shown. A body edit clears only that
+  // body error; the others stay in view.
+  const unavailableImageErrorRef = useRef("");
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [moveNotice, setMoveNotice] = useState<{ collection: string } | null>(null);
   const [editBaseCommit, setEditBaseCommit] = useState<string | null>(null);
@@ -323,6 +331,19 @@ function DocumentPageContent({
   const editBaseCommitRef = useRef<string | null>(null);
   const draftHydratedForRef = useRef<string | null>(null);
   const draftSessionRef = useRef<StoredDocumentEditDraft | null>(null);
+  // The other tabs' drafts this visit to edit mode was restored from. A save
+  // or a discard here settles them too. Kept apart from the draft session,
+  // which is dropped whenever no changes are left.
+  const restoredFromRef = useRef<StoredDocumentEditDraft["supersedes"]>(undefined);
+  // Leaving edit mode with no unsaved draft forgets them: a later, unrelated
+  // edit on this page must leave the source drafts stored. A draft kept by
+  // "Leave document" is still that restored edit.
+  useEffect(() => {
+    if (view !== "edit" && !draftSessionRef.current) restoredFromRef.current = undefined;
+  }, [view]);
+  // Uploads of the other tabs' drafts this page removed. Their tab may still
+  // be showing them, and no stored draft says so any more.
+  const settledDraftAssetIdsRef = useRef(new Set<string>());
   const draftTabIdRef = useRef<string | null>(null);
   const skipNextDraftSaveRef = useRef(false);
   const restoredDraftRevisionRef = useRef<number | null>(null);
@@ -450,6 +471,8 @@ function DocumentPageContent({
         ...(overrides.assetExpiresAt ?? editingAssetExpirations),
       },
       tabId: draftTabIdRef.current || session.tabId,
+      // Stored so this tab still knows them after a reload.
+      supersedes: restoredFromRef.current,
     };
   }
 
@@ -767,6 +790,8 @@ function DocumentPageContent({
       documentIdentityRef.current = identity;
       draftHydratedForRef.current = null;
       draftSessionRef.current = null;
+      settledDraftAssetIdsRef.current.clear();
+      restoredFromRef.current = undefined;
       skipNextDraftSaveRef.current = false;
       draftTabIdRef.current = currentUserId ? documentEditDraftTabId() : null;
       setDocOverride(null);
@@ -846,13 +871,21 @@ function DocumentPageContent({
     if (result.status === "restored" || result.status === "expired") {
       const stored = result.draft;
       const sameTab = stored.tabId === draftTabIdRef.current;
+      // Another tab's draft is copied, and the copy is stored only once edited
+      // (unedited, it would be restored again after its source was saved). Until
+      // then the source tab cannot see this tab shows the same uploads: if it
+      // discards them first, a save here is rejected and names the missing images.
       draftSessionRef.current = sameTab
         ? stored
-        : {
-            ...stored,
-            draftId: createDocumentEditDraftId(),
-            tabId: draftTabIdRef.current,
-          };
+        : { ...stored, draftId: createDocumentEditDraftId(), tabId: draftTabIdRef.current };
+      // Saving or discarding a copy also settles the draft it came from, so a
+      // reload does not restore that one again.
+      restoredFromRef.current = sameTab || result.status === "expired"
+        ? stored.supersedes
+        : [
+            { tabId: stored.tabId, draftId: stored.draftId, updatedAt: stored.updatedAt },
+            ...(stored.supersedes ?? []),
+          ];
       skipNextDraftSaveRef.current = true;
       restoredDraftRevisionRef.current = draftRevisionRef.current;
       setOriginalContent(stored.baseBody);
@@ -1014,6 +1047,33 @@ function DocumentPageContent({
     },
     [],
   );
+
+  // Another tab that restored this tab's draft removes it when it saves or
+  // discards its copy. While this tab is still editing, put the record back
+  // so a reload keeps the unsaved work and its uploads stay referenced.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      const session = draftSessionRef.current;
+      if (!session || !event.key || event.newValue !== null || !event.oldValue) return;
+      if (
+        event.key !==
+        documentEditDraftStorageKey(
+          session.userId,
+          session.vault,
+          session.document,
+          draftTabIdRef.current || session.tabId,
+          session.draftId,
+        )
+      ) return;
+      try {
+        window.localStorage.setItem(event.key, event.oldValue);
+      } catch {
+        // The draft then remains only in this tab, as for any failed write.
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   // Warn before page navigation (close tab, browser back) when dirty.
   useEffect(() => {
@@ -1209,6 +1269,10 @@ function DocumentPageContent({
       setTitleTouched(false);
       setServerTitleConflict(null);
       setSaveConflict(false);
+      // This save settles them once, below; a draft that carries later edits
+      // must not keep pointing at them.
+      const restoredFrom = restoredFromRef.current;
+      restoredFromRef.current = undefined;
       if (hasFollowupEdits) {
         // Keep later edits in a new draft whose base is the commit that just
         // succeeded. The accepted snapshot alone is the one being claimed.
@@ -1250,6 +1314,9 @@ function DocumentPageContent({
         setSavingBody(false);
         setClaimedAssetIds(assetIdsToClaim);
       });
+      // Only now: the editor cleanup that just ran still had to see these
+      // drafts, so it would not delete an upload their tab may be showing.
+      clearSupersededDrafts(restoredFrom);
       const p = new URLSearchParams(searchParams);
       if (returnReadModeRef.current === "raw") p.set("view", "raw");
       else p.delete("view");
@@ -1274,17 +1341,24 @@ function DocumentPageContent({
         return;
       }
       const status = e instanceof ApiError ? e.status : 0;
+      const unavailableImages = unavailableImageIdsFromError(e);
       // 5xx responses can carry stack traces or SQL fragments — never
       // surface those verbatim. 4xx are intentional API errors so the
       // message is OK to show.
-      const safe =
-        status >= 500
+      const safe = unavailableImages
+        ? unavailableImageMessage(contentToSave, unavailableImages)
+        : status >= 500
           ? "The server hit an error while saving. Please retry."
           : e instanceof Error
             ? e.message
             : "Save failed.";
       setBodyError(safe);
-      setDraftNotice("Your local draft is preserved. Retry when the server is available.");
+      if (unavailableImages) unavailableImageErrorRef.current = safe;
+      setDraftNotice(
+        unavailableImages
+          ? "Your local draft is preserved."
+          : "Your local draft is preserved. Retry when the server is available.",
+      );
     } finally {
       // Always clear the spinner — a post-await setState throwing must not
       // leave the editor stuck on "Saving…".
@@ -1318,9 +1392,11 @@ function DocumentPageContent({
   }
 
   function protectedDraftAssetIds(excludeDraftId?: string): Set<string> {
-    if (!currentUserId || !name || !doc?.path) return new Set();
-    return new Set(
-      listDocumentEditDrafts(
+    const settled = settledDraftAssetIdsRef.current;
+    if (!currentUserId || !name || !doc?.path) return new Set(settled);
+    return new Set([
+      ...settled,
+      ...listDocumentEditDrafts(
         currentUserId,
         name,
         documentIdentity(name, doc),
@@ -1331,7 +1407,22 @@ function DocumentPageContent({
             Date.parse(draft.expiresAt) > Date.now(),
         )
         .flatMap((draft) => draft.assetIds),
-    );
+    ]);
+  }
+
+  // Removes the other tabs' drafts this one was restored from, unless their
+  // own tab has written them again since and is therefore still editing.
+  function clearSupersededDrafts(sources: StoredDocumentEditDraft["supersedes"]) {
+    if (!sources?.length || !currentUserId || !name || !doc?.path) return;
+    const stored = listDocumentEditDrafts(currentUserId, name, documentIdentity(name, doc));
+    for (const source of sources) {
+      const record = stored.find(
+        (draft) => draft.tabId === source.tabId && draft.draftId === source.draftId,
+      );
+      if (!record || record.updatedAt !== source.updatedAt) continue;
+      for (const assetId of record.assetIds) settledDraftAssetIdsRef.current.add(assetId);
+      clearDocumentEditDraft(record);
+    }
   }
 
   async function discardEditDraft() {
@@ -1355,6 +1446,10 @@ function DocumentPageContent({
         .filter((assetId) => !protectedAssets.has(assetId))
         .map((assetId) => discardAsset(name!, assetId)),
     );
+    // After the discards above, which had to treat these drafts as still
+    // referencing their uploads.
+    clearSupersededDrafts(restoredFromRef.current);
+    restoredFromRef.current = undefined;
     draftSessionRef.current = null;
     setEditingAssetExpirations({});
     setDraftRecovery(null);
@@ -1803,6 +1898,9 @@ function DocumentPageContent({
                         onChange={(markdown, assetIds) => {
                           const nextAssetIds = assetIds || [];
                           draftRevisionRef.current += 1;
+                          setBodyError((current) =>
+                            current === unavailableImageErrorRef.current ? "" : current,
+                          );
                           editingSnapshotRef.current = {
                             title: editingTitle,
                             content: markdown,
@@ -1828,6 +1926,8 @@ function DocumentPageContent({
                           setEditingAssetExpirations(expirations);
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
+                        isAssetReferencedByOtherDraft={(assetId) =>
+                          protectedDraftAssetIds(draftSessionRef.current?.draftId).has(assetId)}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
                         readOnly={savingBody || rebasing || !canEdit}
                         vault={name!}

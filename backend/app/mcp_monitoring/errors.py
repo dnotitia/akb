@@ -25,6 +25,7 @@ REASONS = {
     errors.UNIQUE_VIOLATION: "A value violates a uniqueness constraint.",
     errors.VAULT_NAME_UNAVAILABLE: "The requested vault name is unavailable.",
     errors.DOCUMENT_TITLE_CONFLICT: "The document title conflicts with an existing title.",
+    errors.UNAVAILABLE_IMAGE_REFERENCE: "The document references an image the vault cannot serve.",
     errors.EDIT_FAILED: "The requested edit could not be applied.",
     errors.DOCUMENT_IDEMPOTENCY_UNSUPPORTED: "This document operation does not support idempotency.",
     errors.NATIVE_REVISION_SELECTOR_AMBIGUOUS: "The revision selector matches multiple revisions.",

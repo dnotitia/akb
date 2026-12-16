@@ -7,6 +7,12 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- A document write that references an inline image the Vault cannot serve now
+  fails with code `unavailable_image_reference` instead of `invalid_argument`,
+  and lists the image ids in `details.asset_ids`. This holds on REST and on MCP
+  (`akb_put`, `akb_update`, `akb_edit`). The status (422) and the message are
+  unchanged.
+
 - Deleting a Vault while its documents are indexed or written no longer fails
   with a deadlock (HTTP 500). The delete locks the Vault row and then deletes
   the Vault's rows. Several writers locked one of those rows first and needed

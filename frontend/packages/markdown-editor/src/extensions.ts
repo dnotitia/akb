@@ -137,16 +137,11 @@ const MarkdownTaskItem = TaskItem.extend({
           }),
         )
 
-        const focusUpdatedCheckbox = () => {
-          const nextDom = editor.view.nodeDOM(position)
-          const nextCheckbox = nextDom instanceof HTMLElement
-            ? nextDom.querySelector<HTMLInputElement>('input[type="checkbox"]')
-            : null
-          if (nextCheckbox && !nextCheckbox.disabled) nextCheckbox.focus()
-        }
-        const defaultView = editor.view.dom.ownerDocument.defaultView
-        if (defaultView) defaultView.setTimeout(focusUpdatedCheckbox, 0)
-        else focusUpdatedCheckbox()
+        // A pointer toggle does not focus the checkbox by itself, because
+        // mousedown is cancelled above. The update keeps this element, so
+        // focus it now; a timer would run after the next key press and pull
+        // focus back here.
+        checkbox.focus()
       }
       checkbox.addEventListener('change', handleCheckboxChange, true)
 
@@ -197,10 +192,12 @@ const MarkdownTaskItem = TaskItem.extend({
 
           return true
         },
+        // The checkbox is this view's own control, not document content. The
+        // surface writes its tab stop and disabled state after every
+        // transaction; if ProseMirror read those writes as document changes
+        // it would rebuild the task item and drop focus from the checkbox.
         ignoreMutation: mutation =>
-          mutation.type === 'attributes' &&
-          mutation.target === checkbox &&
-          mutation.attributeName === 'aria-label',
+          mutation.type === 'attributes' && mutation.target === checkbox,
         destroy() {
           checkbox.removeEventListener('change', handleCheckboxChange, true)
         },

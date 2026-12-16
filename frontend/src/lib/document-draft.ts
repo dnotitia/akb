@@ -65,6 +65,11 @@ export interface StoredDocumentEditDraft {
   assetIds: string[];
   /** Server-provided expiry per unclaimed attachment, when available. */
   assetExpiresAt?: Record<string, string>;
+  /**
+   * Drafts of other tabs this one was restored from, as they were when read.
+   * Stored so the restoring tab still knows them after a reload.
+   */
+  supersedes?: Array<{ tabId: string; draftId: string; updatedAt: string }>;
   editorVersion: typeof DOCUMENT_EDIT_DRAFT_EDITOR_VERSION;
   markdownProfile: typeof DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE;
   updatedAt: string;
@@ -189,6 +194,16 @@ function recordLooksLikeEditDraft(value: unknown): value is StoredDocumentEditDr
       !Array.isArray(draft.assetExpiresAt) &&
       Object.entries(draft.assetExpiresAt).every(
         ([assetId, expiresAt]) => typeof assetId === "string" && typeof expiresAt === "string",
+      )
+    )) &&
+    (draft.supersedes === undefined || (
+      Array.isArray(draft.supersedes) &&
+      draft.supersedes.every(
+        (source) =>
+          !!source &&
+          typeof source.tabId === "string" &&
+          typeof source.draftId === "string" &&
+          typeof source.updatedAt === "string",
       )
     )) &&
     typeof draft.updatedAt === "string" &&

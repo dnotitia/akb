@@ -435,6 +435,65 @@ describe("MarkdownEditor image insertion", () => {
     expect(apiMocks.discardAsset).not.toHaveBeenCalled();
   });
 
+  it("keeps an upload another draft references and stops tracking it after save", async () => {
+    const unreferenced = "59acbf03-c67e-43b8-b512-c91d469950bf";
+    const onUnclaimedAssetIdsChange = vi.fn();
+    const props = {
+      value: "Draft",
+      vault: "team",
+      onUnclaimedAssetIdsChange,
+      isAssetReferencedByOtherDraft: (assetId: string) => assetId === ASSET_ID,
+    };
+    const { rerender, unmount } = render(
+      <MarkdownEditor {...props} initialUnclaimedAssetIds={[ASSET_ID, unreferenced]} />,
+    );
+
+    rerender(<MarkdownEditor {...props} claimedAssetIds={[]} />);
+
+    await waitFor(() =>
+      expect(apiMocks.discardAsset).toHaveBeenCalledWith("team", unreferenced),
+    );
+    // Nothing is left for this editor to report as unsaved work.
+    await waitFor(() => expect(onUnclaimedAssetIdsChange).toHaveBeenLastCalledWith([]));
+    unmount();
+    await Promise.resolve();
+    expect(apiMocks.discardAsset).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks about other drafts at cleanup time, not when the upload was first seen", async () => {
+    const first = render(
+      <MarkdownEditor
+        value="Draft"
+        vault="team"
+        initialUnclaimedAssetIds={[ASSET_ID]}
+        isAssetReferencedByOtherDraft={() => false}
+      />,
+    );
+    // Another tab restores this draft before the save is accepted.
+    first.rerender(
+      <MarkdownEditor
+        value="Draft"
+        vault="team"
+        claimedAssetIds={[]}
+        isAssetReferencedByOtherDraft={() => true}
+      />,
+    );
+    first.unmount();
+
+    const second = render(
+      <MarkdownEditor
+        value="Draft"
+        vault="team"
+        initialUnclaimedAssetIds={[ASSET_ID]}
+        isAssetReferencedByOtherDraft={() => true}
+      />,
+    );
+    second.unmount();
+
+    await Promise.resolve();
+    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
+  });
+
   it("retries the failed image and every remaining file in a batch", async () => {
     const ids = [
       "4f18f05e-d1cf-44ce-a39e-74737fb88e7c",

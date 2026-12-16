@@ -17,7 +17,7 @@ from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from app.config import settings
 from app.db.postgres import get_pool
-from app.exceptions import AKBError, NotFoundError, ValidationError
+from app.exceptions import AKBError, NotFoundError, UnavailableImageReferenceError
 from app.repositories import vault_files_repo
 from app.repositories.vault_files_repo import DocumentAssetOwner
 from app.repositories.vault_repo import lock_vault_for_child_write
@@ -205,9 +205,7 @@ async def claim_document_assets(
     if previous_asset_ids is not None:
         required = asset_ids - previous_asset_ids
     if not required.issubset(found):
-        raise ValidationError(
-            "Document contains an unavailable image reference; upload the image to this vault first"
-        )
+        raise UnavailableImageReferenceError(required - found)
     return found
 
 
@@ -223,9 +221,7 @@ async def claim_document_asset_ids(
         conn, vault_id, asset_ids, strict=strict,
     )
     if strict and found != asset_ids:
-        raise ValidationError(
-            "Document contains an unavailable image reference; upload the image to this vault first"
-        )
+        raise UnavailableImageReferenceError(asset_ids - found)
     return found
 
 
