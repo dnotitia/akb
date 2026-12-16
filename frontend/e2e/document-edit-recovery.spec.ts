@@ -731,4 +731,118 @@ test.describe("document edit recovery mock contract", () => {
     await expect(editor).toContainText("The original body is safe to edit.");
     await expect(second.getByText("Local draft restored")).toHaveCount(0);
   });
+
+  test("undo brings back an image removed from an otherwise unchanged document", async ({
+    page,
+    request,
+  }) => {
+    const recovery = await fixture(request);
+    const deleteRequests: string[] = [];
+    page.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    const image = page.getByRole("button", { name: /Remove image: recovery/ });
+    await expect(image).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    const assetId = uploaded[0].id;
+
+    await image.click();
+    await expect(image).toHaveCount(0);
+    // The body equals the saved text again, so no draft is left to store.
+    await expect(page.getByText("No changes", { exact: true })).toBeVisible();
+    await page.getByRole("textbox", { name: "Document body (markdown)" }).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(image).toBeVisible();
+
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+    const afterUndo = await operate(request, recovery.operations!.state);
+    expect(afterUndo.assets).toEqual([
+      expect.objectContaining({ id: assetId, status: "unclaimed" }),
+    ]);
+    expect(
+      await page.evaluate(
+        async (url) => (await fetch(url, { cache: "no-store" })).status,
+        `/api/assets/${assetId}`,
+      ),
+    ).toBe(200);
+  });
+
+  // A browser's Duplicate Tab copies sessionStorage, so the copy has the tab
+  // identity of the tab it was made from and restores that tab's own draft.
+  test("discarding in a duplicated tab keeps the upload the original tab shows", async ({
+    page,
+    request,
+  }) => {
+    const recovery = await fixture(request);
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Markdown", exact: true }).click();
+    await page
+      .getByRole("textbox", { name: "Document body (markdown)" })
+      .fill("Text the original tab wrote before attaching an image");
+    await page.getByRole("button", { name: /^Editor mode:/ }).click();
+    await page.getByRole("menuitemradio", { name: "Visual", exact: true }).click();
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    const originalTabImage = page.getByRole("button", { name: /Remove image: recovery/ });
+    await expect(originalTabImage).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    const assetId = uploaded[0].id;
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (id) => Object.values(localStorage).some((value) => value.includes(id)),
+          assetId,
+        ),
+      )
+      .toBe(true);
+    const tabId = await page.evaluate(() => sessionStorage.getItem("akb:document-edit-tab-id"));
+    expect(tabId).toBeTruthy();
+
+    const duplicate = await page.context().newPage();
+    await duplicate.addInitScript(
+      (id) => sessionStorage.setItem("akb:document-edit-tab-id", id),
+      tabId!,
+    );
+    const deleteRequests: string[] = [];
+    duplicate.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await duplicate.goto(recovery.identity!.start_url!);
+    await expect(duplicate.getByText("Local draft restored")).toBeVisible();
+    await expect(duplicate.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
+    await duplicate.getByRole("button", { name: "Cancel" }).click();
+    await duplicate.getByRole("button", { name: "Discard changes" }).click();
+    await expect(duplicate.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+    // The renders that follow the discard are where a delete would be sent.
+    await duplicate.waitForTimeout(500);
+
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+    const afterDiscard = await operate(request, recovery.operations!.state);
+    expect(afterDiscard.assets).toEqual([
+      expect.objectContaining({ id: assetId, status: "unclaimed" }),
+    ]);
+    await expect(originalTabImage).toBeVisible();
+    expect(
+      await page.evaluate(
+        async (url) => (await fetch(url, { cache: "no-store" })).status,
+        `/api/assets/${assetId}`,
+      ),
+    ).toBe(200);
+  });
 });
