@@ -210,9 +210,7 @@ describe("DocumentPage uploads shared with another tab's draft", () => {
     await waitFor(() => expect(updateDocument).toHaveBeenCalledTimes(1));
     expect(vi.mocked(updateDocument).mock.calls[0][2].content).not.toContain(ASSET_ID);
     await screen.findByRole("button", { name: "Edit" });
-    // Give the editor's post-save and unmount cleanup time to issue a delete.
-    // The negative assertion on discardAsset below depends on this wait.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
 
     expect(discardAsset).not.toHaveBeenCalled();
     // The other tab's draft was unchanged since this tab restored it, so the
@@ -270,8 +268,7 @@ describe("DocumentPage uploads shared with another tab's draft", () => {
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await user.click(await screen.findByRole("button", { name: "Discard changes" }));
     await screen.findByRole("button", { name: "Edit" });
-    // The negative assertion on discardAsset below depends on this wait.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await settle();
 
     expect(discardAsset).not.toHaveBeenCalled();
     // Unchanged since the restore, so the discard removes it as well.

@@ -1302,8 +1302,8 @@ function DocumentPageContent({
         setSavingBody(false);
         setClaimedAssetIds(assetIdsToClaim);
       });
-      // Only now: the editor cleanup that just ran still had to see these
-      // drafts, so it would not delete an upload their tab may be showing.
+      // The save settles the drafts this edit was restored from. Their uploads
+      // came in with the restore, so the editor cleanup above kept them.
       clearSupersededDrafts(restoredFrom);
       const p = new URLSearchParams(searchParams);
       if (returnReadModeRef.current === "raw") p.set("view", "raw");
@@ -1435,8 +1435,8 @@ function DocumentPageContent({
         .filter((assetId) => !protectedAssets.has(assetId))
         .map((assetId) => discardAsset(name!, assetId)),
     );
-    // After the discards above, which had to treat these drafts as still
-    // referencing their uploads.
+    // The discard settles the drafts this edit was restored from. Their
+    // uploads came in with the restore, so the deletes above skipped them.
     clearSupersededDrafts(restoredFromRef.current);
     restoredFromRef.current = undefined;
     draftSessionRef.current = null;

@@ -826,7 +826,7 @@ test.describe("document edit recovery mock contract", () => {
     await duplicate.goto(recovery.identity!.start_url!);
     await expect(duplicate.getByText("Local draft restored")).toBeVisible();
     await expect(duplicate.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
-    await duplicate.getByRole("button", { name: "Cancel" }).click();
+    await duplicate.getByRole("button", { name: "Cancel", exact: true }).click();
     await duplicate.getByRole("button", { name: "Discard changes" }).click();
     await expect(duplicate.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
     // The renders that follow the discard are where a delete would be sent.
