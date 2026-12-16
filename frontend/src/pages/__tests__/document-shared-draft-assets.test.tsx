@@ -7,12 +7,14 @@ import { VaultRefreshProvider } from "@/contexts/vault-refresh-context";
 import { CurrentUserProvider } from "@/contexts/current-user-context";
 import { ResourceNavigationProvider } from "@/contexts/resource-navigation-context";
 import DocumentPage from "@/pages/document";
+import { DocumentCreateDialog } from "@/components/document-create-dialog";
 import {
   DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
   DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
   documentEditDraftStorageKey,
   documentEditDraftTabId,
   listDocumentEditDrafts,
+  saveDocumentDraft,
   saveDocumentEditDraft,
 } from "@/lib/document-draft";
 
@@ -24,6 +26,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     ...actual,
     getDocument: vi.fn(),
     updateDocument: vi.fn(),
+    putDocument: vi.fn(),
     discardAsset: vi.fn(),
     uploadAsset: vi.fn(),
     getAssetBlob: vi.fn(),
@@ -44,6 +47,7 @@ import {
   getDocumentHistoryWithFallback,
   getRelations,
   getVaultInfo,
+  putDocument,
   updateDocument,
   uploadAsset,
 } from "@/lib/api";
@@ -368,6 +372,46 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     expect(otherTabDraft()).toEqual(expect.objectContaining({ assetIds: [ASSET_ID] }));
   });
 
+  it("builds no draft for the moved document from the previous document's unsaved body", async () => {
+    const user = userEvent.setup();
+    const { queryClient } = renderEditor();
+    await user.type(await screen.findByRole("textbox", { name: "Document body (markdown)" }), " dirty");
+    await screen.findByText("Draft saved locally");
+    const movedKeyPrefix = `${documentEditDraftStorageKey(USER.user_id, "v", "v:notes/moved.md", "", "").slice(0, -2)}:`;
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+
+    vi.mocked(getDocument).mockResolvedValue({
+      path: "notes/moved.md",
+      title: "DocTitle",
+      content: BASE_BODY,
+      current_commit: "moved-commit",
+      type: null,
+      status: null,
+      tags: [],
+      is_public: false,
+      public_slug: null,
+      created_by: null,
+      updated_at: null,
+    });
+    await act(() => queryClient.refetchQueries({ queryKey: ["document"] }));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("DocTitle"),
+    );
+    await settle();
+
+    // In the commit that changes the identity the page state still holds the
+    // previous document's edited body; a draft built from it would belong to
+    // the moved document, and its own clean state would then remove it.
+    const touchesMoved = ([key]: unknown[]) => String(key).startsWith(movedKeyPrefix);
+    const written = setItem.mock.calls.filter(touchesMoved);
+    const removed = removeItem.mock.calls.filter(touchesMoved);
+    setItem.mockRestore();
+    removeItem.mockRestore();
+    expect(written).toEqual([]);
+    expect(removed).toEqual([]);
+  });
+
   it("keeps an upload whose image was removed, so undo can bring it back", async () => {
     const { container } = renderEditor();
     await uploadImage(container);
@@ -458,5 +502,49 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     await waitFor(() => expect(updateDocument).toHaveBeenCalledTimes(1));
     expect(JSON.stringify(vi.mocked(updateDocument).mock.calls[0][2])).not.toContain(ASSET_ID);
     await waitFor(() => expect(discardAsset).toHaveBeenCalledWith("v", ASSET_ID));
+  });
+});
+
+describe("DocumentCreateDialog uploads of a restored new-document draft", () => {
+  it("keeps an upload that came in with the restored draft when the document is created without it", async () => {
+    const user = userEvent.setup();
+    vi.mocked(putDocument).mockResolvedValue({ path: "notes/restored-note.md" } as never);
+    // The stored new-document draft is shared by every tab, so the tab that
+    // made this upload may still be showing it.
+    saveDocumentDraft({
+      userId: USER.user_id,
+      vault: "v",
+      title: "Restored note",
+      collection: "notes",
+      type: "note",
+      domain: "",
+      summary: "",
+      tags: [],
+      body: `Restored body\n\n![diagram](/api/assets/${ASSET_ID})`,
+      assetIds: [ASSET_ID],
+      assetExpiresAt: {},
+    });
+    const onCreated = vi.fn();
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <CurrentUserProvider user={USER}>
+            <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
+              <DocumentCreateDialog open vault="v" initialCollection="notes" onOpenChange={vi.fn()} onCreated={onCreated} />
+            </VaultRefreshProvider>
+          </CurrentUserProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByRole("img", { name: "diagram" }, { timeout: 5_000 });
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await waitFor(() => expect(screen.queryByRole("img", { name: "diagram" })).toBeNull());
+    await user.click(screen.getByRole("button", { name: "Create document" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith("notes/restored-note.md"));
+    expect(vi.mocked(putDocument).mock.calls[0][0].content).not.toContain(ASSET_ID);
+    await settle();
+
+    expect(discardAsset).not.toHaveBeenCalled();
   });
 });
