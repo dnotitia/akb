@@ -1035,7 +1035,8 @@ function DocumentPageContent({
 
   // Another tab that restored this tab's draft removes it when it saves or
   // discards its copy. While this tab is still editing, put the record back
-  // so a reload keeps the unsaved work and its uploads stay referenced.
+  // so a reload keeps the unsaved work and its uploads stay referenced. A
+  // record this tab wrote after the removal is newer, so it stays.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       const session = draftSessionRef.current;
@@ -1051,7 +1052,9 @@ function DocumentPageContent({
         )
       ) return;
       try {
-        window.localStorage.setItem(event.key, event.oldValue);
+        if (window.localStorage.getItem(event.key) === null) {
+          window.localStorage.setItem(event.key, event.oldValue);
+        }
       } catch {
         // The draft then remains only in this tab, as for any failed write.
       }

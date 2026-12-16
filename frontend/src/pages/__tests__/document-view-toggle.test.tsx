@@ -2195,6 +2195,27 @@ describe("DocumentPage view toggle", () => {
     },
   );
 
+  it("does not put back a removed draft over a newer one this tab wrote meanwhile", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    await user.type(
+      await screen.findByRole("textbox", { name: "Document body (markdown)" }),
+      " still editing",
+    );
+    await screen.findByText("Draft saved locally");
+    const [draft] = listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md");
+    const key = documentEditDraftStorageKey(draft.userId, draft.vault, draft.document, draft.tabId, draft.draftId);
+    const oldValue = localStorage.getItem(key)!;
+    // Another tab removed the record, and this tab's next write landed before
+    // the removal's event arrived.
+    const newer = JSON.stringify({ ...JSON.parse(oldValue), body: "newer body" });
+    localStorage.setItem(key, newer);
+    window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue: null }));
+
+    expect(localStorage.getItem(key)).toBe(newer);
+  });
+
   it("settles the source draft when its restored copy is edited back to the server text, edited again and saved", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
