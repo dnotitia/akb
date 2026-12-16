@@ -63,7 +63,7 @@ const USER = {
   key_class: null,
 };
 
-function seedDraft(tabId: string) {
+function seedDraft(tabId: string, editedBody = `${BASE_BODY} with a local edit`) {
   saveDocumentEditDraft({
     draftId: `${tabId}-draft`,
     tabId,
@@ -74,7 +74,7 @@ function seedDraft(tabId: string) {
     baseTitle: "DocTitle",
     baseBody: BASE_BODY,
     title: "DocTitle",
-    body: `${BASE_BODY} with a local edit\n\n![diagram](/api/assets/${ASSET_ID})`,
+    body: `${editedBody}\n\n![diagram](/api/assets/${ASSET_ID})`,
     assetIds: [ASSET_ID],
     editorVersion: DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
     markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
@@ -100,7 +100,7 @@ function NavigationProbe() {
 
 function renderEditor(url = "/vault/v/doc/notes%2Fhello.md?view=edit") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return render(
+  const result = render(
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[url]}>
         <CurrentUserProvider user={USER}>
@@ -116,6 +116,7 @@ function renderEditor(url = "/vault/v/doc/notes%2Fhello.md?view=edit") {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { ...result, queryClient };
 }
 
 // Uploads one image through the real editor's file picker.
@@ -333,6 +334,41 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     expect(listDocumentEditDrafts(USER.user_id, "v", second)).toEqual([
       expect.objectContaining({ draftId: "second-draft", assetIds: [ASSET_ID] }),
     ]);
+  });
+
+  it("keeps another tab's upload when the document is moved while this tab shows no changes", async () => {
+    seedDraft(OTHER_TAB, BASE_BODY);
+    const { queryClient } = renderEditor();
+
+    expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
+    await screen.findByRole("img", { name: "diagram" });
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await screen.findByText("No changes");
+    await settle();
+    expect(discardAsset).not.toHaveBeenCalled();
+
+    // The document is moved elsewhere, so the page now shows another path.
+    vi.mocked(getDocument).mockResolvedValue({
+      path: "notes/moved.md",
+      title: "DocTitle",
+      content: BASE_BODY,
+      current_commit: "moved-commit",
+      type: null,
+      status: null,
+      tags: [],
+      is_public: false,
+      public_slug: null,
+      created_by: null,
+      updated_at: null,
+    });
+    await act(() => queryClient.refetchQueries({ queryKey: ["document"] }));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("DocTitle"),
+    );
+    await settle();
+
+    expect(discardAsset).not.toHaveBeenCalled();
+    expect(otherTabDraft()).toEqual(expect.objectContaining({ assetIds: [ASSET_ID] }));
   });
 
   it("keeps an upload whose image was removed, so undo can bring it back", async () => {

@@ -327,6 +327,12 @@ function DocumentPageContent({
   const hydratedKey = useRef<number | null>(null);
   const editorHydrationModeRef = useRef<"server" | "draft">("server");
   const documentIdentityRef = useRef<string | null>(null);
+  // Set from the commit where the document identity changed until the editor
+  // for the new document has mounted. Nothing in that window belongs to the
+  // new document: the page state still holds the previous one, so no draft is
+  // built from it, and the editor that unmounts was editing it, so it deletes
+  // nothing.
+  const identityChangingRef = useRef(false);
   const hydratedDocumentSnapshotRef = useRef<unknown>(null);
   const editBaseCommitRef = useRef<string | null>(null);
   const draftHydratedForRef = useRef<string | null>(null);
@@ -410,6 +416,7 @@ function DocumentPageContent({
     // mock editor has no mount event and otherwise makes clear() rewrite the
     // OCC base to an empty string).
     hydratedKey.current = editorKey;
+    identityChangingRef.current = false;
   }, [editorKey]);
 
   function setBaseCommit(commit: string | null) {
@@ -790,6 +797,7 @@ function DocumentPageContent({
 
     if (identityChanged) {
       documentIdentityRef.current = identity;
+      identityChangingRef.current = true;
       draftHydratedForRef.current = null;
       draftSessionRef.current = null;
       inheritedAssetIdsRef.current.clear();
@@ -939,8 +947,7 @@ function DocumentPageContent({
     }
     if (!isDirty) {
       // Only the stored draft goes. Its uploads stay: undo can bring a removed
-      // image back, and after a move to another document this session can
-      // still hold the previous document's uploads.
+      // image back.
       if (draftSessionRef.current) clearDocumentEditDraft(draftSessionRef.current);
       draftSessionRef.current = null;
       setDraftStatus("idle");
@@ -986,6 +993,7 @@ function DocumentPageContent({
   useEffect(() => {
     if (
       view !== "edit" ||
+      identityChangingRef.current ||
       !isDirty ||
       draftStatus === "expired" ||
       draftStatus === "incompatible" ||
@@ -1905,6 +1913,7 @@ function DocumentPageContent({
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
                         isUploadKeptElsewhere={(assetId) =>
+                          identityChangingRef.current ||
                           protectedDraftAssetIds(draftSessionRef.current?.draftId).has(assetId)}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
                         readOnly={savingBody || rebasing || !canEdit}
