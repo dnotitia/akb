@@ -435,14 +435,14 @@ describe("MarkdownEditor image insertion", () => {
     expect(apiMocks.discardAsset).not.toHaveBeenCalled();
   });
 
-  it("keeps an upload another draft references and stops tracking it after save", async () => {
+  it("keeps an upload that is kept elsewhere and stops tracking it after save", async () => {
     const unreferenced = "59acbf03-c67e-43b8-b512-c91d469950bf";
     const onUnclaimedAssetIdsChange = vi.fn();
     const props = {
       value: "Draft",
       vault: "team",
       onUnclaimedAssetIdsChange,
-      isAssetReferencedByOtherDraft: (assetId: string) => assetId === ASSET_ID,
+      isUploadKeptElsewhere: (assetId: string) => assetId === ASSET_ID,
     };
     const { rerender, unmount } = render(
       <MarkdownEditor {...props} initialUnclaimedAssetIds={[ASSET_ID, unreferenced]} />,
@@ -460,13 +460,13 @@ describe("MarkdownEditor image insertion", () => {
     expect(apiMocks.discardAsset).toHaveBeenCalledTimes(1);
   });
 
-  it("asks about other drafts at cleanup time, not when the upload was first seen", async () => {
+  it("asks whether an upload is kept elsewhere at cleanup time, not when it was first seen", async () => {
     const first = render(
       <MarkdownEditor
         value="Draft"
         vault="team"
         initialUnclaimedAssetIds={[ASSET_ID]}
-        isAssetReferencedByOtherDraft={() => false}
+        isUploadKeptElsewhere={() => false}
       />,
     );
     // Another tab restores this draft before the save is accepted.
@@ -475,7 +475,7 @@ describe("MarkdownEditor image insertion", () => {
         value="Draft"
         vault="team"
         claimedAssetIds={[]}
-        isAssetReferencedByOtherDraft={() => true}
+        isUploadKeptElsewhere={() => true}
       />,
     );
     first.unmount();
@@ -485,7 +485,7 @@ describe("MarkdownEditor image insertion", () => {
         value="Draft"
         vault="team"
         initialUnclaimedAssetIds={[ASSET_ID]}
-        isAssetReferencedByOtherDraft={() => true}
+        isUploadKeptElsewhere={() => true}
       />,
     );
     second.unmount();

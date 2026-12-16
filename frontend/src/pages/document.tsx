@@ -341,9 +341,11 @@ function DocumentPageContent({
   useEffect(() => {
     if (view !== "edit" && !draftSessionRef.current) restoredFromRef.current = undefined;
   }, [view]);
-  // Uploads of the other tabs' drafts this page removed. Their tab may still
-  // be showing them, and no stored draft says so any more.
-  const settledDraftAssetIdsRef = useRef(new Set<string>());
+  // Uploads that came in with a restored draft. This page never deletes them:
+  // the tab that made them may still be showing them, and a duplicated tab
+  // restores its source's draft under the same tab and draft id. The server
+  // expires an upload nobody saves.
+  const inheritedAssetIdsRef = useRef(new Set<string>());
   const draftTabIdRef = useRef<string | null>(null);
   const skipNextDraftSaveRef = useRef(false);
   const restoredDraftRevisionRef = useRef<number | null>(null);
@@ -790,7 +792,7 @@ function DocumentPageContent({
       documentIdentityRef.current = identity;
       draftHydratedForRef.current = null;
       draftSessionRef.current = null;
-      settledDraftAssetIdsRef.current.clear();
+      inheritedAssetIdsRef.current.clear();
       restoredFromRef.current = undefined;
       skipNextDraftSaveRef.current = false;
       draftTabIdRef.current = currentUserId ? documentEditDraftTabId() : null;
@@ -870,6 +872,7 @@ function DocumentPageContent({
 
     if (result.status === "restored" || result.status === "expired") {
       const stored = result.draft;
+      for (const assetId of stored.assetIds) inheritedAssetIdsRef.current.add(assetId);
       const sameTab = stored.tabId === draftTabIdRef.current;
       // Another tab's draft is copied, and the copy is stored only once edited
       // (unedited, it would be restored again after its source was saved). Until
@@ -908,22 +911,6 @@ function DocumentPageContent({
           ? "This draft has expired. Its text is kept for copying; attached images may no longer be available."
           : "Local draft restored",
       );
-      if (result.status === "expired") {
-        const protectedAssetIds = new Set(
-          listDocumentEditDrafts(currentUserId, name, identity)
-            .filter(
-              (draft) =>
-                draft.draftId !== stored.draftId &&
-                Date.parse(draft.expiresAt) > Date.now(),
-            )
-            .flatMap((draft) => draft.assetIds),
-        );
-        void Promise.allSettled(
-          stored.assetIds
-            .filter((assetId) => !protectedAssetIds.has(assetId))
-            .map((assetId) => discardAsset(name, assetId)),
-        );
-      }
     } else if (result.status === "incompatible") {
       setDraftStatus("incompatible");
       setDraftNotice(
@@ -951,20 +938,10 @@ function DocumentPageContent({
       return;
     }
     if (!isDirty) {
-      const existing = draftSessionRef.current;
-      if (existing) {
-        clearDocumentEditDraft(existing);
-        const currentAssets = new Set(editingAssetIds);
-        const protectedAssets = protectedDraftAssetIds(existing.draftId);
-        void Promise.allSettled(
-          existing.assetIds
-            .filter(
-              (assetId) =>
-                !currentAssets.has(assetId) && !protectedAssets.has(assetId),
-            )
-            .map((assetId) => discardAsset(name, assetId)),
-        );
-      }
+      // Only the stored draft goes. Its uploads stay: undo can bring a removed
+      // image back, and after a move to another document this session can
+      // still hold the previous document's uploads.
+      if (draftSessionRef.current) clearDocumentEditDraft(draftSessionRef.current);
       draftSessionRef.current = null;
       setDraftStatus("idle");
       setDraftNotice("");
@@ -1391,11 +1368,13 @@ function DocumentPageContent({
     setView(returnReadModeRef.current);
   }
 
+  // The uploads this page must not delete: those that came in with a restored
+  // draft, and those another stored draft references.
   function protectedDraftAssetIds(excludeDraftId?: string): Set<string> {
-    const settled = settledDraftAssetIdsRef.current;
-    if (!currentUserId || !name || !doc?.path) return new Set(settled);
+    const inherited = inheritedAssetIdsRef.current;
+    if (!currentUserId || !name || !doc?.path) return new Set(inherited);
     return new Set([
-      ...settled,
+      ...inherited,
       ...listDocumentEditDrafts(
         currentUserId,
         name,
@@ -1420,7 +1399,6 @@ function DocumentPageContent({
         (draft) => draft.tabId === source.tabId && draft.draftId === source.draftId,
       );
       if (!record || record.updatedAt !== source.updatedAt) continue;
-      for (const assetId of record.assetIds) settledDraftAssetIdsRef.current.add(assetId);
       clearDocumentEditDraft(record);
     }
   }
@@ -1926,7 +1904,7 @@ function DocumentPageContent({
                           setEditingAssetExpirations(expirations);
                         }}
                         onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
-                        isAssetReferencedByOtherDraft={(assetId) =>
+                        isUploadKeptElsewhere={(assetId) =>
                           protectedDraftAssetIds(draftSessionRef.current?.draftId).has(assetId)}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
                         readOnly={savingBody || rebasing || !canEdit}

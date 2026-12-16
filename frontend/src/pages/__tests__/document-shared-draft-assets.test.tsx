@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { VaultRefreshProvider } from "@/contexts/vault-refresh-context";
 import { CurrentUserProvider } from "@/contexts/current-user-context";
@@ -10,6 +10,7 @@ import DocumentPage from "@/pages/document";
 import {
   DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
   DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
+  documentEditDraftStorageKey,
   documentEditDraftTabId,
   listDocumentEditDrafts,
   saveDocumentEditDraft,
@@ -24,6 +25,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
     getDocument: vi.fn(),
     updateDocument: vi.fn(),
     discardAsset: vi.fn(),
+    uploadAsset: vi.fn(),
     getAssetBlob: vi.fn(),
     getAttachmentMetadata: vi.fn(),
     getVaultInfo: vi.fn(),
@@ -43,6 +45,7 @@ import {
   getRelations,
   getVaultInfo,
   updateDocument,
+  uploadAsset,
 } from "@/lib/api";
 
 const ASSET_ID = "6d04dc8a-0302-4a85-a314-e7485ff5a610";
@@ -60,10 +63,10 @@ const USER = {
   key_class: null,
 };
 
-function seedOtherTabDraft() {
+function seedDraft(tabId: string) {
   saveDocumentEditDraft({
-    draftId: "other-tab-draft",
-    tabId: OTHER_TAB,
+    draftId: `${tabId}-draft`,
+    tabId,
     userId: USER.user_id,
     vault: "v",
     document: DOCUMENT,
@@ -78,20 +81,32 @@ function seedOtherTabDraft() {
   });
 }
 
+function seedOtherTabDraft() {
+  seedDraft(OTHER_TAB);
+}
+
 function otherTabDraft() {
   return listDocumentEditDrafts(USER.user_id, "v", DOCUMENT).find(
     (draft) => draft.tabId === OTHER_TAB,
   );
 }
 
-function renderEditor() {
+let navigateTo: (to: string) => void = () => {};
+function NavigationProbe() {
+  const navigate = useNavigate();
+  navigateTo = navigate;
+  return null;
+}
+
+function renderEditor(url = "/vault/v/doc/notes%2Fhello.md?view=edit") {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter initialEntries={["/vault/v/doc/notes%2Fhello.md?view=edit"]}>
+      <MemoryRouter initialEntries={[url]}>
         <CurrentUserProvider user={USER}>
           <VaultRefreshProvider refetchVaults={vi.fn()} refetchTree={vi.fn()}>
             <ResourceNavigationProvider>
+              <NavigationProbe />
               <Routes>
                 <Route path="/vault/:name/doc/:id" element={<DocumentPage />} />
               </Routes>
@@ -101,6 +116,21 @@ function renderEditor() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+}
+
+// Uploads one image through the real editor's file picker.
+async function uploadImage(container: HTMLElement) {
+  await screen.findByRole("textbox", { name: "Document body (markdown)" });
+  fireEvent.change(container.querySelector('input[type="file"]')!, {
+    target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
+  });
+  await screen.findByRole("img", { name: "diagram" });
+}
+
+// A delete is sent from an effect or an unmount cleanup, so the negative
+// assertions on discardAsset depend on this wait.
+function settle() {
+  return new Promise((resolve) => setTimeout(resolve, 50));
 }
 
 function leavingIsBlocked() {
@@ -129,6 +159,13 @@ beforeEach(() => {
     commit_hash: "saved-commit",
   } as never);
   vi.mocked(discardAsset).mockResolvedValue(undefined);
+  vi.mocked(uploadAsset).mockResolvedValue({
+    id: ASSET_ID,
+    url: `/api/assets/${ASSET_ID}`,
+    name: "diagram.png",
+    mime_type: "image/png",
+    size_bytes: 5,
+  } as never);
   vi.mocked(getAssetBlob).mockResolvedValue(new Blob(["image"], { type: "image/png" }));
   vi.mocked(getAttachmentMetadata).mockResolvedValue({ status: "pending" } as never);
   vi.mocked(getVaultInfo).mockResolvedValue({ role: "writer" } as never);
@@ -238,5 +275,155 @@ describe("DocumentPage uploads shared with another tab's draft", () => {
     expect(discardAsset).not.toHaveBeenCalled();
     // Unchanged since the restore, so the discard removes it as well.
     expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
+  });
+});
+
+describe("DocumentPage deletes only the uploads made during this visit", () => {
+  it("keeps the upload of a draft left behind when the page moves to another document", async () => {
+    const user = userEvent.setup();
+    const second = "v:notes/second.md";
+    vi.mocked(getDocument).mockImplementation(async (_vault: string, id: string) => {
+      const isSecond = id.includes("second");
+      return {
+        path: isSecond ? "notes/second.md" : "notes/hello.md",
+        title: isSecond ? "Second" : "DocTitle",
+        content: isSecond ? "Second body" : BASE_BODY,
+        current_commit: isSecond ? "second-commit" : BASE_COMMIT,
+        type: null,
+        status: null,
+        tags: [],
+        is_public: false,
+        public_slug: null,
+        created_by: null,
+        updated_at: null,
+      };
+    });
+    saveDocumentEditDraft({
+      draftId: "second-draft",
+      tabId: documentEditDraftTabId(),
+      userId: USER.user_id,
+      vault: "v",
+      document: second,
+      baseCommit: "second-commit",
+      baseTitle: "Second",
+      baseBody: "Second body",
+      title: "Second",
+      body: `Second body edited\n\n![diagram](/api/assets/${ASSET_ID})`,
+      assetIds: [ASSET_ID],
+      editorVersion: DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
+      markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
+    });
+    renderEditor("/vault/v/doc/notes%2Fsecond.md?view=edit");
+
+    expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
+    await screen.findByRole("img", { name: "diagram" });
+    // Keep editing so the draft is stored again by this visit.
+    await user.type(screen.getByRole("textbox", { name: "Document title" }), " more");
+    await screen.findByText("Draft saved locally");
+
+    // The page stays mounted while the route moves to the other document.
+    await act(async () => navigateTo("/vault/v/doc/notes%2Fhello.md?view=edit"));
+    await user.click(await screen.findByRole("button", { name: "Leave document" }));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Document title" })).toHaveValue("DocTitle"),
+    );
+    await settle();
+
+    expect(discardAsset).not.toHaveBeenCalled();
+    expect(listDocumentEditDrafts(USER.user_id, "v", second)).toEqual([
+      expect.objectContaining({ draftId: "second-draft", assetIds: [ASSET_ID] }),
+    ]);
+  });
+
+  it("keeps an upload whose image was removed, so undo can bring it back", async () => {
+    const { container } = renderEditor();
+    await uploadImage(container);
+    await screen.findByText("Draft saved locally");
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    // The body equals the saved text again.
+    await screen.findByText("No changes");
+    await settle();
+
+    expect(discardAsset).not.toHaveBeenCalled();
+  });
+
+  it("keeps the upload of this tab's own restored draft when it is discarded", async () => {
+    const user = userEvent.setup();
+    // A duplicated browser tab has the same tab id, so the tab it was copied
+    // from can still be showing this draft's upload.
+    seedDraft(documentEditDraftTabId());
+    renderEditor();
+
+    expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
+    await screen.findByRole("img", { name: "diagram" });
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await screen.findByRole("button", { name: "Edit" });
+    await settle();
+
+    expect(discardAsset).not.toHaveBeenCalled();
+  });
+
+  it("keeps the upload of an expired draft that is opened and then discarded", async () => {
+    const user = userEvent.setup();
+    seedOtherTabDraft();
+    const draft = otherTabDraft()!;
+    localStorage.setItem(
+      documentEditDraftStorageKey(draft.userId, draft.vault, draft.document, draft.tabId, draft.draftId),
+      JSON.stringify({ ...draft, expiresAt: new Date(Date.now() - 60_000).toISOString() }),
+    );
+    renderEditor();
+
+    await screen.findByText("This draft has expired");
+    await settle();
+    expect(discardAsset).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await screen.findByRole("button", { name: "Edit" });
+    await settle();
+    expect(discardAsset).not.toHaveBeenCalled();
+  });
+
+  it("deletes an upload made in this visit when the edit is discarded", async () => {
+    const user = userEvent.setup();
+    const { container } = renderEditor();
+    await uploadImage(container);
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await screen.findByRole("button", { name: "Edit" });
+
+    await waitFor(() => expect(discardAsset).toHaveBeenCalledWith("v", ASSET_ID));
+  });
+
+  it("keeps an upload made in this visit while another stored draft references it", async () => {
+    const user = userEvent.setup();
+    const { container } = renderEditor();
+    await uploadImage(container);
+    // Another tab restored this draft and stored its copy.
+    seedOtherTabDraft();
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
+    await screen.findByRole("button", { name: "Edit" });
+    await settle();
+
+    expect(discardAsset).not.toHaveBeenCalled();
+  });
+
+  it("deletes an upload made in this visit after a save that does not include it", async () => {
+    const user = userEvent.setup();
+    const { container } = renderEditor();
+    await uploadImage(container);
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await waitFor(() => expect(screen.queryByRole("img", { name: "diagram" })).toBeNull());
+    await user.type(screen.getByRole("textbox", { name: "Document title" }), " renamed");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(updateDocument).toHaveBeenCalledTimes(1));
+    expect(JSON.stringify(vi.mocked(updateDocument).mock.calls[0][2])).not.toContain(ASSET_ID);
+    await waitFor(() => expect(discardAsset).toHaveBeenCalledWith("v", ASSET_ID));
   });
 });
