@@ -56,8 +56,10 @@ export interface DocumentCreateFormProps {
   onCreatingChange?: (creating: boolean) => void;
   onUploadingChange?: (uploading: boolean) => void;
   onSlashOpenChange?: (open: boolean, dismiss?: () => void) => void;
+  /** The body's images, leaving out those that came in with the restored draft. */
   onAssetIdsChange?: (assetIds: readonly string[]) => void;
   onAssetExpirationsChange?: (expirations: Readonly<Record<string, string>>) => void;
+  /** Unsaved uploads, leaving out those that came in with the restored draft. */
   onUnclaimedAssetIdsChange?: (assetIds: readonly string[]) => void;
 }
 
@@ -104,6 +106,10 @@ export function DocumentCreateForm({
 }: DocumentCreateFormProps) {
   const userId = useCurrentUser()?.user_id ?? "";
   const restoredDraft = useMemo(() => loadDocumentDraft(userId, vault), [userId, vault]);
+  // The stored new-document draft is shared by every tab, so the tab that
+  // made these uploads may still be showing them. This form never deletes
+  // them; the server expires an upload nobody saves.
+  const restoredAssetIds = useMemo(() => new Set(restoredDraft?.assetIds), [restoredDraft]);
   const restoredDraftExpired = Boolean(
     restoredDraft?.expiresAt && Date.parse(restoredDraft.expiresAt) <= Date.now(),
   );
@@ -175,10 +181,13 @@ export function DocumentCreateForm({
   useEffect(() => onDirtyChange?.(hasUnsavedWork), [hasUnsavedWork, onDirtyChange]);
   useEffect(() => onCreatingChange?.(creating), [creating, onCreatingChange]);
   useEffect(() => onUploadingChange?.(uploadingImage), [uploadingImage, onUploadingChange]);
-  useEffect(() => onAssetIdsChange?.(bodyAssetIds), [bodyAssetIds, onAssetIdsChange]);
   useEffect(
-    () => onUnclaimedAssetIdsChange?.(unclaimedAssetIds),
-    [onUnclaimedAssetIdsChange, unclaimedAssetIds],
+    () => onAssetIdsChange?.(bodyAssetIds.filter((assetId) => !restoredAssetIds.has(assetId))),
+    [bodyAssetIds, onAssetIdsChange, restoredAssetIds],
+  );
+  useEffect(
+    () => onUnclaimedAssetIdsChange?.(unclaimedAssetIds.filter((assetId) => !restoredAssetIds.has(assetId))),
+    [onUnclaimedAssetIdsChange, restoredAssetIds, unclaimedAssetIds],
   );
 
   useEffect(() => {
@@ -561,6 +570,7 @@ export function DocumentCreateForm({
               onSlashOpenChange={onSlashOpenChange}
               initialUnclaimedAssetIds={restoredDraft?.assetIds}
               initialUnclaimedAssetExpirations={restoredDraft?.assetExpiresAt}
+              isUploadKeptElsewhere={(assetId) => restoredAssetIds.has(assetId)}
               preserveUploadsOnUnmount
               claimedAssetIds={claimedAssetIds}
             />

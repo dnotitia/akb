@@ -150,9 +150,11 @@ export function DocumentCreateDialog({
         confirmLabel="Discard draft"
         variant="destructive"
         onConfirm={async () => {
-          // Keep temporary uploads alive across an unexpected reload so the
-          // local draft can recover. An explicit discard is the authoritative
-          // cleanup path; the server TTL remains the fallback for failures.
+          // Only uploads made since the form opened are deleted: the form
+          // leaves out those that came in with the restored draft, which
+          // another tab may still be showing. Closing without a discard keeps
+          // every upload so a reload can recover the draft; the server expires
+          // what nobody saves.
           await Promise.allSettled(
             [...new Set([...draftAssetIds, ...unclaimedAssetIds])].map((assetId) => discardAsset(vault, assetId)),
           );

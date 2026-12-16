@@ -282,7 +282,7 @@ describe("DocumentCreateDialog reserved collection feedback", () => {
     expect(window.localStorage.length).toBe(0);
   });
 
-  it("restores temporary image ids and discards them with the saved draft", async () => {
+  it("restores temporary image ids and leaves them to the server's expiry on discard", async () => {
     const user = userEvent.setup();
     const first = renderPage("notes");
     await user.type(screen.getByLabelText(/^title/i), "Draft with image");
@@ -299,10 +299,26 @@ describe("DocumentCreateDialog reserved collection feedback", () => {
 
     await user.click(screen.getByRole("button", { name: /close document composer/i }));
     await user.click(screen.getByRole("button", { name: /discard draft/i }));
-    await waitFor(() => {
-      expect(discardAsset).toHaveBeenCalledWith("my-v", ASSET_ID);
-      expect(second.onOpenChange).toHaveBeenCalledWith(false);
-    });
+    await waitFor(() => expect(second.onOpenChange).toHaveBeenCalledWith(false));
+
+    // The stored draft is shared by every tab, so the tab that made the upload
+    // may still be showing it.
+    expect(discardAsset).not.toHaveBeenCalled();
     expect(window.localStorage.length).toBe(0);
+  });
+
+  it("deletes an upload made since the form opened when the draft is discarded", async () => {
+    const user = userEvent.setup();
+    const { onOpenChange } = renderPage("notes");
+    await user.type(screen.getByLabelText(/^title/i), "Draft with image");
+    fireEvent.change(screen.getByLabelText(/local image/i), {
+      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
+    });
+
+    await user.click(screen.getByRole("button", { name: /close document composer/i }));
+    await user.click(screen.getByRole("button", { name: /discard draft/i }));
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+
+    expect(discardAsset).toHaveBeenCalledWith("my-v", ASSET_ID);
   });
 });
