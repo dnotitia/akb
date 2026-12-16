@@ -154,7 +154,11 @@ export function DocumentCreateDialog({
           // leaves out those that came in with the restored draft, which
           // another tab may still be showing. Closing without a discard keeps
           // every upload so a reload can recover the draft; the server expires
-          // what nobody saves.
+          // what nobody saves. The limit: the new-document draft is one record
+          // shared by every tab, so the tab that made an upload still deletes
+          // it here even if another tab restored the draft and shows it; that
+          // tab's create is then rejected with a message naming the image, and
+          // its text is kept.
           await Promise.allSettled(
             [...new Set([...draftAssetIds, ...unclaimedAssetIds])].map((assetId) => discardAsset(vault, assetId)),
           );

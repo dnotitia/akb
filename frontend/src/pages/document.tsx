@@ -327,11 +327,12 @@ function DocumentPageContent({
   const hydratedKey = useRef<number | null>(null);
   const editorHydrationModeRef = useRef<"server" | "draft">("server");
   const documentIdentityRef = useRef<string | null>(null);
-  // Set from the commit where the document identity changed until the editor
-  // for the new document has mounted. Nothing in that window belongs to the
-  // new document: the page state still holds the previous one, so no draft is
-  // built from it, and the editor that unmounts was editing it, so it deletes
-  // nothing.
+  // Set from the commit where the document identity changed until the page's
+  // `[editorKey]` effect resets it on the next commit, whether or not an
+  // editor is shown (read view, loading). Nothing in that window belongs to
+  // the new document: the page state still holds the previous one, so no
+  // draft is built from it, and the editor that unmounts was editing it, so
+  // it deletes nothing.
   const identityChangingRef = useRef(false);
   const hydratedDocumentSnapshotRef = useRef<unknown>(null);
   const editBaseCommitRef = useRef<string | null>(null);
@@ -414,7 +415,9 @@ function DocumentPageContent({
     // page state already owns the server/draft baseline, so user input from
     // the mounted editor must not be mistaken for that first emission (the
     // mock editor has no mount event and otherwise makes clear() rewrite the
-    // OCC base to an empty string).
+    // OCC base to an empty string). The key also changes with the document
+    // identity, so this commit, which renders the new document's state, ends
+    // the identity change.
     hydratedKey.current = editorKey;
     identityChangingRef.current = false;
   }, [editorKey]);
