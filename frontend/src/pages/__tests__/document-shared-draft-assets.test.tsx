@@ -389,6 +389,20 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     const movedKeyPrefix = `${documentEditDraftStorageKey(USER.user_id, "v", "v:notes/moved.md", "", "").slice(0, -2)}:`;
     const setItem = vi.spyOn(Storage.prototype, "setItem");
     const removeItem = vi.spyOn(Storage.prototype, "removeItem");
+    // Every text the page shows, including one replaced in the next commit.
+    const shownTexts: string[] = [];
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.oldValue) shownTexts.push(record.oldValue);
+        for (const node of record.addedNodes) shownTexts.push(node.textContent ?? "");
+      }
+    });
+    observer.observe(document.body, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      characterDataOldValue: true,
+    });
 
     vi.mocked(getDocument).mockResolvedValue({
       path: "notes/moved.md",
@@ -417,8 +431,11 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     const removed = removeItem.mock.calls.filter(touchesMoved);
     setItem.mockRestore();
     removeItem.mockRestore();
+    observer.disconnect();
     expect(written).toEqual([]);
     expect(removed).toEqual([]);
+    // Nor is a local save of it started, even one a later commit cancels.
+    expect(shownTexts.filter((text) => text.includes("Saving draft locally"))).toEqual([]);
   });
 
   it("keeps an upload whose image was removed, so undo can bring it back", async () => {

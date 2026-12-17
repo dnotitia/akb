@@ -329,10 +329,11 @@ function DocumentPageContent({
   const documentIdentityRef = useRef<string | null>(null);
   // Set from the commit where the document identity changed until the page's
   // `[editorKey]` effect resets it on the next commit, whether or not an
-  // editor is shown (read view, loading). Nothing in that window belongs to
-  // the new document: the page state still holds the previous one, so no
-  // draft is built from it, and the editor that unmounts was editing it, so
-  // it deletes nothing.
+  // editor is shown (read view, loading). In that commit the page state still
+  // holds the previous document while `doc` is already the new one, so the
+  // two effects that store a draft skip it: no snapshot is kept for the
+  // unmount save and no debounced local save is started. The editor that
+  // unmounts was editing the previous document, so it deletes nothing.
   const identityChangingRef = useRef(false);
   const hydratedDocumentSnapshotRef = useRef<unknown>(null);
   const editBaseCommitRef = useRef<string | null>(null);
@@ -934,7 +935,7 @@ function DocumentPageContent({
   }, [currentUserId, docQuery.data, name, view]);
 
   useEffect(() => {
-    if (view !== "edit" || !currentUserId || !name || !doc?.path) return;
+    if (view !== "edit" || identityChangingRef.current || !currentUserId || !name || !doc?.path) return;
     if (draftStatus === "expired" || draftStatus === "incompatible" || draftStatus === "unavailable") {
       return;
     }
