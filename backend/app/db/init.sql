@@ -552,6 +552,8 @@ CREATE TABLE IF NOT EXISTS chunks (
     vector_last_error TEXT,
     vector_claimed_at TIMESTAMPTZ,
     vector_abandoned_at TIMESTAMPTZ,
+    -- Indexed keyword-only during an embedding outage; re-embedded later.
+    vector_dense_missing_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 

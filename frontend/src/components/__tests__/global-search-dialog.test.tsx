@@ -427,6 +427,21 @@ describe("GlobalSearchDialog", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("names a failed query embedding as keyword-only instead of a pending result", async () => {
+    searchDocsMock.mockResolvedValueOnce({
+      query: "postgres", total: 0, returned: 0, total_matches: 0, results: [],
+      degraded: true, degradation_reason: "query_embedding_failed",
+    });
+    const user = userEvent.setup();
+    renderDialog("/");
+    await user.click(screen.getByRole("button", { name: "Search knowledge" }));
+    await user.type(screen.getByRole("combobox"), "postgres");
+    const note = await screen.findByRole("note", { name: "Incomplete search results" });
+    expect(note).toHaveTextContent("No keyword matches");
+    expect(note).toHaveTextContent("Keyword search found nothing for “postgres” here. Meaning-based search is temporarily unavailable");
+    expect(screen.queryByText(/available yet/)).toBeNull();
+  });
+
   it.each(["/", "/vault/alpha"])("does not describe an empty incomplete response as zero matches and retries its scope from %s", async (route) => {
     searchDocsMock.mockResolvedValueOnce({
       query: "postgres", total: 0, returned: 0, total_matches: 0, results: [], degraded: true,
@@ -437,7 +452,7 @@ describe("GlobalSearchDialog", () => {
     const input = screen.getByRole("combobox");
     await user.type(input, "postgres");
     expect(await screen.findByRole("note", { name: "Incomplete search results" })).toHaveTextContent(
-      "No results are available yet",
+      "matches could not be checked",
     );
     expect(screen.getByRole("status")).toHaveTextContent("Search is incomplete");
     expect(screen.queryByText(/No results for|0 results/)).toBeNull();

@@ -54,7 +54,7 @@ import {
   readRecentDocumentViews,
   type RecentDocumentView,
 } from "@/lib/recent-document-views";
-import { cleanSearchContext, safeSearchTags } from "@/lib/search-display";
+import { cleanSearchContext, degradedSearchCopy, safeSearchTags } from "@/lib/search-display";
 import { parseUri } from "@/lib/uri";
 import { cn } from "@/lib/utils";
 import { documentPreviewState } from "@/lib/document-preview-navigation";
@@ -533,6 +533,7 @@ function SearchWorkspace() {
   const resultCount =
     mode === "dense" ? visibleDense.length : literalResults.length;
   const hasResults = resultCount > 0;
+  const degradedCopy = degradedSearchCopy(degradationReason, hasResults, q);
 
   const denseCountSummary = `${denseResults.length} top ${denseResults.length === 1 ? "result" : "results"} loaded`;
   const literalUnit = options.include_text_files
@@ -575,7 +576,7 @@ function SearchWorkspace() {
         : !searched
           ? "Ready to search"
           : degraded
-            ? "Search incomplete"
+            ? degradedCopy.title
             : mode === "dense"
               ? denseCountSummary
               : literalCountSummary;
@@ -743,7 +744,7 @@ function SearchWorkspace() {
             : !searched
               ? ""
               : degraded
-                ? "Search incomplete; results may be missing"
+                ? `${degradedCopy.title}; ${degradedCopy.body}`
                 : !hasResults
                   ? `No visible results for ${q}`
                   : `${resultCount} results for ${q}`}
@@ -860,10 +861,7 @@ function SearchWorkspace() {
                   variant="warning"
                   className="rounded-[var(--radius-md)]"
                 >
-                  Search is incomplete.{" "}
-                  {degradationReason === "sparse_encoder_degraded"
-                    ? "Keyword retrieval is temporarily unavailable."
-                    : "The retrieval service is temporarily unavailable."}{" "}
+                  <strong>{degradedCopy.title}.</strong> {degradedCopy.body}{" "}
                   <button
                     type="button"
                     onClick={() => void doSearch(q, mode, scopeVaults)}

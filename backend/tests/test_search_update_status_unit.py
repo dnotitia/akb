@@ -205,3 +205,11 @@ async def test_native_modes_match_actual_worker_execution(monkeypatch, backend, 
     stages = search_update_status.build({}, {}, _counts(), _counts())["stages"]
     assert stages["file_projection"]["mode"] == ("enabled" if projection_enabled else "not_applicable")
     assert stages["content_preparation"]["mode"] == ("enabled" if derived_enabled else "not_applicable")
+
+
+@pytest.mark.parametrize(("value", "expected"), [(5, 5), (0, 0), (-1, None), ("5", None), (None, None)])
+def test_keyword_only_chunks_ride_beside_the_search_index_counters(observed, value, expected):
+    upsert = {"pending": 0, "retrying": 0, "abandoned": 0, "keyword_only": value}
+    stage = search_update_status.build({"upsert": upsert}, None, None, None)["stages"]["search_index"]
+    assert stage.get("keyword_only") == expected
+    assert stage["pending"] == 0

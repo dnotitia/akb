@@ -39,12 +39,18 @@ def _stage(raw: object, *, enabled: bool | None, unit: str, scope: str, native: 
 def build(backfill: object, metadata: object, projection: object, current_heads: object) -> dict:
     selected_backend = selected_document_revision_backend()
     upsert = backfill.get("upsert") if isinstance(backfill, Mapping) else None
+    search_index = _stage(upsert, enabled=True, unit="chunks", scope="stored_chunks")
+    # Indexed chunks still missing their dense vector (embedding outage). Not
+    # queue work, so it sits beside the counters rather than inside `pending`.
+    keyword_only = upsert.get("keyword_only") if isinstance(upsert, Mapping) else None
+    if type(keyword_only) is int and 0 <= keyword_only <= _MAX_SAFE_INTEGER:
+        search_index["keyword_only"] = keyword_only
     return {
         "version": 1,
         "observed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "stages": {
             # Startup is unconditional: an absent embedding URL uses sparse indexing.
-            "search_index": _stage(upsert, enabled=True, unit="chunks", scope="stored_chunks"),
+            "search_index": search_index,
             "file_projection": _stage(
                 projection, enabled=file_projection_enabled(settings),
                 unit="file_updates", scope="latest_file_intents", native=True,

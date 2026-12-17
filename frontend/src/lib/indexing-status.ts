@@ -17,6 +17,8 @@ export interface StageObservation {
   retrying?: number;
   exhausted?: number;
   abandoned?: number;
+  /** Search index only: indexed chunks still missing their dense vector. */
+  keywordOnly?: number;
   state: WorkState;
   historicalFailure: boolean;
 }
@@ -158,6 +160,7 @@ function decodeVersionedStage(
     return { stage, complete: false };
   }
   Object.assign(stage, values);
+  if (id === "search_index") stage.keywordOnly = count(source.keyword_only);
   const requiredKnown = pending !== undefined && abandoned !== undefined &&
     (!definition.native || exhausted !== undefined);
   const declaredEmpty = stage.mode === "not_applicable";
@@ -207,6 +210,7 @@ function decodeLegacyStage(id: StageId, source: Record<string, unknown>): StageO
     // Only the v1 decoder can assign current_heads; raw totals include old revisions.
     scope: id === "content_preparation" ? "revision_intents" : definition.scope,
     ...values,
+    ...(id === "search_index" ? { keywordOnly: count(source.keyword_only) } : {}),
     historicalFailure,
   };
   if (id !== "content_preparation" &&
@@ -302,6 +306,14 @@ export function pendingIndexingCount(
     pending += stage.pending;
   }
   return { pending, incomplete };
+}
+
+/** Indexed chunks of fresh observations that only keyword search can find. */
+export function keywordOnlyCount(observations: VaultSearchObservation[]): number {
+  return observations
+    .filter((row) => row.observation === "fresh")
+    .reduce((total, row) =>
+      total + (row.stages.find((stage) => stage.id === "search_index")?.keywordOnly ?? 0), 0);
 }
 
 /** Current affected totals use fresh core-work sets, never stage-counter sums. */

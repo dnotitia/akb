@@ -303,6 +303,17 @@ describe("server search filters", () => {
     );
   });
 
+  it("tells a failed query embedding apart from a retrieval outage", async () => {
+    search.mockResolvedValue({
+      ...response(),
+      degraded: true,
+      degradation_reason: "query_embedding_failed",
+    });
+    renderAt();
+    expect(await screen.findByText("No keyword matches.")).toBeInTheDocument();
+    expect(screen.queryByText(/retrieval service is temporarily unavailable/)).toBeNull();
+  });
+
   it("does not call an incomplete empty response a genuine zero-match and retries unchanged queries", async () => {
     search.mockResolvedValue({
       ...response(),
@@ -311,7 +322,7 @@ describe("server search filters", () => {
     });
     renderAt();
     const user = userEvent.setup();
-    await screen.findByText(/Search is incomplete/);
+    await screen.findByText("Search is incomplete.");
     expect(
       screen.queryByRole("heading", { name: /No results/ }),
     ).not.toBeInTheDocument();

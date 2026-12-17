@@ -10,7 +10,7 @@ The [route](../../../../backend/app/main.py) requires reader access. Its
 
 | Existing field | Unit / scope | Semantics |
 | --- | --- | --- |
-| `vector_store.backfill.upsert` | Stored search chunks | `pending` excludes terminal `abandoned`; `retrying` is a subset of pending; `indexed` is current indexed chunks, not documents |
+| `vector_store.backfill.upsert` | Stored search chunks | `pending` excludes terminal `abandoned`; `retrying` is a subset of pending; `indexed` is current indexed chunks, not documents; `keyword_only` is indexed chunks still without a dense vector (embedding outage or rejection), re-embedded by the idle worker |
 | `metadata_backfill` | External-Git documents awaiting automatic metadata | Pending excludes terminal abandoned; retrying is a subset of pending; no runtime-enable metadata |
 | `native_file_projection` | One mutable latest desired-state intent per File | Pending includes retrying and exhausted; abandoned is terminal and outside pending |
 | `native_derived` | Resource-revision invalidation intents | Pending includes retrying and exhausted; terminal outcomes include historical revisions; not a current-resource counter |

@@ -58,6 +58,7 @@ async def test_file_measurement_drains_native_intents_with_legacy_document_backe
 
     monkeypatch.setattr(embed_worker, "get_pool", get_pool)
     monkeypatch.setattr(embed_worker, "_claim_batch", claim_no_chunks)
+    monkeypatch.setattr(embed_worker, "_claim_dense_missing", claim_no_chunks)
     monkeypatch.setattr(native_derived_worker, "NativeDerivedWorker", ObservedNativeDerivedWorker)
     monkeypatch.setattr(settings, "document_revision_backend", "bare_git_current")
     monkeypatch.setattr(settings, "native_revision_m1_measurement_only", True)

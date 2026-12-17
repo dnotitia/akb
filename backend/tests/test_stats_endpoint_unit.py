@@ -603,6 +603,7 @@ class _QueueConn:
             "retrying": 0,
             "abandoned": 0,
             "indexed": 100,
+            "keyword_only": 0,
             "oldest_pending": self.oldest,
         }
 

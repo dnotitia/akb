@@ -106,7 +106,8 @@ derived vectors. A model change therefore recomputes vectors from stored text:
           vector_next_attempt_at = NULL,
           vector_retry_count = 0,
           vector_abandoned_at = NULL,
-          vector_last_error = NULL;
+          vector_last_error = NULL,
+          vector_dense_missing_at = NULL;
    ```
 
    On a large corpus, run the update in batches.
