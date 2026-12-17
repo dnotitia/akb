@@ -39,7 +39,7 @@ import {
   recordRecentSearch,
   type RecentSearch,
 } from "@/lib/recent-searches";
-import { cleanSearchContext, safeSearchTags } from "@/lib/search-display";
+import { cleanSearchContext, degradedSearchCopy, safeSearchTags } from "@/lib/search-display";
 import {
   readRecentDocumentViews,
   type RecentDocumentView,
@@ -146,6 +146,8 @@ function KnowledgeSearchDialog({ contextVault }: { contextVault?: string }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [incomplete, setIncomplete] = useState(false);
+  // The reason and the query it answered: the input may already say something else.
+  const [incompleteCause, setIncompleteCause] = useState<{ reason: string | null; query: string }>({ reason: null, query: "" });
   const [activeIndex, setActiveIndex] = useState(-1);
   const [activeSource, setActiveSource] = useState<SearchSourceFilter>("all");
   const [recentSearches, setRecentSearches] = useState<RecentSearch[]>([]);
@@ -274,6 +276,7 @@ function KnowledgeSearchDialog({ contextVault }: { contextVault?: string }) {
           setAppliedSearch({ scope, source: activeSource });
           setActiveIndex(nextResults.length > 0 ? 0 : -1);
           setIncomplete(Boolean(response.degraded));
+          setIncompleteCause({ reason: response.degradation_reason || null, query: normalizedQuery });
         })
         .catch((caught: unknown) => {
           if (currentRequest !== requestId.current) return;
@@ -374,14 +377,15 @@ function KnowledgeSearchDialog({ contextVault }: { contextVault?: string }) {
     }
   }
 
+  const incompleteCopy = degradedSearchCopy(incompleteCause.reason, results.length > 0, incompleteCause.query);
   const resultStatus = loading
     ? "Searching knowledge…"
     : error
       ? "Search failed"
       : incomplete
         ? visibleResults.length > 0
-          ? `${visibleResults.length} result${visibleResults.length === 1 ? "" : "s"} shown; search is incomplete`
-          : "Search is incomplete; no results are available yet"
+          ? `${visibleResults.length} result${visibleResults.length === 1 ? "" : "s"} shown; ${incompleteCopy.title.toLowerCase()}`
+          : `${incompleteCopy.title}; ${incompleteCopy.body}`
         : normalizedQuery
           ? `${visibleResults.length} result${visibleResults.length === 1 ? "" : "s"}`
           : "";
@@ -729,14 +733,10 @@ function KnowledgeSearchDialog({ contextVault }: { contextVault?: string }) {
               variant="warning"
               role="note"
               aria-label="Incomplete search results"
-              title="Search is incomplete"
+              title={incompleteCopy.title}
               className="m-3 sm:m-4"
             >
-              <p>
-                {results.length > 0
-                  ? "Some matches may be missing. You can open the results below or retry."
-                  : "No results are available yet. Retry to check for matches."}
-              </p>
+              <p>{incompleteCopy.body}</p>
               <Button
                 type="button"
                 variant="outline"

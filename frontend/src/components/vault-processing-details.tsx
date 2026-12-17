@@ -6,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchStatusStages } from "@/components/search-status-stages";
 import { useOptionalSearchStatus } from "@/hooks/use-search-status";
-import { pendingIndexingCount, summarizeIndexing } from "@/lib/indexing-status";
+import { keywordOnlyCount, pendingIndexingCount, summarizeIndexing } from "@/lib/indexing-status";
 import { cn } from "@/lib/utils";
 
 /** Operational observations live beside Overview's queue badge, not in settings. */
@@ -20,22 +20,28 @@ export function VaultProcessingDetails({ vaultName }: { vaultName: string }) {
   const rows = observation ? [observation] : [];
   const summary = summarizeIndexing(rows, { verified: !!observation, loading: status.loading && !status.verified });
   const { pending, incomplete } = pendingIndexingCount(rows, !!observation);
+  const keywordOnly = keywordOnlyCount(rows);
   const fresh = observation?.observation === "fresh";
-  const warning = fresh && summary.tone === "warning";
+  const attention = fresh && summary.tone === "warning";
+  const warning = attention || (fresh && keywordOnly > 0);
   const paused = fresh && summary.pausedIds.length > 0;
   // Only verified, fully observed, idle work can disappear. Missing/stale
   // evidence is never silently presented as an empty queue.
-  if (fresh && summary.complete && pending === 0 && summary.label === "Search status") return null;
-  const label = warning ? "Updates need attention"
+  if (fresh && summary.complete && pending === 0 && keywordOnly === 0 && summary.label === "Search status") return null;
+  const label = attention ? "Updates need attention"
     : paused ? "Updates paused"
     : pending > 0 ? `${pending.toLocaleString()}${incomplete ? "+" : ""} indexing`
+    : keywordOnly > 0 ? `${keywordOnly.toLocaleString()} keyword-only`
     : fresh && summary.updatingIds.length > 0 ? "Search updates pending"
     : fresh && summary.label === "Details updating" ? "Metadata updating"
     : status.loading && !status.verified ? "Checking updates…"
     : !fresh ? "Status unavailable" : "Limited status";
-  const description = pending > 0
+  const keywordOnlyNote = keywordOnly > 0
+    ? ` ${keywordOnly.toLocaleString()} chunks are searchable by keyword only because they have no embedding yet; they are re-embedded automatically when the embedding service accepts them.`
+    : "";
+  const description = (pending > 0
     ? `${pending.toLocaleString()}${incomplete ? "+" : ""} chunks waiting for search indexing in ${vaultName}. ${summary.description}`
-    : `${vaultName}: ${summary.description}`;
+    : `${vaultName}: ${summary.description}`) + keywordOnlyNote;
   const Icon = warning ? AlertTriangle : paused ? PauseCircle : pending > 0 ? CircleDashed : CircleHelp;
   return (
     <Popover>

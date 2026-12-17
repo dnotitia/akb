@@ -7,6 +7,17 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- Chunks indexed while the embedding endpoint was failing are no longer left
+  out of meaning-based search for good. The indexing worker still stores their
+  keyword (BM25) vector, and now records the missing embedding in
+  `chunks.vector_dense_missing_at` (migration 141). When its queue is idle it
+  re-embeds those chunks and clears the record. While the endpoint keeps
+  failing, each worker process retries at most once per 10 minutes. The count
+  is reported as `keyword_only` in `vector_store.backfill.upsert` on
+  `/health` and `/health/vault/{name}`, and on the `search_index` stage of
+  `search_update_status`. The Vault page shows it. Chunks indexed this way
+  before this release carry no record; a reindex recovers them.
+
 - A document write that references an inline image the Vault cannot serve now
   fails with code `unavailable_image_reference` instead of `invalid_argument`,
   and lists the image ids in `details.asset_ids`. This holds on REST and on MCP

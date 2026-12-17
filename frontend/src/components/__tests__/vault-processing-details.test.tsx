@@ -8,9 +8,9 @@ import type { useSearchStatus } from "@/hooks/use-search-status";
 let context: ReturnType<typeof useSearchStatus>;
 vi.mock("@/hooks/use-search-status", () => ({ useOptionalSearchStatus: () => context }));
 
-function row(name: string, pending = 0) {
+function row(name: string, pending = 0, keywordOnly?: number) {
   return normalizeIndexingResponse({ search_update_status: { version: 1, stages: {
-    search_index: { mode: "enabled", unit: "chunks", scope: "stored_chunks", pending, retrying: 0, abandoned: 0 },
+    search_index: { mode: "enabled", unit: "chunks", scope: "stored_chunks", pending, retrying: 0, abandoned: 0, keyword_only: keywordOnly },
     file_projection: { mode: "enabled", unit: "file_updates", scope: "latest_file_intents", pending: 0, retrying: 0, exhausted: 0, abandoned: 0 },
     content_preparation: { mode: "enabled", unit: "revision_updates", scope: "current_heads", pending: 0, retrying: 0, exhausted: 0, abandoned: 0 },
     metadata: { mode: "enabled", unit: "documents", scope: "external_git_documents", pending: 0, retrying: 0, abandoned: 0 },
@@ -36,6 +36,16 @@ describe("VaultProcessingDetails", () => {
     await user.keyboard("{Escape}");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "3 indexing in alpha" })).toHaveFocus();
+  });
+
+  it("shows an idle vault whose chunks are keyword-only instead of hiding it", async () => {
+    const user = userEvent.setup();
+    context.observations = [row("alpha", 0, 12)];
+    render(<VaultProcessingDetails vaultName="alpha" />);
+    await user.click(screen.getByRole("button", { name: "12 keyword-only in alpha" }));
+    expect(screen.getByRole("dialog", { name: "Search updates · alpha" })).toHaveTextContent(
+      "12 chunks keyword-only: meaning-based search cannot find them until they are re-embedded",
+    );
   });
 
   it("does not expose cached private observations while verifying access", async () => {

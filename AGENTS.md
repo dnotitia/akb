@@ -217,6 +217,13 @@ only.
   rows where `vector_indexed_at IS NULL` and runs the full pipeline
   atomically per chunk: embed → BM25 sparse encode →
   `vector_store.upsert_one()` → `vector_indexed_at = NOW()`.
+- **Embedding outage**: when embeddings are configured but return no vector,
+  the worker still upserts the sparse vector (keyword search keeps working)
+  and sets `chunks.vector_dense_missing_at`. When the queue is empty it
+  re-embeds those chunks (each at most once per `REEMBED_INTERVAL`; a batch
+  that gets no vectors pauses re-embedding in that process for the interval)
+  and clears the column on success. `pending_stats` reports
+  them as `keyword_only`; the vault status shows them.
 - **Delete worker** (`vector_indexer`) drains the
   `vector_delete_outbox` and removes points from the configured
   driver. Outbox is written in the same transaction as the

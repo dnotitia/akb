@@ -89,11 +89,58 @@ async def _claim_batch(conn) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-async def _mark_success(conn, chunk_id) -> None:
+# How long a keyword-only chunk waits between re-embed attempts. The claim
+# bumps `vector_dense_missing_at`, so during an outage the idle worker spends
+# one embedding call per batch per interval, not one per pass.
+REEMBED_INTERVAL = timedelta(minutes=10)
+# Set when a re-embed batch got no vectors: the endpoint is down, so the idle
+# worker stops trying other keyword-only batches until the interval passes.
+# ponytail: per-process; N worker processes probe N times per interval.
+_reembed_paused_until: datetime | None = None
+
+
+def _reembed_paused() -> bool:
+    return _reembed_paused_until is not None and datetime.now(timezone.utc) < _reembed_paused_until
+
+
+async def _claim_dense_missing(conn) -> list[dict]:
+    """Claim indexed chunks that lack a dense vector, for re-embedding.
+
+    Only called when the indexing queue is empty, so new content always goes
+    first. These rows are already searchable by keyword; re-embedding replaces
+    their point with a dense + sparse one.
+    """
+    rows = await conn.fetch(
+        """
+        WITH missing AS (
+            SELECT id
+              FROM chunks
+             WHERE vector_dense_missing_at IS NOT NULL
+               AND vector_dense_missing_at <= NOW() - $2::interval
+               AND vector_indexed_at IS NOT NULL
+             ORDER BY vector_dense_missing_at, id
+             LIMIT $1
+             FOR UPDATE SKIP LOCKED
+        )
+        UPDATE chunks c
+           SET vector_dense_missing_at = NOW()
+          FROM missing m
+         WHERE c.id = m.id
+        RETURNING c.id, c.source_type, c.source_id, c.vault_id,
+                  c.content, c.section_path, c.chunk_index,
+                  c.vector_retry_count, c.vector_claimed_at
+        """,
+        _batch_size(), REEMBED_INTERVAL,
+    )
+    return [{**dict(r), "reembed": True} for r in rows]
+
+
+async def _mark_success(conn, chunk_id, dense_missing: bool = False) -> None:
     await conn.execute(
         """
         UPDATE chunks
            SET vector_indexed_at = NOW(),
+               vector_dense_missing_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
                vector_retry_count = 0,
                vector_last_error = NULL,
                vector_next_attempt_at = NULL,
@@ -101,7 +148,7 @@ async def _mark_success(conn, chunk_id) -> None:
                vector_abandoned_at = NULL
          WHERE id = $1
         """,
-        chunk_id,
+        chunk_id, dense_missing,
     )
 
 
@@ -122,6 +169,7 @@ async def _mark_failure(pool, chunk_id, attempt_count: int, error: str) -> None:
                        vector_claimed_at = NULL,
                        vector_abandoned_at = CASE WHEN $4 THEN NOW() ELSE NULL END
                  WHERE id = $1
+                   AND vector_indexed_at IS NULL  -- a re-embed row keeps its indexed point
                 """,
                 chunk_id, (error or "")[:500], next_at, terminal,
             )
@@ -141,6 +189,7 @@ async def _mark_terminal(pool, chunk_id, error: str) -> None:
                        vector_claimed_at = NULL,
                        vector_abandoned_at = NOW()
                  WHERE id = $1
+                   AND vector_indexed_at IS NULL  -- a re-embed row keeps its indexed point
                 """,
                 chunk_id, (error or "")[:500],
             )
@@ -204,8 +253,11 @@ async def _process_once() -> int:
     async with pool.acquire() as conn:
         async with conn.transaction():
             batch = await _claim_batch(conn)
+            if not batch and settings.embed_base_url and not _reembed_paused():
+                batch = await _claim_dense_missing(conn)
     if not batch:
         return native_processed
+    reembed = bool(batch[0].get("reembed"))
 
     # Stage 2: embedding API. Outside any PG transaction — the conn
     # pool stays free during the network round-trip. Three failure
@@ -240,6 +292,13 @@ async def _process_once() -> int:
             )
             embeddings = []
 
+    # A re-embed batch is already keyword-searchable; without dense vectors
+    # there is nothing to improve, and its claim already scheduled the next try.
+    if reembed and not embeddings:
+        global _reembed_paused_until
+        _reembed_paused_until = datetime.now(timezone.utc) + REEMBED_INTERVAL
+        return native_processed
+
     # `generate_embeddings` returns either [] (batch-wide failure / not
     # called) or exactly one list-per-row. Catch any other length here
     # loudly rather than silently mismatching with `zip`.
@@ -261,6 +320,8 @@ async def _process_once() -> int:
     store = get_vector_store()
     succeeded = 0
     for position, (row, dense) in enumerate(zip(batch, embeddings_padded)):
+        if reembed and not has_dense(dense):
+            continue
         content = row["content"] or ""
         try:
             encoded = await sparse_encoder.encode_document_at_epoch(
@@ -334,7 +395,11 @@ async def _process_once() -> int:
                         source_id=str(row["source_id"]),
                         vault_id=str(row["vault_id"]),
                     )
-                    await _mark_success(conn, row["id"])
+                    # Configured embeddings that produced no vector: the chunk
+                    # is keyword-only until the idle pass re-embeds it.
+                    await _mark_success(
+                        conn, row["id"], dense_missing=embed_enabled and not has_dense(dense),
+                    )
         except sparse_encoder.VocabularyRenumberingInProgress as e:
             return await _hand_back_during_renumbering(
                 pool, batch[position:], e, native_processed + succeeded,
@@ -395,7 +460,7 @@ async def pending_stats(vault_id=None) -> dict:
     Returns:
 
         {
-            "upsert": { pending, retrying, abandoned, indexed },
+            "upsert": { pending, retrying, abandoned, indexed, keyword_only },
             "delete": { pending, abandoned },        # global view only
         }
 
@@ -417,6 +482,7 @@ async def pending_stats(vault_id=None) -> dict:
                                      AND vector_retry_count > 0)                                                AS retrying,
                     COUNT(*) FILTER (WHERE vector_indexed_at IS NULL AND vector_abandoned_at IS NOT NULL)       AS abandoned,
                     COUNT(*) FILTER (WHERE vector_indexed_at IS NOT NULL)                                       AS indexed,
+                    COUNT(*) FILTER (WHERE vector_dense_missing_at IS NOT NULL AND vector_indexed_at IS NOT NULL) AS keyword_only,
                     -- Age of the head of the queue. Folded into the aggregate
                     -- that is already scanning this table so it costs nothing;
                     -- a separate MIN() would be a second pass. NULL when the
@@ -436,6 +502,7 @@ async def pending_stats(vault_id=None) -> dict:
                                      AND vector_retry_count > 0)                                                AS retrying,
                     COUNT(*) FILTER (WHERE vector_indexed_at IS NULL AND vector_abandoned_at IS NOT NULL)       AS abandoned,
                     COUNT(*) FILTER (WHERE vector_indexed_at IS NOT NULL)                                       AS indexed,
+                    COUNT(*) FILTER (WHERE vector_dense_missing_at IS NOT NULL AND vector_indexed_at IS NOT NULL) AS keyword_only,
                     MIN(created_at) FILTER (WHERE vector_indexed_at IS NULL
                                             AND vector_abandoned_at IS NULL)                                    AS oldest_pending
                   FROM chunks
@@ -450,6 +517,9 @@ async def pending_stats(vault_id=None) -> dict:
             "retrying":  int(chunk_row["retrying"]),
             "abandoned": int(chunk_row["abandoned"]),
             "indexed":   int(chunk_row["indexed"]),
+            # Indexed during an embedding outage: keyword-searchable only until
+            # the idle worker re-embeds them.
+            "keyword_only": int(chunk_row["keyword_only"]),
         },
     }
     # Absent, not epoch and not 0: an empty queue has no oldest item, and a

@@ -26,6 +26,7 @@ export function SearchStatusStages({ observation }: { observation?: VaultSearchO
         <dd className="mt-1 space-y-1 leading-4">
           {stage.mode !== "not_applicable" && <p className="tabular-nums">{stage.pending === undefined ? "Pending count unavailable" : `${stage.pending.toLocaleString()} ${stage.unit.replaceAll("_", " ")} pending`}
             {stage.retrying !== undefined && stage.retrying > 0 ? ` · ${stage.retrying.toLocaleString()} retrying` : ""}</p>}
+          {(stage.keywordOnly ?? 0) > 0 && <p className="text-warning">{stage.keywordOnly!.toLocaleString()} {stage.unit.replaceAll("_", " ")} keyword-only: meaning-based search cannot find them until they are re-embedded, which retries automatically.</p>}
           {(stage.exhausted ?? 0) > 0 && <p>{stage.exhausted!.toLocaleString()} at the final retry boundary; completion is not yet confirmed.</p>}
           {(stage.abandoned ?? 0) > 0 && <p>{stage.historicalFailure ? "Recorded processing failures" : "Stopped processing"}: {stage.abandoned!.toLocaleString()}{stage.historicalFailure ? ". Current impact is not available." : ". An AKB operator may need to investigate."}</p>}
           {!stage.versioned && <p>Legacy observation; stage configuration and count scope are not fully verified.</p>}
