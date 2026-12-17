@@ -6,7 +6,6 @@ import { EDITOR_IMAGE_MAX_BYTES, validateEditorImage } from "@/lib/image-assets"
 
 const apiMocks = vi.hoisted(() => ({
   uploadAsset: vi.fn(),
-  discardAsset: vi.fn(),
   getAssetBlob: vi.fn(),
   getAttachmentMetadata: vi.fn(),
   publicationAssetUrl: vi.fn(),
@@ -23,8 +22,6 @@ const ASSET_ID = "6d04dc8a-0302-4a85-a314-e7485ff5a610";
 describe("MarkdownEditor image insertion", () => {
   beforeEach(() => {
     apiMocks.uploadAsset.mockReset();
-    apiMocks.discardAsset.mockReset();
-    apiMocks.discardAsset.mockResolvedValue(undefined);
     apiMocks.getAssetBlob.mockReset();
     apiMocks.getAssetBlob.mockResolvedValue(new Blob(["image"], { type: "image/png" }));
     apiMocks.getAttachmentMetadata.mockReset();
@@ -208,9 +205,6 @@ describe("MarkdownEditor image insertion", () => {
         ),
       ).toBe(true),
     );
-    // An existing image may already be referenced by Git history, so removing
-    // its current link must not physically delete the retained bytes.
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
   });
 
   it("edits the image description used by alt text and markdown", async () => {
@@ -299,7 +293,6 @@ describe("MarkdownEditor image insertion", () => {
         value={`![diagram](/api/assets/${ASSET_ID})`}
         vault="team"
         onChange={onChange}
-        initialUnclaimedAssetIds={[ASSET_ID]}
       />,
     );
 
@@ -326,7 +319,7 @@ describe("MarkdownEditor image insertion", () => {
     expect(screen.getAllByRole("img")).toHaveLength(1);
   });
 
-  it("keeps a replaced upload until a save leaves it out, so undo can bring it back", async () => {
+  it("keeps a replaced upload, so undo can bring it back", async () => {
     const replacementId = "1de35742-b719-42ed-b140-623ed81151a2";
     apiMocks.uploadAsset
       .mockResolvedValueOnce({
@@ -344,7 +337,7 @@ describe("MarkdownEditor image insertion", () => {
         size_bytes: 5,
       });
     const user = userEvent.setup();
-    const { container, rerender } = render(
+    const { container } = render(
       <MarkdownEditor value="Draft" vault="team" onChange={vi.fn()} />,
     );
     const picker = container.querySelector('input[type="file"]')!;
@@ -360,25 +353,29 @@ describe("MarkdownEditor image insertion", () => {
       },
     });
     await screen.findByRole("img", { name: "replacement" });
-    await Promise.resolve();
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
 
     // Undo puts the first upload's reference back; it must still exist.
     await user.click(screen.getByRole("button", { name: "Undo" }));
     expect(await screen.findByRole("img", { name: "diagram" })).toBeVisible();
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
+  });
 
-    // A save that keeps only the replacement deletes the first upload.
-    rerender(
+  it("stops the expiry of the uploads a save claims and keeps the others", async () => {
+    const other = "59acbf03-c67e-43b8-b512-c91d469950bf";
+    const expiresAt = "2026-12-18T00:00:00Z";
+    const onAssetExpirationsChange = vi.fn();
+    const props = { value: "Draft", vault: "team", onAssetExpirationsChange };
+    const { rerender } = render(
       <MarkdownEditor
-        value="Draft"
-        vault="team"
-        onChange={vi.fn()}
-        claimedAssetIds={[replacementId]}
+        {...props}
+        initialUnclaimedAssetExpirations={{ [ASSET_ID]: expiresAt, [other]: expiresAt }}
       />,
     );
-    await waitFor(() => expect(apiMocks.discardAsset).toHaveBeenCalledWith("team", ASSET_ID));
-    expect(apiMocks.discardAsset).toHaveBeenCalledTimes(1);
+
+    rerender(<MarkdownEditor {...props} claimedAssetIds={[ASSET_ID]} />);
+
+    await waitFor(() =>
+      expect(onAssetExpirationsChange).toHaveBeenLastCalledWith({ [other]: expiresAt }),
+    );
   });
 
   it("uses the exact document revision when resolving an existing image", async () => {
@@ -399,153 +396,6 @@ describe("MarkdownEditor image insertion", () => {
       expect.any(AbortSignal),
       { document: "notes/weekly.md", commit: "aaaaaaaaaaaa" },
     );
-  });
-
-  it("discards a newly uploaded image when its node is removed before save", async () => {
-    apiMocks.uploadAsset.mockResolvedValue({
-      id: ASSET_ID,
-      url: `/api/assets/${ASSET_ID}`,
-      name: "diagram.png",
-      mime_type: "image/png",
-      size_bytes: 5,
-    });
-    const { container, unmount } = render(
-      <MarkdownEditor value="Draft" vault="team" onChange={vi.fn()} />,
-    );
-    const file = new File(["image"], "diagram.png", { type: "image/png" });
-    const picker = container.querySelector<HTMLInputElement>('input[type="file"]');
-
-    fireEvent.change(picker!, { target: { files: [file] } });
-    await screen.findByRole("img", { name: "diagram" });
-    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
-
-    // Physical cleanup is deferred until the edit session ends so Save and
-    // Editor Undo should continue to reference the same asset.
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
-    unmount();
-    await waitFor(() =>
-      expect(apiMocks.discardAsset).toHaveBeenCalledWith("team", ASSET_ID),
-    );
-  });
-
-  it("does not discard uploads when a document save owns the unmount", async () => {
-    apiMocks.uploadAsset.mockResolvedValue({
-      id: ASSET_ID,
-      url: `/api/assets/${ASSET_ID}`,
-      name: "diagram.png",
-      mime_type: "image/png",
-      size_bytes: 5,
-    });
-    const { container, rerender, unmount } = render(
-      <MarkdownEditor value="Draft" vault="team" onChange={vi.fn()} />,
-    );
-    const file = new File(["image"], "diagram.png", { type: "image/png" });
-    fireEvent.change(container.querySelector('input[type="file"]')!, {
-      target: { files: [file] },
-    });
-    await screen.findByRole("img", { name: "diagram" });
-
-    rerender(
-      <MarkdownEditor
-        value="Draft"
-        vault="team"
-        onChange={vi.fn()}
-        preserveUploadsOnUnmount
-      />,
-    );
-    unmount();
-
-    await Promise.resolve();
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
-  });
-
-  it("forgets uploaded cleanup candidates after a successful save", async () => {
-    apiMocks.uploadAsset.mockResolvedValue({
-      id: ASSET_ID,
-      url: `/api/assets/${ASSET_ID}`,
-      name: "diagram.png",
-      mime_type: "image/png",
-      size_bytes: 5,
-    });
-    const { container, rerender, unmount } = render(
-      <MarkdownEditor value="Draft" vault="team" onChange={vi.fn()} />,
-    );
-    fireEvent.change(container.querySelector('input[type="file"]')!, {
-      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
-    });
-    await screen.findByRole("img", { name: "diagram" });
-
-    rerender(
-      <MarkdownEditor
-        value="Draft"
-        vault="team"
-        onChange={vi.fn()}
-        claimedAssetIds={[ASSET_ID]}
-      />,
-    );
-    unmount();
-
-    await Promise.resolve();
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
-  });
-
-  it("keeps an upload that is kept elsewhere and stops tracking it after save", async () => {
-    const unreferenced = "59acbf03-c67e-43b8-b512-c91d469950bf";
-    const onUnclaimedAssetIdsChange = vi.fn();
-    const props = {
-      value: "Draft",
-      vault: "team",
-      onUnclaimedAssetIdsChange,
-      isUploadKeptElsewhere: (assetId: string) => assetId === ASSET_ID,
-    };
-    const { rerender, unmount } = render(
-      <MarkdownEditor {...props} initialUnclaimedAssetIds={[ASSET_ID, unreferenced]} />,
-    );
-
-    rerender(<MarkdownEditor {...props} claimedAssetIds={[]} />);
-
-    await waitFor(() =>
-      expect(apiMocks.discardAsset).toHaveBeenCalledWith("team", unreferenced),
-    );
-    // Nothing is left for this editor to report as unsaved work.
-    await waitFor(() => expect(onUnclaimedAssetIdsChange).toHaveBeenLastCalledWith([]));
-    unmount();
-    await Promise.resolve();
-    expect(apiMocks.discardAsset).toHaveBeenCalledTimes(1);
-  });
-
-  it("asks whether an upload is kept elsewhere at cleanup time, not when it was first seen", async () => {
-    const first = render(
-      <MarkdownEditor
-        value="Draft"
-        vault="team"
-        initialUnclaimedAssetIds={[ASSET_ID]}
-        isUploadKeptElsewhere={() => false}
-      />,
-    );
-    // Another tab restores this draft before the save is accepted.
-    first.rerender(
-      <MarkdownEditor
-        value="Draft"
-        vault="team"
-        claimedAssetIds={[]}
-        isUploadKeptElsewhere={() => true}
-      />,
-    );
-    first.unmount();
-
-    const second = render(
-      <MarkdownEditor
-        value="Draft"
-        vault="team"
-        initialUnclaimedAssetIds={[ASSET_ID]}
-        isUploadKeptElsewhere={() => true}
-      />,
-    );
-    second.unmount();
-
-    await Promise.resolve();
-    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
   });
 
   it("retries the failed image and every remaining file in a batch", async () => {
@@ -814,33 +664,5 @@ describe("MarkdownEditor image insertion", () => {
       ).toBe(true),
     );
     expect(apiMocks.uploadAsset).not.toHaveBeenCalled();
-  });
-
-  it("discards an uploaded image omitted from the accepted markdown", async () => {
-    apiMocks.uploadAsset.mockResolvedValue({
-      id: ASSET_ID,
-      url: `/api/assets/${ASSET_ID}`,
-      name: "diagram.png",
-      mime_type: "image/png",
-      size_bytes: 5,
-    });
-    const { container, rerender } = render(
-      <MarkdownEditor value="Draft" vault="team" onChange={vi.fn()} />,
-    );
-    fireEvent.change(container.querySelector('input[type="file"]')!, {
-      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
-    });
-    await screen.findByRole("img", { name: "diagram" });
-
-    rerender(
-      <MarkdownEditor
-        value="Draft"
-        vault="team"
-        onChange={vi.fn()}
-        claimedAssetIds={[]}
-      />,
-    );
-
-    await waitFor(() => expect(apiMocks.discardAsset).toHaveBeenCalledWith("team", ASSET_ID));
   });
 });

@@ -9,7 +9,6 @@ import {
 import { DocumentCreateForm } from "@/components/document-create-form";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
-import { discardAsset } from "@/lib/api";
 import { clearDocumentDraft } from "@/lib/document-draft";
 import { useCurrentUser } from "@/contexts/current-user-context";
 
@@ -43,7 +42,6 @@ export function DocumentCreateDialog({
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
-  const [unclaimedAssetIds, setUnclaimedAssetIds] = useState<readonly string[]>([]);
   const slashMenuDismissRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -52,7 +50,6 @@ export function DocumentCreateDialog({
     setCreating(false);
     setUploading(false);
     setDiscardOpen(false);
-    setUnclaimedAssetIds([]);
     slashMenuDismissRef.current = null;
   }, [open]);
 
@@ -77,22 +74,12 @@ export function DocumentCreateDialog({
     requestClose();
   }
 
-  // Only uploads made since the form opened: the restored draft's stay for
-  // the server to expire. The draft is shared by every tab, so another tab
-  // that restored it can still lose an upload this tab deletes here.
-  function discardUploads() {
-    return Promise.allSettled(unclaimedAssetIds.map((assetId) => discardAsset(vault, assetId)));
-  }
-
   function requestClose() {
     if (creating) return;
     if (dirty || uploading) {
       setDiscardOpen(true);
       return;
     }
-    // Nothing to lose; this visit's upload whose image was removed goes with
-    // the form.
-    void discardUploads();
     onOpenChange(false);
   }
 
@@ -139,7 +126,6 @@ export function DocumentCreateDialog({
               onCreatingChange={setCreating}
               onUploadingChange={setUploading}
               onSlashOpenChange={handleSlashOpenChange}
-              onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
             />
           )}
         </DialogContent>
@@ -156,8 +142,9 @@ export function DocumentCreateDialog({
         }
         confirmLabel="Discard draft"
         variant="destructive"
-        onConfirm={async () => {
-          await discardUploads();
+        // Uploads are never deleted here: the stored draft is shared by every
+        // tab. The server deletes unsaved ones after their expiry.
+        onConfirm={() => {
           clearDocumentDraft(userId, vault);
           onOpenChange(false);
         }}

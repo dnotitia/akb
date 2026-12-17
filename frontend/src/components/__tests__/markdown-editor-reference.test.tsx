@@ -4,7 +4,6 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 const apiMocks = vi.hoisted(() => ({
-  discardAsset: vi.fn(),
   getAssetBlob: vi.fn(),
   getAttachmentMetadata: vi.fn(),
   getAttachmentRetentionPolicy: vi.fn(),

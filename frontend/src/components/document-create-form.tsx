@@ -57,8 +57,6 @@ export interface DocumentCreateFormProps {
   onUploadingChange?: (uploading: boolean) => void;
   onSlashOpenChange?: (open: boolean, dismiss?: () => void) => void;
   onAssetExpirationsChange?: (expirations: Readonly<Record<string, string>>) => void;
-  /** Unsaved uploads, leaving out those that came in with the restored draft. */
-  onUnclaimedAssetIdsChange?: (assetIds: readonly string[]) => void;
 }
 
 /** Depth-first collection paths for the location suggestions. */
@@ -99,14 +97,9 @@ export function DocumentCreateForm({
   onUploadingChange,
   onSlashOpenChange,
   onAssetExpirationsChange,
-  onUnclaimedAssetIdsChange,
 }: DocumentCreateFormProps) {
   const userId = useCurrentUser()?.user_id ?? "";
   const restoredDraft = useMemo(() => loadDocumentDraft(userId, vault), [userId, vault]);
-  // The stored new-document draft is shared by every tab, so the tab that
-  // made these uploads may still be showing them. This form never deletes
-  // them; the server expires an upload nobody saves.
-  const restoredAssetIds = useMemo(() => new Set(restoredDraft?.assetIds), [restoredDraft]);
   const restoredDraftExpired = Boolean(
     restoredDraft?.expiresAt && Date.parse(restoredDraft.expiresAt) <= Date.now(),
   );
@@ -134,9 +127,6 @@ export function DocumentCreateForm({
   );
   const [bodyAssetExpirations, setBodyAssetExpirations] = useState<Readonly<Record<string, string>>>(
     restoredDraft?.assetExpiresAt ?? {},
-  );
-  const [unclaimedAssetIds, setUnclaimedAssetIds] = useState<readonly string[]>(
-    restoredDraft?.assetIds ?? [],
   );
   const [claimedAssetIds, setClaimedAssetIds] = useState<readonly string[] | null>(null);
   const [error, setError] = useState("");
@@ -174,16 +164,12 @@ export function DocumentCreateForm({
     tags.length > 0 ||
     hasMeaningfulMarkdown(body);
   // What closing would lose. An upload no longer in the body is not part of
-  // it: closing deletes it or leaves it to expire.
+  // it: the server deletes it after its expiry.
   const hasUnsavedWork = isDirty || uploadingImage;
 
   useEffect(() => onDirtyChange?.(hasUnsavedWork), [hasUnsavedWork, onDirtyChange]);
   useEffect(() => onCreatingChange?.(creating), [creating, onCreatingChange]);
   useEffect(() => onUploadingChange?.(uploadingImage), [uploadingImage, onUploadingChange]);
-  useEffect(
-    () => onUnclaimedAssetIdsChange?.(unclaimedAssetIds.filter((assetId) => !restoredAssetIds.has(assetId))),
-    [onUnclaimedAssetIdsChange, restoredAssetIds, unclaimedAssetIds],
-  );
 
   useEffect(() => {
     if (creating) return;
@@ -549,7 +535,6 @@ export function DocumentCreateForm({
                 setBodyAssetExpirations(expirations);
                 onAssetExpirationsChange?.(expirations);
               }}
-              onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
               placeholder="Write something worth keeping…"
               ariaLabelledby="doc-body-label"
               required
@@ -563,10 +548,7 @@ export function DocumentCreateForm({
                 if (uploading) setClaimedAssetIds(null);
               }}
               onSlashOpenChange={onSlashOpenChange}
-              initialUnclaimedAssetIds={restoredDraft?.assetIds}
               initialUnclaimedAssetExpirations={restoredDraft?.assetExpiresAt}
-              isUploadKeptElsewhere={(assetId) => restoredAssetIds.has(assetId)}
-              preserveUploadsOnUnmount
               claimedAssetIds={claimedAssetIds}
             />
           </Suspense>

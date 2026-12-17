@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  discardAsset,
   clearPrivateAssetCache,
   copyFileToAttachment,
   configureAuthTransport,
@@ -178,44 +177,6 @@ describe("editor image asset API", () => {
     await expect(getAssetBlob(ASSET_ID, "team")).resolves.toBe(blob);
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("discards an uncommitted upload through the vault-scoped endpoint", async () => {
-    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
-
-    await expect(discardAsset("team vault", ASSET_ID)).resolves.toBeUndefined();
-    expect(fetchMock).toHaveBeenCalledWith(
-      `/api/v1/assets/team%20vault/${ASSET_ID}`,
-      {
-        method: "DELETE",
-        credentials: "same-origin",
-        headers: { Authorization: "Bearer test-token" },
-        keepalive: true,
-      },
-    );
-  });
-
-  it("does not expire the whole session when best-effort discard gets 401", async () => {
-    let finishImage: ((response: Response) => void) | undefined;
-    let imageSignal: AbortSignal | undefined;
-    fetchMock
-      .mockImplementationOnce((_url: string, init?: RequestInit) => {
-        imageSignal = init?.signal as AbortSignal;
-        return new Promise<Response>((resolve) => { finishImage = resolve; });
-      })
-      .mockResolvedValueOnce(new Response(null, { status: 401 }));
-
-    const image = getAssetBlob(ASSET_ID, "team");
-    await expect(discardAsset("team", ASSET_ID)).rejects.toThrow("Unauthorized");
-
-    expect(localStorage.getItem("akb_token")).toBe("test-token");
-    expect(imageSignal?.aborted).toBe(false);
-    finishImage?.({
-      ok: true,
-      status: 200,
-      blob: vi.fn().mockResolvedValue(new Blob(["image"])),
-    } as unknown as Response);
-    await expect(image).resolves.toBeInstanceOf(Blob);
   });
 
   it("carries the publication token and view grant in asset URLs", () => {

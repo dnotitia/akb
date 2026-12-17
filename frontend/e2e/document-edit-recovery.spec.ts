@@ -570,8 +570,8 @@ test.describe("document edit recovery mock contract", () => {
     await expect(second.getByRole("button", { name: "Save changes" })).toHaveCount(0);
     await expect(second.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
 
-    // The editor asks for the delete while the save completes, before the read
-    // view is shown, so a request would have been sent by now.
+    // Any delete would be sent while the save completes, before the read view
+    // is shown, so a request would have been sent by now.
     expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
     const afterSave = await operate(request, recovery.operations!.state);
     expect(afterSave.document.content).not.toContain(assetId);
@@ -820,6 +820,40 @@ test.describe("document edit recovery mock contract", () => {
     await expect(page.getByRole("button", { name: "Save changes" })).toHaveCount(0);
     const afterSave = await operate(request, recovery.operations!.state);
     expect(afterSave.document.content).toContain(assetId);
+  });
+
+  test("discarding an edit leaves its own upload to the server's expiry", async ({
+    page,
+    request,
+  }) => {
+    const recovery = await fixture(request);
+    const deleteRequests: string[] = [];
+    page.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    await expect(page.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    const assetId = uploaded[0].id;
+
+    await page.getByRole("button", { name: "Cancel", exact: true }).first().click();
+    await page.getByRole("button", { name: "Discard changes" }).click();
+
+    // The renders that follow the discard are where a delete would be sent.
+    await expect(page.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+    const afterDiscard = await operate(request, recovery.operations!.state);
+    expect(afterDiscard.assets).toEqual([
+      expect.objectContaining({ id: assetId, status: "unclaimed" }),
+    ]);
   });
 
   // A browser's Duplicate Tab copies sessionStorage, so the copy has the tab
