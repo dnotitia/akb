@@ -1487,8 +1487,8 @@ function DocumentPageContent({
         setPendingNavigation(null);
         // The existing unmount handler attempts draft persistence. Leaving is
         // not a discard: do not clear local drafts or delete uploaded assets.
-        // Only changes are stored: an upload whose image was removed leaves
-        // nothing to restore, and the editor's unmount deletes it.
+        // Only changes are stored: with no changes left, an upload whose image
+        // was removed is nothing to restore.
         if (isDirty) persistEditDraft();
         if (destination) {
           // Direct close also uses Back. Once explicitly confirmed, let that
