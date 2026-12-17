@@ -56,8 +56,6 @@ export interface DocumentCreateFormProps {
   onCreatingChange?: (creating: boolean) => void;
   onUploadingChange?: (uploading: boolean) => void;
   onSlashOpenChange?: (open: boolean, dismiss?: () => void) => void;
-  /** The body's images, leaving out those that came in with the restored draft. */
-  onAssetIdsChange?: (assetIds: readonly string[]) => void;
   onAssetExpirationsChange?: (expirations: Readonly<Record<string, string>>) => void;
   /** Unsaved uploads, leaving out those that came in with the restored draft. */
   onUnclaimedAssetIdsChange?: (assetIds: readonly string[]) => void;
@@ -100,7 +98,6 @@ export function DocumentCreateForm({
   onCreatingChange,
   onUploadingChange,
   onSlashOpenChange,
-  onAssetIdsChange,
   onAssetExpirationsChange,
   onUnclaimedAssetIdsChange,
 }: DocumentCreateFormProps) {
@@ -181,10 +178,6 @@ export function DocumentCreateForm({
   useEffect(() => onDirtyChange?.(hasUnsavedWork), [hasUnsavedWork, onDirtyChange]);
   useEffect(() => onCreatingChange?.(creating), [creating, onCreatingChange]);
   useEffect(() => onUploadingChange?.(uploadingImage), [uploadingImage, onUploadingChange]);
-  useEffect(
-    () => onAssetIdsChange?.(bodyAssetIds.filter((assetId) => !restoredAssetIds.has(assetId))),
-    [bodyAssetIds, onAssetIdsChange, restoredAssetIds],
-  );
   useEffect(
     () => onUnclaimedAssetIdsChange?.(unclaimedAssetIds.filter((assetId) => !restoredAssetIds.has(assetId))),
     [onUnclaimedAssetIdsChange, restoredAssetIds, unclaimedAssetIds],

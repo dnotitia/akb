@@ -40,10 +40,12 @@ vi.mock("@/components/markdown-editor", () => ({
     value,
     onChange,
     onUploadingChange,
+    onUnclaimedAssetIdsChange,
   }: {
     value: string;
     onChange: (body: string, ids: string[]) => void;
     onUploadingChange?: (uploading: boolean) => void;
+    onUnclaimedAssetIdsChange?: (ids: string[]) => void;
   }) => (
     <>
       <textarea
@@ -59,6 +61,7 @@ vi.mock("@/components/markdown-editor", () => ({
           if (!event.currentTarget.files?.length) return;
           onUploadingChange?.(true);
           onChange(`![Local image](/api/assets/${ASSET_ID})`, [ASSET_ID]);
+          onUnclaimedAssetIdsChange?.([ASSET_ID]);
           onUploadingChange?.(false);
         }}
       />

@@ -327,13 +327,9 @@ function DocumentPageContent({
   const hydratedKey = useRef<number | null>(null);
   const editorHydrationModeRef = useRef<"server" | "draft">("server");
   const documentIdentityRef = useRef<string | null>(null);
-  // Set from the commit where the document identity changed until the page's
-  // `[editorKey]` effect resets it on the next commit, whether or not an
-  // editor is shown (read view, loading). In that commit the page state still
-  // holds the previous document while `doc` is already the new one, so the
-  // two effects that store a draft skip it: no snapshot is kept for the
-  // unmount save and no debounced local save is started. The editor that
-  // unmounts was editing the previous document, so it deletes nothing.
+  // True from the commit where the document identity changed until the next
+  // commit's `[editorKey]` effect resets it. The page state there still holds the previous document,
+  // so no draft is stored from it and the unmounting editor deletes nothing.
   const identityChangingRef = useRef(false);
   const hydratedDocumentSnapshotRef = useRef<unknown>(null);
   const editBaseCommitRef = useRef<string | null>(null);
@@ -1039,8 +1035,8 @@ function DocumentPageContent({
 
   // Another tab that restored this tab's draft removes it when it saves or
   // discards its copy. While this tab is still editing, put the record back
-  // so a reload keeps the unsaved work and its uploads stay referenced. A
-  // record this tab wrote after the removal is newer, so it stays.
+  // so a reload keeps the unsaved work. A record this tab wrote after the
+  // removal is newer, so it stays.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       const session = draftSessionRef.current;
@@ -1425,17 +1421,12 @@ function DocumentPageContent({
     const protectedAssets = protectedDraftAssetIds(draft?.draftId);
     latestDraftInputRef.current = null;
     skipNextDraftSaveRef.current = false;
-    const assets = new Set<string>([
-      ...(draft?.assetIds || []),
-      ...editingAssetIds,
-      ...unclaimedAssetIds,
-    ]);
     if (draft) clearDocumentEditDraft(draft);
     if (draftRecovery?.status === "expired") {
       clearDocumentEditDraft(draftRecovery.draft);
     }
     await Promise.allSettled(
-      [...assets]
+      unclaimedAssetIds
         .filter((assetId) => !protectedAssets.has(assetId))
         .map((assetId) => discardAsset(name!, assetId)),
     );
