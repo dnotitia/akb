@@ -396,7 +396,11 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     await screen.findByText("No changes");
 
     await act(async () => navigateTo("/vault/v"));
-    await user.click(await screen.findByRole("button", { name: "Leave document" }));
+    // No draft will be stored, so the dialog must not promise one.
+    expect(
+      await screen.findByText("There are no unsaved document changes. You can now leave this page."),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Leave document" }));
     await screen.findByText("Elsewhere");
     await settle();
 

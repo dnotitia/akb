@@ -1456,7 +1456,7 @@ function DocumentPageContent({
           ? "The latest version is still loading. Wait for it to finish before leaving."
         : uploadingImage
           ? "An image is still uploading. Wait for the upload to finish before leaving."
-          : hasUnsavedWork
+          : isDirty
             ? draftStatus === "error" || draftStatus === "unavailable"
               ? "Your changes have not been saved to the Vault, and this browser could not save a local draft. If you leave, these changes may be lost."
               : "Your changes have not been saved to the Vault. A local draft may be available in this browser, but recovery depends on browser storage and draft or attachment expiry."
