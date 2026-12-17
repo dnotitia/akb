@@ -505,9 +505,9 @@ timing assertions, so the suite scales by shards.
 
 After fixture mode, shard 3 builds the frontend bundle and runs the mock
 suite and the three mock scenarios (Markdown reference, document edit
-recovery, Markdown image rendering) with MSW. The 11 edit recovery tests,
-which include the two-tab draft tests, took 30 seconds locally (four runs)
-and 55 seconds in CI. The 2 image rendering tests took 3 seconds locally and
+recovery, Markdown image rendering) with MSW. The 14 edit recovery tests,
+which include the two-tab draft tests, took 33-35 seconds locally (six runs)
+and 1.0 minute in CI. The 2 image rendering tests took 3 seconds locally and
 9 seconds in CI. Each mock command has a 10-minute Playwright budget. Shard 3
 has a 70-minute job budget. Shards 1 and 2 each have a 30-minute job budget.
 
