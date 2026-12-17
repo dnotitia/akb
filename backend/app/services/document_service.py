@@ -837,7 +837,7 @@ class DocumentService:
 
         # A new document cannot inherit a pre-existing broken placeholder:
         # every AKB asset URL it introduces must still be a confirmed attachment
-        # in this vault. The row locks serialize a concurrent editor discard.
+        # in this vault. The row locks serialize a concurrent discard.
         asset_ids = await asset_service.claim_document_assets(
             conn,
             vault_id=vault_id,

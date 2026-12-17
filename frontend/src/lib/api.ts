@@ -2196,19 +2196,6 @@ export async function getAssetBlob(
   }
 }
 
-/** Best-effort cleanup for an upload that never reached a document commit. */
-export async function discardAsset(vault: string, fileId: string): Promise<void> {
-  const res = await authenticatedFetch(
-    `${API_BASE}/assets/${encodeURIComponent(vault)}/${encodeURIComponent(fileId)}`,
-    { method: "DELETE", keepalive: true },
-    // Cleanup is best effort and may race with logout.  Its 401 must not
-    // invalidate an otherwise live session or abort unrelated image reads.
-    { unauthorized: "preserve-session" },
-  );
-  if (res.ok) return;
-  await throwJsonApiError(res);
-}
-
 // ── Vault files ──
 import { notifyInventoryChanged as notifyConfirmedFileInventory } from "@/lib/inventory-refresh";
 

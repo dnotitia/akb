@@ -9,7 +9,6 @@ import {
 import { DocumentCreateForm } from "@/components/document-create-form";
 import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
-import { discardAsset } from "@/lib/api";
 import { clearDocumentDraft } from "@/lib/document-draft";
 import { useCurrentUser } from "@/contexts/current-user-context";
 
@@ -43,8 +42,6 @@ export function DocumentCreateDialog({
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
-  const [draftAssetIds, setDraftAssetIds] = useState<readonly string[]>([]);
-  const [unclaimedAssetIds, setUnclaimedAssetIds] = useState<readonly string[]>([]);
   const slashMenuDismissRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -53,8 +50,6 @@ export function DocumentCreateDialog({
     setCreating(false);
     setUploading(false);
     setDiscardOpen(false);
-    setDraftAssetIds([]);
-    setUnclaimedAssetIds([]);
     slashMenuDismissRef.current = null;
   }, [open]);
 
@@ -131,8 +126,6 @@ export function DocumentCreateDialog({
               onCreatingChange={setCreating}
               onUploadingChange={setUploading}
               onSlashOpenChange={handleSlashOpenChange}
-              onAssetIdsChange={setDraftAssetIds}
-              onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
             />
           )}
         </DialogContent>
@@ -149,13 +142,9 @@ export function DocumentCreateDialog({
         }
         confirmLabel="Discard draft"
         variant="destructive"
-        onConfirm={async () => {
-          // Keep temporary uploads alive across an unexpected reload so the
-          // local draft can recover. An explicit discard is the authoritative
-          // cleanup path; the server TTL remains the fallback for failures.
-          await Promise.allSettled(
-            [...new Set([...draftAssetIds, ...unclaimedAssetIds])].map((assetId) => discardAsset(vault, assetId)),
-          );
+        // Uploads are never deleted here: the stored draft is shared by every
+        // tab. The server deletes unsaved ones after their expiry.
+        onConfirm={() => {
           clearDocumentDraft(userId, vault);
           onOpenChange(false);
         }}

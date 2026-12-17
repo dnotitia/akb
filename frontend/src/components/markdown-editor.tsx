@@ -16,7 +16,6 @@ import {
   extractMarkdownTargets,
 } from "@akb/markdown-editor";
 import type { MarkdownAsset } from "@akb/markdown-editor";
-import { discardAsset } from "@/lib/api";
 import { normalizeEditorLinkUrl } from "@/lib/editor-link";
 import {
   canonicalAkbMarkdownTarget,
@@ -174,20 +173,11 @@ export interface MarkdownEditorProps {
   document?: string;
   commit?: string;
   onUploadingChange?: (uploading: boolean) => void;
-  preserveUploadsOnUnmount?: boolean;
   claimedAssetIds?: readonly string[] | null;
-  initialUnclaimedAssetIds?: readonly string[];
   initialUnclaimedAssetExpirations?: Readonly<Record<string, string>>;
   onAssetExpirationsChange?: (
     expirations: Readonly<Record<string, string>>,
   ) => void;
-  onUnclaimedAssetIdsChange?: (assetIds: readonly string[]) => void;
-  /**
-   * Asked at cleanup time, never cached: a draft in another browser tab can
-   * share an upload this editor was restored with, and only the caller can
-   * see those drafts.
-   */
-  isAssetReferencedByOtherDraft?: (assetId: string) => boolean;
 }
 
 function MarkdownEditorContent({
@@ -208,25 +198,16 @@ function MarkdownEditorContent({
   document,
   commit,
   onUploadingChange,
-  preserveUploadsOnUnmount = false,
   claimedAssetIds = null,
-  initialUnclaimedAssetIds = [],
   initialUnclaimedAssetExpirations = {},
   onAssetExpirationsChange,
-  onUnclaimedAssetIdsChange,
-  isAssetReferencedByOtherDraft,
 }: MarkdownEditorProps) {
   const [resolutionMarkdown, setResolutionMarkdown] = React.useState(value);
-  const unclaimedAssetIdsRef = React.useRef(new Set(initialUnclaimedAssetIds));
   const unclaimedAssetExpirationsRef = React.useRef(
     new Map(Object.entries(initialUnclaimedAssetExpirations)),
   );
-  const discardingAssetIdsRef = React.useRef(new Set<string>());
-  const preserveUploadsOnUnmountRef = React.useRef(preserveUploadsOnUnmount);
   const onUploadingChangeRef = React.useRef(onUploadingChange);
   const onAssetExpirationsChangeRef = React.useRef(onAssetExpirationsChange);
-  const onUnclaimedAssetIdsChangeRef = React.useRef(onUnclaimedAssetIdsChange);
-  const isAssetReferencedByOtherDraftRef = React.useRef(isAssetReferencedByOtherDraft);
   const adapters = React.useMemo(
     () => createAkbMarkdownAdapters({ vault, document, commit }),
     [commit, document, vault],
@@ -274,73 +255,22 @@ function MarkdownEditorContent({
     ),
   });
 
-  // A layout effect, declared before the post-save cleanup below, so that
-  // cleanup asks the callback from the same render that reported the save.
-  React.useLayoutEffect(() => {
-    isAssetReferencedByOtherDraftRef.current = isAssetReferencedByOtherDraft;
-  }, [isAssetReferencedByOtherDraft]);
-
   React.useEffect(() => {
     onUploadingChangeRef.current = onUploadingChange;
     onAssetExpirationsChangeRef.current = onAssetExpirationsChange;
-    onUnclaimedAssetIdsChangeRef.current = onUnclaimedAssetIdsChange;
-    preserveUploadsOnUnmountRef.current = preserveUploadsOnUnmount;
-  }, [
-    onAssetExpirationsChange,
-    onUnclaimedAssetIdsChange,
-    onUploadingChange,
-    preserveUploadsOnUnmount,
-  ]);
+  }, [onAssetExpirationsChange, onUploadingChange]);
 
   const reportAssetExpirations = React.useCallback(() => {
     onAssetExpirationsChangeRef.current?.(
       Object.fromEntries(unclaimedAssetExpirationsRef.current.entries()),
     );
   }, []);
-  const reportUnclaimedAssetIds = React.useCallback(() => {
-    onUnclaimedAssetIdsChangeRef.current?.([...unclaimedAssetIdsRef.current]);
-  }, []);
-  const discardUnclaimedAsset = React.useCallback(
-    (assetId: string) => {
-      if (
-        !unclaimedAssetIdsRef.current.has(assetId) ||
-        discardingAssetIdsRef.current.has(assetId) ||
-        // The server deletes any never-saved upload on request, so the only
-        // protection for another tab's draft is not asking.
-        isAssetReferencedByOtherDraftRef.current?.(assetId)
-      )
-        return;
-      discardingAssetIdsRef.current.add(assetId);
-      void discardAsset(vault, assetId)
-        .then(() => {
-          unclaimedAssetIdsRef.current.delete(assetId);
-          unclaimedAssetExpirationsRef.current.delete(assetId);
-          reportAssetExpirations();
-          reportUnclaimedAssetIds();
-        })
-        .catch(() => undefined)
-        .finally(() => discardingAssetIdsRef.current.delete(assetId));
-    },
-    [reportAssetExpirations, reportUnclaimedAssetIds, vault],
-  );
-  const discardIfUnclaimed = React.useCallback(
-    (target: string | undefined) => {
-      const assetId = assetIdFromUrl(target);
-      if (assetId) discardUnclaimedAsset(assetId);
-    },
-    [discardUnclaimedAsset],
-  );
-
   const handleAssetUploaded = React.useCallback((asset: MarkdownAsset) => {
     const assetId = asset.id ?? assetIdFromUrl(asset.target);
-    if (!assetId) return;
-    unclaimedAssetIdsRef.current.add(assetId);
-    if (asset.expiresAt) {
-      unclaimedAssetExpirationsRef.current.set(assetId, asset.expiresAt);
-    }
+    if (!assetId || !asset.expiresAt) return;
+    unclaimedAssetExpirationsRef.current.set(assetId, asset.expiresAt);
     reportAssetExpirations();
-    reportUnclaimedAssetIds();
-  }, [reportAssetExpirations, reportUnclaimedAssetIds]);
+  }, [reportAssetExpirations]);
 
   const imageUpload = React.useMemo(
     () => ({
@@ -352,45 +282,19 @@ function MarkdownEditorContent({
         onUploadingChangeRef.current?.(uploading);
       },
       onAssetUploaded: handleAssetUploaded,
-      onAssetReplaced: (previousTarget: string) => {
-        discardIfUnclaimed(previousTarget);
-      },
     }),
-    [adapters.upload, commit, discardIfUnclaimed, document, handleAssetUploaded, vault],
+    [adapters.upload, commit, document, handleAssetUploaded, vault],
   );
 
-  React.useEffect(() => {
-    reportUnclaimedAssetIds();
-  }, [reportUnclaimedAssetIds]);
-  React.useEffect(() => {
-    const unclaimedAssetIds = unclaimedAssetIdsRef.current;
-    return () => {
-      if (!preserveUploadsOnUnmountRef.current) {
-        for (const assetId of unclaimedAssetIds) discardUnclaimedAsset(assetId);
-      }
-      onUploadingChangeRef.current?.(false);
-    };
-  }, [discardUnclaimedAsset]);
+  React.useEffect(() => () => onUploadingChangeRef.current?.(false), []);
+  // An upload is never deleted here: it may be in another tab's draft, and
+  // undo can bring a removed image back. The server deletes unsaved uploads
+  // after their expiry. A save stops the expiry of the uploads it claims.
   React.useLayoutEffect(() => {
     if (claimedAssetIds === null) return;
-    const accepted = new Set(claimedAssetIds);
-    for (const assetId of unclaimedAssetIdsRef.current) {
-      // After a save this editor stops tracking an upload the document now
-      // owns, and one that only another tab's draft still references: that
-      // draft's own cleanup is responsible for it from here on.
-      if (accepted.has(assetId) || isAssetReferencedByOtherDraftRef.current?.(assetId)) {
-        unclaimedAssetIdsRef.current.delete(assetId);
-        unclaimedAssetExpirationsRef.current.delete(assetId);
-      } else discardUnclaimedAsset(assetId);
-    }
+    for (const assetId of claimedAssetIds) unclaimedAssetExpirationsRef.current.delete(assetId);
     reportAssetExpirations();
-    reportUnclaimedAssetIds();
-  }, [
-    claimedAssetIds,
-    discardUnclaimedAsset,
-    reportAssetExpirations,
-    reportUnclaimedAssetIds,
-  ]);
+  }, [claimedAssetIds, reportAssetExpirations]);
 
   const editorClassName = cn(
     "akb-markdown-content prose dark:prose-invert !max-w-none !min-h-96 w-full cursor-text outline-none font-sans text-[15px] leading-7 text-foreground",

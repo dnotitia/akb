@@ -8,7 +8,6 @@ import { CurrentUserProvider } from "@/contexts/current-user-context";
 
 const putDocument = vi.fn();
 const getDocument = vi.fn();
-const discardAsset = vi.fn();
 const ASSET_ID = "123e4567-e89b-42d3-a456-426614174000";
 const vaultTreeState = vi.hoisted(() => ({ tree: [] as unknown[] }));
 
@@ -24,7 +23,6 @@ vi.mock("@/lib/api", () => ({
   },
   putDocument: (...args: unknown[]) => putDocument(...args),
   getDocument: (...args: unknown[]) => getDocument(...args),
-  discardAsset: (...args: unknown[]) => discardAsset(...args),
 }));
 
 vi.mock("@/hooks/use-vault-tree", () => ({
@@ -282,7 +280,7 @@ describe("DocumentCreateDialog reserved collection feedback", () => {
     expect(window.localStorage.length).toBe(0);
   });
 
-  it("restores temporary image ids and discards them with the saved draft", async () => {
+  it("restores temporary image ids and clears the draft on discard", async () => {
     const user = userEvent.setup();
     const first = renderPage("notes");
     await user.type(screen.getByLabelText(/^title/i), "Draft with image");
@@ -299,10 +297,22 @@ describe("DocumentCreateDialog reserved collection feedback", () => {
 
     await user.click(screen.getByRole("button", { name: /close document composer/i }));
     await user.click(screen.getByRole("button", { name: /discard draft/i }));
-    await waitFor(() => {
-      expect(discardAsset).toHaveBeenCalledWith("my-v", ASSET_ID);
-      expect(second.onOpenChange).toHaveBeenCalledWith(false);
-    });
+    await waitFor(() => expect(second.onOpenChange).toHaveBeenCalledWith(false));
+
     expect(window.localStorage.length).toBe(0);
+  });
+
+  it("closes without asking when only a removed upload is left", async () => {
+    const user = userEvent.setup();
+    const { onOpenChange } = renderPage("notes");
+    fireEvent.change(screen.getByLabelText(/local image/i), {
+      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
+    });
+    await user.clear(screen.getByLabelText(/document body/i));
+
+    await user.click(screen.getByRole("button", { name: /close document composer/i }));
+
+    expect(screen.queryByRole("button", { name: /discard draft/i })).not.toBeInTheDocument();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 });

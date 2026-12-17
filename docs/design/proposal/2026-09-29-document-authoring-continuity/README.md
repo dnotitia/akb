@@ -17,7 +17,7 @@ body. Read-mode context remains an overlay, not a permanent form sidebar.
 Edit dismissal, navigation and browser Back protect unsaved work. Native file
 picker focus changes never dismiss authoring; Escape first dismisses editor
 menus. Saving/uploading blocks navigation. Cancel restores the reader; explicit
-discard clears only this draft and its unclaimed assets. Local drafts preserve
+discard clears only this draft; the server expires its unclaimed uploads. Local drafts preserve
 details alongside title/body with backward-compatible recovery. Search query,
 scope and result context survive preview/edit/return without stacked dialogs.
 

@@ -14,7 +14,6 @@ import { ResourceNavigationProvider, useResourceNavigation } from "@/contexts/re
 const editorAssetIds = vi.hoisted(() => ({ value: [] as readonly string[] }));
 const editorCallbacks = vi.hoisted(() => ({
   onUploadingChange: undefined as ((uploading: boolean) => void) | undefined,
-  preserveUploadsOnUnmount: false,
 }));
 
 vi.mock("@/lib/api", async (importOriginal) => {
@@ -22,7 +21,6 @@ vi.mock("@/lib/api", async (importOriginal) => {
   return {
     ...actual,
     getDocument: vi.fn(),
-    discardAsset: vi.fn(),
     getDocumentDiff: vi.fn(),
     getDocumentHistoryWithFallback: vi.fn(),
     getVaultInfo: vi.fn(),
@@ -44,17 +42,14 @@ vi.mock("@/components/markdown-editor", () => ({
       ariaLabel,
       readOnly,
       onUploadingChange,
-      preserveUploadsOnUnmount,
     }: {
       value: string;
       onChange?: (value: string, assetIds?: readonly string[]) => void;
       ariaLabel?: string;
       readOnly?: boolean;
       onUploadingChange?: (uploading: boolean) => void;
-      preserveUploadsOnUnmount?: boolean;
   }) => {
     editorCallbacks.onUploadingChange = onUploadingChange;
-    editorCallbacks.preserveUploadsOnUnmount = preserveUploadsOnUnmount ?? false;
     return (
     <textarea
       aria-label={ariaLabel}
@@ -69,7 +64,6 @@ vi.mock("@/components/markdown-editor", () => ({
 import {
   ApiError,
   DocumentRevisionApiError,
-  discardAsset,
   deleteDocument,
   createPublication,
   getDocument,
@@ -83,7 +77,6 @@ import {
 } from "@/lib/api";
 
 const getDocumentMock = getDocument as unknown as ReturnType<typeof vi.fn>;
-const discardAssetMock = discardAsset as unknown as ReturnType<typeof vi.fn>;
 const deleteDocumentMock = deleteDocument as unknown as ReturnType<typeof vi.fn>;
 const getDocumentDiffMock = getDocumentDiff as unknown as ReturnType<typeof vi.fn>;
 const getDocumentHistoryMock = getDocumentHistoryWithFallback as unknown as ReturnType<typeof vi.fn>;
@@ -383,8 +376,6 @@ async function openVersionHistory(user: ReturnType<typeof userEvent.setup>) {
 beforeEach(() => {
   localStorage.clear();
   getDocumentMock.mockReset();
-  discardAssetMock.mockReset();
-  discardAssetMock.mockResolvedValue(undefined);
   deleteDocumentMock.mockReset();
   vi.mocked(createPublication).mockReset();
   getDocumentDiffMock.mockReset();
@@ -393,7 +384,6 @@ beforeEach(() => {
   getRelationsMock.mockReset();
   editorAssetIds.value = [];
   editorCallbacks.onUploadingChange = undefined;
-  editorCallbacks.preserveUploadsOnUnmount = false;
   updateDocumentMock.mockReset();
   browseVaultMock.mockReset();
   moveDocumentMock.mockReset();
@@ -462,7 +452,7 @@ describe("DocumentPage resource navigation", () => {
     expect(screen.queryByRole("dialog", { name: "Leave this document?" })).not.toBeInTheDocument();
   });
 
-  it("keeps dirty edits on cancel, then leaves with the existing local draft and uploaded assets intact", async () => {
+  it("keeps dirty edits on cancel, then leaves with the existing local draft intact", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
     renderAt("/vault/v/doc/notes%2Fhello.md?view=edit", true);
@@ -480,17 +470,15 @@ describe("DocumentPage resource navigation", () => {
     expect(screen.getByTestId("location-search")).toHaveTextContent("view=edit");
     await user.click(screen.getByRole("link", { name: "Search destination" }));
     dialog = await screen.findByRole("dialog", { name: "Leave this document?" });
-    expect(editorCallbacks.preserveUploadsOnUnmount).toBe(true);
     await user.click(within(dialog).getByRole("button", { name: "Leave document" }));
     expect(await screen.findByText("Vault search destination")).toBeVisible();
     expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")).toEqual([
       expect.objectContaining({ body: `${SAMPLE_CONTENT}\nUnsaved note`, assetIds: ["draft-image"] }),
     ]);
     expect(updateDocumentMock).not.toHaveBeenCalled();
-    expect(discardAssetMock).not.toHaveBeenCalled();
   });
 
-  it("preserves uploaded assets on confirmed departure even when local draft storage fails", async () => {
+  it("warns that changes may be lost on departure when local draft storage fails", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
     renderAt("/vault/v/doc/notes%2Fhello.md?view=edit", true);
@@ -504,10 +492,8 @@ describe("DocumentPage resource navigation", () => {
       const dialog = await screen.findByRole("dialog", { name: "Leave this document?" });
       expect(dialog).toHaveTextContent("this browser could not save a local draft");
       expect(dialog).toHaveTextContent("these changes may be lost");
-      expect(editorCallbacks.preserveUploadsOnUnmount).toBe(true);
       await user.click(within(dialog).getByRole("button", { name: "Leave document" }));
       expect(await screen.findByText("Vault search destination")).toBeVisible();
-      expect(discardAssetMock).not.toHaveBeenCalled();
     } finally {
       storage.mockRestore();
     }
@@ -1163,7 +1149,6 @@ describe("DocumentPage view toggle", () => {
     expect(screen.getByTestId("location-search")).toHaveTextContent("view=edit");
     expect(screen.queryByRole("dialog", { name: "Leave this document?" })).not.toBeInTheDocument();
     expect(updateDocumentMock).not.toHaveBeenCalled();
-    expect(discardAssetMock).not.toHaveBeenCalled();
     expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")[0]).toEqual(
       expect.objectContaining({ title: "Unsaved preview title" }),
     );
@@ -1939,7 +1924,6 @@ describe("DocumentPage view toggle", () => {
       "notes/hello.md",
       expect.objectContaining({ expected_commit: "abcdef1234567" }),
     );
-    expect(discardAssetMock).not.toHaveBeenCalled();
 
     // The server moves again after the notice: applying must read it then.
     serverDoc = makeDoc({
@@ -1957,7 +1941,6 @@ describe("DocumentPage view toggle", () => {
         expect.objectContaining({ expected_commit: "server-commit-2" }),
       ),
     );
-    expect(discardAssetMock).not.toHaveBeenCalled();
   });
 
   it("locks the draft while the latest version is being read", async () => {
@@ -2195,6 +2178,27 @@ describe("DocumentPage view toggle", () => {
     },
   );
 
+  it("does not put back a removed draft over a newer one this tab wrote meanwhile", async () => {
+    const user = userEvent.setup();
+    getVaultInfoMock.mockResolvedValue({ role: "writer" });
+    renderAt("/vault/v/doc/notes%2Fhello.md?view=edit");
+    await user.type(
+      await screen.findByRole("textbox", { name: "Document body (markdown)" }),
+      " still editing",
+    );
+    await screen.findByText("Draft saved locally");
+    const [draft] = listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md");
+    const key = documentEditDraftStorageKey(draft.userId, draft.vault, draft.document, draft.tabId, draft.draftId);
+    const oldValue = localStorage.getItem(key)!;
+    // Another tab removed the record, and this tab's next write landed before
+    // the removal's event arrived.
+    const newer = JSON.stringify({ ...JSON.parse(oldValue), body: "newer body" });
+    localStorage.setItem(key, newer);
+    window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue: null }));
+
+    expect(localStorage.getItem(key)).toBe(newer);
+  });
+
   it("settles the source draft when its restored copy is edited back to the server text, edited again and saved", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
@@ -2268,7 +2272,7 @@ describe("DocumentPage view toggle", () => {
     ).toEqual(["source-draft"]);
   });
 
-  it("settles the source draft when its restored copy is edited back to the server text and then discarded", async () => {
+  it("keeps the source draft when Cancel leaves a restored copy with an upload edited back to the server text", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
     saveDocumentEditDraft({
@@ -2282,8 +2286,8 @@ describe("DocumentPage view toggle", () => {
       baseBody: SAMPLE_CONTENT,
       title: "DocTitle",
       body: "Draft from the other tab",
-      // An upload still counts as unsaved work once the text is back to the
-      // server's, so Cancel asks before leaving.
+      // The upload is not in the edited-back text, so it is nothing to lose:
+      // Cancel leaves as it does without one.
       assetIds: ["6d04dc8a-0302-4a85-a314-e7485ff5a610"],
       editorVersion: DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
       markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
@@ -2297,10 +2301,12 @@ describe("DocumentPage view toggle", () => {
     });
     await screen.findByText("No changes");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
     await screen.findByRole("button", { name: "Edit" });
 
-    expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Discard changes" })).not.toBeInTheDocument();
+    expect(
+      listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md").map((draft) => draft.draftId),
+    ).toEqual(["source-draft"]);
   });
 
   it("does not resurrect a draft after explicit discard and a later reopen", async () => {

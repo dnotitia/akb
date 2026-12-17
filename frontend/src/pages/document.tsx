@@ -34,7 +34,6 @@ import {
 import {
   ApiError,
   browseVault,
-  discardAsset,
   deleteDocument,
   getDocument,
   getDocumentHistoryWithFallback,
@@ -100,6 +99,7 @@ import {
   DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
   documentEditDraftStorageKey,
   documentEditDraftTabId,
+  clearUnchangedDocumentEditDrafts,
   loadDocumentEditDraft,
   listDocumentEditDrafts,
   saveDocumentEditDraft,
@@ -291,7 +291,6 @@ function DocumentPageContent({
   const [editingTitle, setEditingTitle] = useState("");
   const [editingAssetIds, setEditingAssetIds] = useState<readonly string[]>([]);
   const [editingAssetExpirations, setEditingAssetExpirations] = useState<Readonly<Record<string, string>>>({});
-  const [unclaimedAssetIds, setUnclaimedAssetIds] = useState<readonly string[]>([]);
   const [originalContent, setOriginalContent] = useState("");
   const [originalTitle, setOriginalTitle] = useState("");
   const [originalDetails, setOriginalDetails] = useState(() => documentDetailsFrom({}));
@@ -327,6 +326,10 @@ function DocumentPageContent({
   const hydratedKey = useRef<number | null>(null);
   const editorHydrationModeRef = useRef<"server" | "draft">("server");
   const documentIdentityRef = useRef<string | null>(null);
+  // True from the commit where the document identity changed until the next
+  // commit's `[editorKey]` effect resets it. The page state there still holds the previous document,
+  // so no draft is stored from it.
+  const identityChangingRef = useRef(false);
   const hydratedDocumentSnapshotRef = useRef<unknown>(null);
   const editBaseCommitRef = useRef<string | null>(null);
   const draftHydratedForRef = useRef<string | null>(null);
@@ -341,9 +344,6 @@ function DocumentPageContent({
   useEffect(() => {
     if (view !== "edit" && !draftSessionRef.current) restoredFromRef.current = undefined;
   }, [view]);
-  // Uploads of the other tabs' drafts this page removed. Their tab may still
-  // be showing them, and no stored draft says so any more.
-  const settledDraftAssetIdsRef = useRef(new Set<string>());
   const draftTabIdRef = useRef<string | null>(null);
   const skipNextDraftSaveRef = useRef(false);
   const restoredDraftRevisionRef = useRef<number | null>(null);
@@ -361,7 +361,9 @@ function DocumentPageContent({
   const normalizedEditingTitle = documentTitleKey(editingTitle);
   const titleChanged = normalizedEditingTitle !== documentTitleKey(originalTitle);
   const isDirty = contentChanged || titleChanged || !documentDetailsEqual(editingDetails, originalDetails);
-  const hasUnsavedWork = isDirty || uploadingImage || unclaimedAssetIds.length > 0;
+  // What leaving would lose. An upload no longer in the body is not part of
+  // it: no draft keeps it, and the server deletes it after its expiry.
+  const hasUnsavedWork = isDirty || uploadingImage;
   const requestEditorExit = useCallback((proceed: () => void) => {
     if (view === "edit" && (hasUnsavedWork || savingBody || rebasing)) setPendingNavigation({ proceed });
     else proceed();
@@ -406,8 +408,11 @@ function DocumentPageContent({
     // page state already owns the server/draft baseline, so user input from
     // the mounted editor must not be mistaken for that first emission (the
     // mock editor has no mount event and otherwise makes clear() rewrite the
-    // OCC base to an empty string).
+    // OCC base to an empty string). The key also changes with the document
+    // identity, so this commit, which renders the new document's state, ends
+    // the identity change.
     hydratedKey.current = editorKey;
+    identityChangingRef.current = false;
   }, [editorKey]);
 
   function setBaseCommit(commit: string | null) {
@@ -788,9 +793,9 @@ function DocumentPageContent({
 
     if (identityChanged) {
       documentIdentityRef.current = identity;
+      identityChangingRef.current = true;
       draftHydratedForRef.current = null;
       draftSessionRef.current = null;
-      settledDraftAssetIdsRef.current.clear();
       restoredFromRef.current = undefined;
       skipNextDraftSaveRef.current = false;
       draftTabIdRef.current = currentUserId ? documentEditDraftTabId() : null;
@@ -811,7 +816,6 @@ function DocumentPageContent({
       setEditingDetails(documentDetailsFrom(d));
       setEditingAssetIds([]);
       setEditingAssetExpirations({});
-      setUnclaimedAssetIds([]);
       setEditorInitialContent(d.content || "");
       editorHydrationModeRef.current = "server";
       hydratedKey.current = null;
@@ -829,7 +833,6 @@ function DocumentPageContent({
       setEditingDetails(documentDetailsFrom(d));
       setEditingAssetIds([]);
       setEditingAssetExpirations({});
-      setUnclaimedAssetIds([]);
       setEditorInitialContent(d.content || "");
       editorHydrationModeRef.current = "server";
       hydratedKey.current = null;
@@ -858,6 +861,7 @@ function DocumentPageContent({
     if (draftHydratedForRef.current === hydrationKey) return;
     draftHydratedForRef.current = hydrationKey;
     draftTabIdRef.current ||= documentEditDraftTabId();
+    clearUnchangedDocumentEditDrafts(currentUserId, name, identity);
     const result = loadDocumentEditDraft(
       currentUserId,
       name,
@@ -872,9 +876,7 @@ function DocumentPageContent({
       const stored = result.draft;
       const sameTab = stored.tabId === draftTabIdRef.current;
       // Another tab's draft is copied, and the copy is stored only once edited
-      // (unedited, it would be restored again after its source was saved). Until
-      // then the source tab cannot see this tab shows the same uploads: if it
-      // discards them first, a save here is rejected and names the missing images.
+      // (unedited, it would be restored again after its source was saved).
       draftSessionRef.current = sameTab
         ? stored
         : { ...stored, draftId: createDocumentEditDraftId(), tabId: draftTabIdRef.current };
@@ -896,7 +898,6 @@ function DocumentPageContent({
       setEditingTitle(stored.title);
       setEditingAssetIds(stored.assetIds);
       setEditingAssetExpirations(stored.assetExpiresAt ?? {});
-      setUnclaimedAssetIds(stored.assetIds);
       setEditorInitialContent(stored.body);
       editorHydrationModeRef.current = "draft";
       hydratedKey.current = null;
@@ -908,22 +909,6 @@ function DocumentPageContent({
           ? "This draft has expired. Its text is kept for copying; attached images may no longer be available."
           : "Local draft restored",
       );
-      if (result.status === "expired") {
-        const protectedAssetIds = new Set(
-          listDocumentEditDrafts(currentUserId, name, identity)
-            .filter(
-              (draft) =>
-                draft.draftId !== stored.draftId &&
-                Date.parse(draft.expiresAt) > Date.now(),
-            )
-            .flatMap((draft) => draft.assetIds),
-        );
-        void Promise.allSettled(
-          stored.assetIds
-            .filter((assetId) => !protectedAssetIds.has(assetId))
-            .map((assetId) => discardAsset(name, assetId)),
-        );
-      }
     } else if (result.status === "incompatible") {
       setDraftStatus("incompatible");
       setDraftNotice(
@@ -936,7 +921,7 @@ function DocumentPageContent({
   }, [currentUserId, docQuery.data, name, view]);
 
   useEffect(() => {
-    if (view !== "edit" || !currentUserId || !name || !doc?.path) return;
+    if (view !== "edit" || identityChangingRef.current || !currentUserId || !name || !doc?.path) return;
     if (draftStatus === "expired" || draftStatus === "incompatible" || draftStatus === "unavailable") {
       return;
     }
@@ -951,20 +936,9 @@ function DocumentPageContent({
       return;
     }
     if (!isDirty) {
-      const existing = draftSessionRef.current;
-      if (existing) {
-        clearDocumentEditDraft(existing);
-        const currentAssets = new Set(editingAssetIds);
-        const protectedAssets = protectedDraftAssetIds(existing.draftId);
-        void Promise.allSettled(
-          existing.assetIds
-            .filter(
-              (assetId) =>
-                !currentAssets.has(assetId) && !protectedAssets.has(assetId),
-            )
-            .map((assetId) => discardAsset(name, assetId)),
-        );
-      }
+      // Only the stored draft goes. Its uploads stay: undo can bring a removed
+      // image back.
+      if (draftSessionRef.current) clearDocumentEditDraft(draftSessionRef.current);
       draftSessionRef.current = null;
       setDraftStatus("idle");
       setDraftNotice("");
@@ -1009,6 +983,7 @@ function DocumentPageContent({
   useEffect(() => {
     if (
       view !== "edit" ||
+      identityChangingRef.current ||
       !isDirty ||
       draftStatus === "expired" ||
       draftStatus === "incompatible" ||
@@ -1050,7 +1025,8 @@ function DocumentPageContent({
 
   // Another tab that restored this tab's draft removes it when it saves or
   // discards its copy. While this tab is still editing, put the record back
-  // so a reload keeps the unsaved work and its uploads stay referenced.
+  // so a reload keeps the unsaved work. A record this tab wrote after the
+  // removal is newer, so it stays.
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       const session = draftSessionRef.current;
@@ -1066,7 +1042,9 @@ function DocumentPageContent({
         )
       ) return;
       try {
-        window.localStorage.setItem(event.key, event.oldValue);
+        if (window.localStorage.getItem(event.key) === null) {
+          window.localStorage.setItem(event.key, event.oldValue);
+        }
       } catch {
         // The draft then remains only in this tab, as for any failed write.
       }
@@ -1308,14 +1286,10 @@ function DocumentPageContent({
       // tab-strip remount and the user never sees it.
       flushSync(() => {
         flashSaved();
-        // Let the editor's unmount cleanup run only after the server has
-        // atomically claimed referenced uploads. During the request this stays
-        // true so navigation cleanup cannot discard assets being saved.
         setSavingBody(false);
         setClaimedAssetIds(assetIdsToClaim);
       });
-      // Only now: the editor cleanup that just ran still had to see these
-      // drafts, so it would not delete an upload their tab may be showing.
+      // The save settles the drafts this edit was restored from.
       clearSupersededDrafts(restoredFrom);
       const p = new URLSearchParams(searchParams);
       if (returnReadModeRef.current === "raw") p.set("view", "raw");
@@ -1391,25 +1365,6 @@ function DocumentPageContent({
     setView(returnReadModeRef.current);
   }
 
-  function protectedDraftAssetIds(excludeDraftId?: string): Set<string> {
-    const settled = settledDraftAssetIdsRef.current;
-    if (!currentUserId || !name || !doc?.path) return new Set(settled);
-    return new Set([
-      ...settled,
-      ...listDocumentEditDrafts(
-        currentUserId,
-        name,
-        documentIdentity(name, doc),
-      )
-        .filter(
-          (draft) =>
-            draft.draftId !== excludeDraftId &&
-            Date.parse(draft.expiresAt) > Date.now(),
-        )
-        .flatMap((draft) => draft.assetIds),
-    ]);
-  }
-
   // Removes the other tabs' drafts this one was restored from, unless their
   // own tab has written them again since and is therefore still editing.
   function clearSupersededDrafts(sources: StoredDocumentEditDraft["supersedes"]) {
@@ -1420,34 +1375,22 @@ function DocumentPageContent({
         (draft) => draft.tabId === source.tabId && draft.draftId === source.draftId,
       );
       if (!record || record.updatedAt !== source.updatedAt) continue;
-      for (const assetId of record.assetIds) settledDraftAssetIdsRef.current.add(assetId);
       clearDocumentEditDraft(record);
     }
   }
 
-  async function discardEditDraft() {
+  function discardEditDraft() {
     if (storageSaveTimerRef.current !== null) window.clearTimeout(storageSaveTimerRef.current);
     storageSaveTimerRef.current = null;
     const draft = draftSessionRef.current;
-    const protectedAssets = protectedDraftAssetIds(draft?.draftId);
     latestDraftInputRef.current = null;
     skipNextDraftSaveRef.current = false;
-    const assets = new Set<string>([
-      ...(draft?.assetIds || []),
-      ...editingAssetIds,
-      ...unclaimedAssetIds,
-    ]);
     if (draft) clearDocumentEditDraft(draft);
     if (draftRecovery?.status === "expired") {
       clearDocumentEditDraft(draftRecovery.draft);
     }
-    await Promise.allSettled(
-      [...assets]
-        .filter((assetId) => !protectedAssets.has(assetId))
-        .map((assetId) => discardAsset(name!, assetId)),
-    );
-    // After the discards above, which had to treat these drafts as still
-    // referencing their uploads.
+    // The discard settles the drafts this edit was restored from. Uploads are
+    // never deleted here; the server deletes unsaved ones after their expiry.
     clearSupersededDrafts(restoredFromRef.current);
     restoredFromRef.current = undefined;
     draftSessionRef.current = null;
@@ -1472,7 +1415,7 @@ function DocumentPageContent({
           ? "The latest version is still loading. Wait for it to finish before leaving."
         : uploadingImage
           ? "An image is still uploading. Wait for the upload to finish before leaving."
-          : hasUnsavedWork
+          : isDirty
             ? draftStatus === "error" || draftStatus === "unavailable"
               ? "Your changes have not been saved to the Vault, and this browser could not save a local draft. If you leave, these changes may be lost."
               : "Your changes have not been saved to the Vault. A local draft may be available in this browser, but recovery depends on browser storage and draft or attachment expiry."
@@ -1493,8 +1436,10 @@ function DocumentPageContent({
         const destination = pendingNavigation;
         setPendingNavigation(null);
         // The existing unmount handler attempts draft persistence. Leaving is
-        // not a discard: do not clear local drafts or delete uploaded assets.
-        if (hasUnsavedWork) persistEditDraft();
+        // not a discard: do not clear local drafts.
+        // Only changes are stored: with no changes left, an upload whose image
+        // was removed is nothing to restore.
+        if (isDirty) persistEditDraft();
         if (destination) {
           // Direct close also uses Back. Once explicitly confirmed, let that
           // traversal pass; a guarded POP already owns its single-use replay.
@@ -1925,9 +1870,6 @@ function DocumentPageContent({
                         onAssetExpirationsChange={(expirations) => {
                           setEditingAssetExpirations(expirations);
                         }}
-                        onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
-                        isAssetReferencedByOtherDraft={(assetId) =>
-                          protectedDraftAssetIds(draftSessionRef.current?.draftId).has(assetId)}
                         ariaLabel={isGuideDocument ? "Vault guide body" : "Document body (markdown)"}
                         readOnly={savingBody || rebasing || !canEdit}
                         vault={name!}
@@ -1941,16 +1883,7 @@ function DocumentPageContent({
                           if (uploading) setClaimedAssetIds(null);
                         }}
                         onSlashOpenChange={handleEditorMenuChange}
-                        preserveUploadsOnUnmount={
-                          pendingNavigation !== null ||
-                          savingBody ||
-                          draftStatus === "saving" ||
-                          draftStatus === "saved" ||
-                          draftStatus === "restored" ||
-                          draftStatus === "expired"
-                        }
                         claimedAssetIds={claimedAssetIds}
-                        initialUnclaimedAssetIds={editingAssetIds}
                         initialUnclaimedAssetExpirations={editingAssetExpirations}
                       />
                     </Suspense>
@@ -2259,13 +2192,12 @@ function DocumentPageContent({
         cancelLabel="Keep editing"
         variant="destructive"
         returnFocusRef={editTitleRef}
-        onConfirm={async () => {
+        onConfirm={() => {
           const existingPath = pendingExistingPath;
-          await discardEditDraft();
+          discardEditDraft();
           setEditingContent(originalContent);
           setEditingTitle(originalTitle);
           setEditingAssetIds([]);
-          setUnclaimedAssetIds([]);
           setTitleTouched(false);
           setServerTitleConflict(null);
           if (existingPath) continueNavigation(() => openExistingDocument(existingPath));
@@ -2284,15 +2216,14 @@ function DocumentPageContent({
         confirmLabel="Discard changes"
         variant="destructive"
         returnFocusRef={cancelEditButtonRef}
-        onConfirm={async () => {
+        onConfirm={() => {
           const next = pendingView;
-          await discardEditDraft();
+          discardEditDraft();
           setEditingContent(originalContent);
           setEditorInitialContent(originalContent);
           setEditingTitle(originalTitle);
           setEditingDetails(originalDetails);
           setEditingAssetIds([]);
-          setUnclaimedAssetIds([]);
           setEditorKey((k) => k + 1);
           setBodyError("");
           setTitleTouched(false);

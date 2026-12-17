@@ -56,9 +56,7 @@ export interface DocumentCreateFormProps {
   onCreatingChange?: (creating: boolean) => void;
   onUploadingChange?: (uploading: boolean) => void;
   onSlashOpenChange?: (open: boolean, dismiss?: () => void) => void;
-  onAssetIdsChange?: (assetIds: readonly string[]) => void;
   onAssetExpirationsChange?: (expirations: Readonly<Record<string, string>>) => void;
-  onUnclaimedAssetIdsChange?: (assetIds: readonly string[]) => void;
 }
 
 /** Depth-first collection paths for the location suggestions. */
@@ -98,9 +96,7 @@ export function DocumentCreateForm({
   onCreatingChange,
   onUploadingChange,
   onSlashOpenChange,
-  onAssetIdsChange,
   onAssetExpirationsChange,
-  onUnclaimedAssetIdsChange,
 }: DocumentCreateFormProps) {
   const userId = useCurrentUser()?.user_id ?? "";
   const restoredDraft = useMemo(() => loadDocumentDraft(userId, vault), [userId, vault]);
@@ -131,9 +127,6 @@ export function DocumentCreateForm({
   );
   const [bodyAssetExpirations, setBodyAssetExpirations] = useState<Readonly<Record<string, string>>>(
     restoredDraft?.assetExpiresAt ?? {},
-  );
-  const [unclaimedAssetIds, setUnclaimedAssetIds] = useState<readonly string[]>(
-    restoredDraft?.assetIds ?? [],
   );
   const [claimedAssetIds, setClaimedAssetIds] = useState<readonly string[] | null>(null);
   const [error, setError] = useState("");
@@ -170,16 +163,13 @@ export function DocumentCreateForm({
     summary.trim() !== "" ||
     tags.length > 0 ||
     hasMeaningfulMarkdown(body);
-  const hasUnsavedWork = isDirty || uploadingImage || unclaimedAssetIds.length > 0;
+  // What closing would lose. An upload no longer in the body is not part of
+  // it: the server deletes it after its expiry.
+  const hasUnsavedWork = isDirty || uploadingImage;
 
   useEffect(() => onDirtyChange?.(hasUnsavedWork), [hasUnsavedWork, onDirtyChange]);
   useEffect(() => onCreatingChange?.(creating), [creating, onCreatingChange]);
   useEffect(() => onUploadingChange?.(uploadingImage), [uploadingImage, onUploadingChange]);
-  useEffect(() => onAssetIdsChange?.(bodyAssetIds), [bodyAssetIds, onAssetIdsChange]);
-  useEffect(
-    () => onUnclaimedAssetIdsChange?.(unclaimedAssetIds),
-    [onUnclaimedAssetIdsChange, unclaimedAssetIds],
-  );
 
   useEffect(() => {
     if (creating) return;
@@ -545,7 +535,6 @@ export function DocumentCreateForm({
                 setBodyAssetExpirations(expirations);
                 onAssetExpirationsChange?.(expirations);
               }}
-              onUnclaimedAssetIdsChange={setUnclaimedAssetIds}
               placeholder="Write something worth keeping…"
               ariaLabelledby="doc-body-label"
               required
@@ -559,9 +548,7 @@ export function DocumentCreateForm({
                 if (uploading) setClaimedAssetIds(null);
               }}
               onSlashOpenChange={onSlashOpenChange}
-              initialUnclaimedAssetIds={restoredDraft?.assetIds}
               initialUnclaimedAssetExpirations={restoredDraft?.assetExpiresAt}
-              preserveUploadsOnUnmount
               claimedAssetIds={claimedAssetIds}
             />
           </Suspense>

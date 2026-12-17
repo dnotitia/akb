@@ -9,7 +9,6 @@ const apiMocks = vi.hoisted(() => ({
   refreshPublicationViewGrant: vi.fn(),
   publicationAssetUrl: vi.fn(),
   uploadAsset: vi.fn(),
-  discardAsset: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => apiMocks);
