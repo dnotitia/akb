@@ -113,6 +113,7 @@ function renderEditor(url = "/vault/v/doc/notes%2Fhello.md?view=edit") {
               <NavigationProbe />
               <Routes>
                 <Route path="/vault/:name/doc/:id" element={<DocumentPage />} />
+                <Route path="*" element={<p>Elsewhere</p>} />
               </Routes>
             </ResourceNavigationProvider>
           </VaultRefreshProvider>
@@ -423,6 +424,26 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     await settle();
 
     expect(discardAsset).not.toHaveBeenCalled();
+  });
+
+  it("stores no draft when the document is left with only a removed upload", async () => {
+    const user = userEvent.setup();
+    const { container } = renderEditor();
+    await uploadImage(container);
+    await screen.findByText("Draft saved locally");
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await screen.findByText("No changes");
+
+    await act(async () => navigateTo("/vault/v"));
+    await user.click(await screen.findByRole("button", { name: "Leave document" }));
+    await screen.findByText("Elsewhere");
+    await settle();
+
+    // A stored draft equal to the saved text would be restored on the next
+    // visit for nothing.
+    expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
+    // The upload was made in this visit and is in no body or draft.
+    expect(discardAsset).toHaveBeenCalledWith("v", ASSET_ID);
   });
 
   it("keeps the upload of this tab's own restored draft when it is discarded", async () => {

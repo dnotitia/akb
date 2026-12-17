@@ -1486,7 +1486,9 @@ function DocumentPageContent({
         setPendingNavigation(null);
         // The existing unmount handler attempts draft persistence. Leaving is
         // not a discard: do not clear local drafts or delete uploaded assets.
-        if (hasUnsavedWork) persistEditDraft();
+        // Only changes are stored: an upload whose image was removed leaves
+        // nothing to restore, and the editor's unmount deletes it.
+        if (isDirty) persistEditDraft();
         if (destination) {
           // Direct close also uses Back. Once explicitly confirmed, let that
           // traversal pass; a guarded POP already owns its single-use replay.
