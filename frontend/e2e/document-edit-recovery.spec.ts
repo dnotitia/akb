@@ -776,6 +776,50 @@ test.describe("document edit recovery mock contract", () => {
     ).toBe(200);
   });
 
+  test("undo brings back an image replaced by another upload", async ({ page, request }) => {
+    const recovery = await fixture(request);
+    const deleteRequests: string[] = [];
+    page.on("request", (sent) => {
+      if (sent.method() === "DELETE") deleteRequests.push(sent.url());
+    });
+    await page.goto(recovery.identity!.start_url!);
+    await page.getByTestId("markdown-editor").locator('input[type="file"]').setInputFiles({
+      name: "recovery.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    const image = page.getByRole("button", { name: /Remove image: recovery/ });
+    await expect(image).toBeVisible();
+    const uploaded = (await operate(request, recovery.operations!.state)).assets as Array<{
+      id: string;
+    }>;
+    expect(uploaded).toHaveLength(1);
+    const assetId = uploaded[0].id;
+
+    const chooser = page.waitForEvent("filechooser");
+    await page.getByRole("button", { name: /^Replace image/ }).click();
+    await (await chooser).setFiles({
+      name: "replacement.png",
+      mimeType: "image/png",
+      buffer: ONE_PIXEL_PNG,
+    });
+    const replacement = page.getByRole("button", { name: /Remove image: replacement/ });
+    await expect(replacement).toBeVisible();
+    await expect(image).toHaveCount(0);
+
+    await page.getByRole("textbox", { name: "Document body (markdown)" }).focus();
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(image).toBeVisible();
+    await expect(page.getByRole("img", { name: "recovery" })).toBeVisible();
+    await expect(page.getByText("Image unavailable")).toHaveCount(0);
+    expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
+
+    await page.getByRole("button", { name: "Save changes" }).click();
+    await expect(page.getByRole("button", { name: "Save changes" })).toHaveCount(0);
+    const afterSave = await operate(request, recovery.operations!.state);
+    expect(afterSave.document.content).toContain(assetId);
+  });
+
   // A browser's Duplicate Tab copies sessionStorage, so the copy has the tab
   // identity of the tab it was made from and restores that tab's own draft.
   test("discarding in a duplicated tab keeps the upload the original tab shows", async ({

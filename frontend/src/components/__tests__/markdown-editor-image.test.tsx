@@ -324,7 +324,61 @@ describe("MarkdownEditor image insertion", () => {
       ).toBe(true),
     );
     expect(screen.getAllByRole("img")).toHaveLength(1);
+  });
+
+  it("keeps a replaced upload until a save leaves it out, so undo can bring it back", async () => {
+    const replacementId = "1de35742-b719-42ed-b140-623ed81151a2";
+    apiMocks.uploadAsset
+      .mockResolvedValueOnce({
+        id: ASSET_ID,
+        url: `/api/assets/${ASSET_ID}`,
+        name: "diagram.png",
+        mime_type: "image/png",
+        size_bytes: 5,
+      })
+      .mockResolvedValueOnce({
+        id: replacementId,
+        url: `/api/assets/${replacementId}`,
+        name: "replacement.png",
+        mime_type: "image/png",
+        size_bytes: 5,
+      });
+    const user = userEvent.setup();
+    const { container, rerender } = render(
+      <MarkdownEditor value="Draft" vault="team" onChange={vi.fn()} />,
+    );
+    const picker = container.querySelector('input[type="file"]')!;
+    fireEvent.change(picker, {
+      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
+    });
+    await screen.findByRole("img", { name: "diagram" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace image: diagram" }));
+    fireEvent.change(picker, {
+      target: {
+        files: [new File(["replacement"], "replacement.png", { type: "image/png" })],
+      },
+    });
+    await screen.findByRole("img", { name: "replacement" });
+    await Promise.resolve();
+    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
+
+    // Undo puts the first upload's reference back; it must still exist.
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    expect(await screen.findByRole("img", { name: "diagram" })).toBeVisible();
+    expect(apiMocks.discardAsset).not.toHaveBeenCalled();
+
+    // A save that keeps only the replacement deletes the first upload.
+    rerender(
+      <MarkdownEditor
+        value="Draft"
+        vault="team"
+        onChange={vi.fn()}
+        claimedAssetIds={[replacementId]}
+      />,
+    );
     await waitFor(() => expect(apiMocks.discardAsset).toHaveBeenCalledWith("team", ASSET_ID));
+    expect(apiMocks.discardAsset).toHaveBeenCalledTimes(1);
   });
 
   it("uses the exact document revision when resolving an existing image", async () => {

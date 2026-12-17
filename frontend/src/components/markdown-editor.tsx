@@ -324,14 +324,6 @@ function MarkdownEditorContent({
     },
     [reportAssetExpirations, reportUnclaimedAssetIds, vault],
   );
-  const discardIfUnclaimed = React.useCallback(
-    (target: string | undefined) => {
-      const assetId = assetIdFromUrl(target);
-      if (assetId) discardUnclaimedAsset(assetId);
-    },
-    [discardUnclaimedAsset],
-  );
-
   const handleAssetUploaded = React.useCallback((asset: MarkdownAsset) => {
     const assetId = asset.id ?? assetIdFromUrl(asset.target);
     if (!assetId) return;
@@ -353,11 +345,11 @@ function MarkdownEditorContent({
         onUploadingChangeRef.current?.(uploading);
       },
       onAssetUploaded: handleAssetUploaded,
-      onAssetReplaced: (previousTarget: string) => {
-        discardIfUnclaimed(previousTarget);
-      },
+      // A replaced upload is not deleted here: undo can put its reference
+      // back. It stays tracked like a removed image, so a save without it, a
+      // discard or the unmount cleanup deletes it.
     }),
-    [adapters.upload, commit, discardIfUnclaimed, document, handleAssetUploaded, vault],
+    [adapters.upload, commit, document, handleAssetUploaded, vault],
   );
 
   React.useEffect(() => {
