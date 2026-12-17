@@ -282,7 +282,7 @@ describe("DocumentPage uploads shared with another tab's draft", () => {
 });
 
 describe("DocumentPage deletes only the uploads made during this visit", () => {
-  it("keeps the upload of a draft left behind when the page moves to another document", async () => {
+  it("keeps another tab's upload when this tab, showing no changes, moves to another document", async () => {
     const user = userEvent.setup();
     const second = "v:notes/second.md";
     vi.mocked(getDocument).mockImplementation(async (_vault: string, id: string) => {
@@ -303,7 +303,7 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     });
     saveDocumentEditDraft({
       draftId: "second-draft",
-      tabId: documentEditDraftTabId(),
+      tabId: OTHER_TAB,
       userId: USER.user_id,
       vault: "v",
       document: second,
@@ -311,19 +311,27 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
       baseTitle: "Second",
       baseBody: "Second body",
       title: "Second",
-      body: `Second body edited\n\n![diagram](/api/assets/${ASSET_ID})`,
+      body: `Second body\n\n![diagram](/api/assets/${ASSET_ID})`,
       assetIds: [ASSET_ID],
       editorVersion: DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
       markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
     });
-    renderEditor("/vault/v/doc/notes%2Fsecond.md?view=edit");
+    const { queryClient } = renderEditor("/vault/v/doc/notes%2Fsecond.md?view=edit");
 
     expect(await screen.findByText("Local draft restored")).toBeInTheDocument();
     await screen.findByRole("img", { name: "diagram" });
-    // Keep editing so the draft is stored again by this visit.
-    await user.type(screen.getByRole("textbox", { name: "Document title" }), " more");
-    await screen.findByText("Draft saved locally");
+    // With no changes left, leaving stores no draft, so the editor's unmount
+    // does not keep its uploads; only the identity change protects this one.
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await screen.findByText("No changes");
 
+    // With the other document already cached, the page renders it at once and
+    // the editor is still mounted in the commit where the identity changes.
+    // Otherwise the page would show loading and unmount the editor first.
+    const hello = await getDocument("v", "notes/hello.md");
+    for (const [key] of queryClient.getQueriesData({ queryKey: ["document", "v", "notes/second.md"] })) {
+      queryClient.setQueryData(["document", "v", "notes/hello.md", ...key.slice(3)], hello);
+    }
     // The page stays mounted while the route moves to the other document.
     await act(async () => navigateTo("/vault/v/doc/notes%2Fhello.md?view=edit"));
     await user.click(await screen.findByRole("button", { name: "Leave document" }));
@@ -334,7 +342,7 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
 
     expect(discardAsset).not.toHaveBeenCalled();
     expect(listDocumentEditDrafts(USER.user_id, "v", second)).toEqual([
-      expect.objectContaining({ draftId: "second-draft", assetIds: [ASSET_ID] }),
+      expect.objectContaining({ tabId: OTHER_TAB, assetIds: [ASSET_ID] }),
     ]);
   });
 
