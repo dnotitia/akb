@@ -1,5 +1,10 @@
 import { DOC_TYPES, type DocType } from "@/lib/doc-constants";
-import { isDocumentDetailsValues, type DocumentDetailsValues } from "@/lib/document-details";
+import {
+  documentDetailsEqual,
+  isDocumentDetailsValues,
+  type DocumentDetailsValues,
+} from "@/lib/document-details";
+import { documentTitleKey } from "@/lib/document-title-conflict";
 import { parseDocUri } from "@/lib/uri";
 
 const DRAFT_VERSION = 2;
@@ -283,6 +288,17 @@ function readDocumentEditDraftEntries(
   return { active, incompatible };
 }
 
+// The edit page's test for unsaved changes, applied to a stored record.
+function draftHasChanges(draft: StoredDocumentEditDraft): boolean {
+  return (
+    draft.body !== draft.baseBody ||
+    documentTitleKey(draft.title) !== documentTitleKey(draft.baseTitle) ||
+    (draft.details !== undefined &&
+      draft.baseDetails !== undefined &&
+      !documentDetailsEqual(draft.details, draft.baseDetails))
+  );
+}
+
 export function loadDocumentEditDraft(
   userId: string,
   vault: string,
@@ -292,8 +308,13 @@ export function loadDocumentEditDraft(
 ): DocumentEditDraftLoadResult {
   try {
     const entries = readDocumentEditDraftEntries(userId, vault, document);
-    const exactTab = entries.active.filter((draft) => draft.tabId === tabId);
-    const candidate = [...exactTab, ...entries.active.filter((draft) => draft.tabId !== tabId)][0];
+    // A record with no changes has nothing to restore. Drafts are stored only
+    // with changes, but older versions also stored one when an edit was left
+    // with only an upload. Loading only reads; the edit page removes such
+    // records with `clearUnchangedDocumentEditDrafts`.
+    const active = entries.active.filter(draftHasChanges);
+    const exactTab = active.filter((draft) => draft.tabId === tabId);
+    const candidate = [...exactTab, ...active.filter((draft) => draft.tabId !== tabId)][0];
     if (candidate) {
       return Date.parse(candidate.expiresAt) <= now.getTime()
         ? { status: "expired", draft: candidate }
@@ -305,6 +326,22 @@ export function loadDocumentEditDraft(
       : { status: "none" };
   } catch {
     return { status: "storage-unavailable" };
+  }
+}
+
+// Removes the records `loadDocumentEditDraft` skips. Their uploads are left
+// for the server to expire.
+export function clearUnchangedDocumentEditDrafts(
+  userId: string,
+  vault: string,
+  document: string,
+): void {
+  try {
+    for (const draft of readDocumentEditDraftEntries(userId, vault, document).active) {
+      if (!draftHasChanges(draft)) clearDocumentEditDraft(draft);
+    }
+  } catch {
+    // Storage is unavailable; loading reports it.
   }
 }
 

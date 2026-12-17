@@ -447,6 +447,21 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     expect(discardAsset).not.toHaveBeenCalled();
   });
 
+  it("removes this tab's stored draft that has no changes instead of restoring it", async () => {
+    // Older versions stored one when an edit was left with only an upload.
+    seedDraft(documentEditDraftTabId(), BASE_BODY);
+    const stored = listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)[0];
+    saveDocumentEditDraft({ ...stored, body: BASE_BODY });
+    renderEditor();
+    await screen.findByText("No changes");
+    await settle();
+
+    expect(screen.queryByText("Local draft restored")).not.toBeInTheDocument();
+    expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
+    // Its upload is left for the server to expire.
+    expect(discardAsset).not.toHaveBeenCalled();
+  });
+
   it("keeps the upload of this tab's own restored draft when it is discarded", async () => {
     const user = userEvent.setup();
     // A duplicated browser tab has the same tab id, so the tab it was copied

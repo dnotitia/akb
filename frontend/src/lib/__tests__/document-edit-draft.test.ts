@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearDocumentEditDraft,
+  clearUnchangedDocumentEditDrafts,
   documentEditDraftStorageKey,
   loadDocumentEditDraft,
   documentDraftStorageKey,
@@ -270,6 +271,54 @@ describe("existing-document draft storage", () => {
 
     expect(saveDocumentEditDraft(draft())).toBe(false);
     expect(window.localStorage.length).toBe(0);
+  });
+
+  it("skips a stored draft with no changes and restores the next one, removing nothing", () => {
+    // Older versions stored one when an edit was left with only an upload.
+    saveDocumentEditDraft(draft({ title: "Original title", body: "Original body" }));
+    vi.setSystemTime(NOW + MINUTE);
+    saveDocumentEditDraft(draft({ draftId: "draft-2", tabId: "tab-2" }));
+
+    expect(loadDocumentEditDraft(USER, VAULT, DOCUMENT, "tab-1")).toMatchObject({
+      status: "restored",
+      draft: { draftId: "draft-2", body: "Local body" },
+    });
+    // Loading only reads: the sidebar loads drafts while it renders.
+    expect(window.localStorage.getItem(documentEditDraftStorageKey(USER, VAULT, DOCUMENT, "tab-1", "draft-1"))).not.toBeNull();
+  });
+
+  it("removes only the stored drafts with no changes", () => {
+    // Whitespace around the title is no change, as on the edit page.
+    saveDocumentEditDraft(draft({ title: " Original title ", body: "Original body" }));
+    saveDocumentEditDraft(draft({ draftId: "draft-2", tabId: "tab-2" }));
+
+    clearUnchangedDocumentEditDrafts(USER, VAULT, DOCUMENT);
+
+    expect(window.localStorage.getItem(documentEditDraftStorageKey(USER, VAULT, DOCUMENT, "tab-1", "draft-1"))).toBeNull();
+    expect(window.localStorage.getItem(documentEditDraftStorageKey(USER, VAULT, DOCUMENT, "tab-2", "draft-2"))).not.toBeNull();
+  });
+
+  it("does not offer an expired draft that has no changes", () => {
+    const stored = {
+      ...draft({ title: " Original title ", body: "Original body" }),
+      version: 2,
+      kind: "document-edit",
+      updatedAt: at(-DAY),
+      expiresAt: at(-DAY + HOUR),
+    };
+    const key = documentEditDraftStorageKey(USER, VAULT, DOCUMENT, "tab-1", "draft-1");
+    window.localStorage.setItem(key, JSON.stringify(stored));
+
+    expect(loadDocumentEditDraft(USER, VAULT, DOCUMENT, "tab-1").status).toBe("none");
+  });
+
+  it("restores a draft that changes only the document details", () => {
+    saveDocumentEditDraft(draft({ title: "Original title", body: "Original body", baseDetails, details }));
+
+    expect(loadDocumentEditDraft(USER, VAULT, DOCUMENT, "tab-1")).toMatchObject({
+      status: "restored",
+      draft: { details },
+    });
   });
 
   it("clears only the selected draft record", () => {

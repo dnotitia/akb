@@ -59,6 +59,13 @@ describe("workspace draft metadata", () => {
     expect(listWorkspaceDrafts("alice").map((entry) => entry.kind)).toEqual(["new"]);
   });
 
+  it("leaves out a document whose only stored draft has no changes, without removing it", () => {
+    saveDocumentEditDraft(edit({ title: "Note", body: "Before" }));
+    const key = documentEditDraftStorageKey("alice", "team", "akb://team/doc/note.md", documentEditDraftTabId(), "1");
+    expect(listWorkspaceDrafts("alice")).toEqual([]);
+    expect(localStorage.getItem(key)).not.toBeNull();
+  });
+
   it("skips incompatible and malformed records without destroying drafts", () => {
     const value = edit();
     localStorage.setItem(documentEditDraftStorageKey("alice", "team", value.document, value.tabId, "1"), JSON.stringify({ ...value, version: 99 }));

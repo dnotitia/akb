@@ -100,6 +100,7 @@ import {
   DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
   documentEditDraftStorageKey,
   documentEditDraftTabId,
+  clearUnchangedDocumentEditDrafts,
   loadDocumentEditDraft,
   listDocumentEditDrafts,
   saveDocumentEditDraft,
@@ -870,6 +871,7 @@ function DocumentPageContent({
     if (draftHydratedForRef.current === hydrationKey) return;
     draftHydratedForRef.current = hydrationKey;
     draftTabIdRef.current ||= documentEditDraftTabId();
+    clearUnchangedDocumentEditDrafts(currentUserId, name, identity);
     const result = loadDocumentEditDraft(
       currentUserId,
       name,
