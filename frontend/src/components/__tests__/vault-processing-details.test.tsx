@@ -48,6 +48,17 @@ describe("VaultProcessingDetails", () => {
     );
   });
 
+  it("names a single keyword-only chunk in the singular", async () => {
+    const user = userEvent.setup();
+    context.observations = [row("alpha", 1, 1)];
+    render(<VaultProcessingDetails vaultName="alpha" />);
+    await user.click(screen.getByRole("button", { name: "1 indexing in alpha" }));
+    const dialog = screen.getByRole("dialog", { name: "Search updates · alpha" });
+    expect(dialog).toHaveTextContent("1 chunk pending");
+    expect(dialog).toHaveTextContent("1 chunk keyword-only: meaning-based search cannot find it until it is re-embedded");
+    expect(dialog).not.toHaveTextContent(/1 chunks/);
+  });
+
   it("does not expose cached private observations while verifying access", async () => {
     const user = userEvent.setup();
     context.observations = [row("alpha", 99)];

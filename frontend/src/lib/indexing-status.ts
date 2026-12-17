@@ -308,6 +308,12 @@ export function pendingIndexingCount(
   return { pending, incomplete };
 }
 
+/** "1 chunk", "3 chunks", "1 file update": a stage unit with its count. */
+export function countLabel(count: number, unit: string): string {
+  const words = unit.replaceAll("_", " ");
+  return `${count.toLocaleString()} ${count === 1 ? words.replace(/s$/, "") : words}`;
+}
+
 /** Indexed chunks of fresh observations that only keyword search can find. */
 export function keywordOnlyCount(observations: VaultSearchObservation[]): number {
   return observations

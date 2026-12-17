@@ -6,7 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { SearchStatusStages } from "@/components/search-status-stages";
 import { useOptionalSearchStatus } from "@/hooks/use-search-status";
-import { keywordOnlyCount, pendingIndexingCount, summarizeIndexing } from "@/lib/indexing-status";
+import { countLabel, keywordOnlyCount, pendingIndexingCount, summarizeIndexing } from "@/lib/indexing-status";
 import { cn } from "@/lib/utils";
 
 /** Operational observations live beside Overview's queue badge, not in settings. */
@@ -37,10 +37,12 @@ export function VaultProcessingDetails({ vaultName }: { vaultName: string }) {
     : status.loading && !status.verified ? "Checking updates…"
     : !fresh ? "Status unavailable" : "Limited status";
   const keywordOnlyNote = keywordOnly > 0
-    ? ` ${keywordOnly.toLocaleString()} chunks are searchable by keyword only because they have no embedding yet; they are re-embedded automatically when the embedding service accepts them.`
+    ? keywordOnly === 1
+      ? " 1 chunk is searchable by keyword only because it has no embedding yet; it is re-embedded automatically when the embedding service accepts it."
+      : ` ${countLabel(keywordOnly, "chunks")} are searchable by keyword only because they have no embedding yet; they are re-embedded automatically when the embedding service accepts them.`
     : "";
   const description = (pending > 0
-    ? `${pending.toLocaleString()}${incomplete ? "+" : ""} chunks waiting for search indexing in ${vaultName}. ${summary.description}`
+    ? `${incomplete ? `${pending.toLocaleString()}+ chunks` : countLabel(pending, "chunks")} waiting for search indexing in ${vaultName}. ${summary.description}`
     : `${vaultName}: ${summary.description}`) + keywordOnlyNote;
   const Icon = warning ? AlertTriangle : paused ? PauseCircle : pending > 0 ? CircleDashed : CircleHelp;
   return (

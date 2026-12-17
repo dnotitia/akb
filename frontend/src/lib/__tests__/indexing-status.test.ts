@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  countLabel,
   normalizeIndexingResponse,
   summarizeIndexing,
   type StageId,
@@ -453,5 +454,15 @@ describe("summarizeIndexing", () => {
     });
     expect(summarizeIndexing([{ ...row, coverage: "partial" }], VERIFIED).description)
       .not.toContain("does not provide");
+  });
+});
+
+describe("countLabel", () => {
+  it("uses the singular only for exactly one", () => {
+    expect(countLabel(1, "chunks")).toBe("1 chunk");
+    expect(countLabel(0, "chunks")).toBe("0 chunks");
+    expect(countLabel(2, "file_updates")).toBe("2 file updates");
+    expect(countLabel(1, "revision_updates")).toBe("1 revision update");
+    expect(countLabel(1, "documents")).toBe("1 document");
   });
 });
