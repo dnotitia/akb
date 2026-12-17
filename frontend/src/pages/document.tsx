@@ -367,7 +367,9 @@ function DocumentPageContent({
   const normalizedEditingTitle = documentTitleKey(editingTitle);
   const titleChanged = normalizedEditingTitle !== documentTitleKey(originalTitle);
   const isDirty = contentChanged || titleChanged || !documentDetailsEqual(editingDetails, originalDetails);
-  const hasUnsavedWork = isDirty || uploadingImage || unclaimedAssetIds.length > 0;
+  // What leaving would lose. An upload no longer in the body is not part of
+  // it: no draft keeps it, and leaving deletes it or leaves it to expire.
+  const hasUnsavedWork = isDirty || uploadingImage;
   const requestEditorExit = useCallback((proceed: () => void) => {
     if (view === "edit" && (hasUnsavedWork || savingBody || rebasing)) setPendingNavigation({ proceed });
     else proceed();

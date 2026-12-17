@@ -173,7 +173,9 @@ export function DocumentCreateForm({
     summary.trim() !== "" ||
     tags.length > 0 ||
     hasMeaningfulMarkdown(body);
-  const hasUnsavedWork = isDirty || uploadingImage || unclaimedAssetIds.length > 0;
+  // What closing would lose. An upload no longer in the body is not part of
+  // it: closing deletes it or leaves it to expire.
+  const hasUnsavedWork = isDirty || uploadingImage;
 
   useEffect(() => onDirtyChange?.(hasUnsavedWork), [hasUnsavedWork, onDirtyChange]);
   useEffect(() => onCreatingChange?.(creating), [creating, onCreatingChange]);

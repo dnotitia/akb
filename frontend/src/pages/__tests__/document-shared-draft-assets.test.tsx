@@ -387,21 +387,17 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     expect(discardAsset).not.toHaveBeenCalled();
   });
 
-  it("stores no draft when the document is left with only a removed upload", async () => {
-    const user = userEvent.setup();
+  it("leaves without asking and stores no draft when only a removed upload is left", async () => {
     const { container } = renderEditor();
     await uploadImage(container);
     await screen.findByText("Draft saved locally");
     fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
     await screen.findByText("No changes");
 
+    // An upload in no body is nothing to lose, so leaving does not ask.
     await act(async () => navigateTo("/vault/v"));
-    // No draft will be stored, so the dialog must not promise one.
-    expect(
-      await screen.findByText("There are no unsaved document changes. You can now leave this page."),
-    ).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "Leave document" }));
     await screen.findByText("Elsewhere");
+    expect(screen.queryByRole("button", { name: "Leave document" })).not.toBeInTheDocument();
     await settle();
 
     // A stored draft equal to the saved text would be restored on the next
@@ -409,6 +405,46 @@ describe("DocumentPage deletes only the uploads made during this visit", () => {
     expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
     // The upload was made in this visit and is in no body or draft.
     expect(discardAsset).toHaveBeenCalledWith("v", ASSET_ID);
+  });
+
+  it("cancels without asking and deletes this visit's upload when only a removed upload is left", async () => {
+    const user = userEvent.setup();
+    const { container } = renderEditor();
+    await uploadImage(container);
+    await screen.findByText("Draft saved locally");
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await screen.findByText("No changes");
+
+    // Neither the page nor the browser warns about losing changes there are none of.
+    const beforeUnload = new Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(beforeUnload);
+    expect(beforeUnload.defaultPrevented).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
+    await screen.findByRole("button", { name: "Edit" });
+    await settle();
+
+    expect(discardAsset).toHaveBeenCalledWith("v", ASSET_ID);
+    expect(listDocumentEditDrafts(USER.user_id, "v", DOCUMENT)).toEqual([]);
+  });
+
+  it("cancels without asking and keeps a restored draft's upload once its image is removed", async () => {
+    const user = userEvent.setup();
+    // The restored draft adds only the image.
+    seedDraft("another-tab", BASE_BODY);
+    renderEditor();
+    await screen.findByText("Local draft restored");
+    await screen.findByRole("img", { name: "diagram" });
+    fireEvent.click(screen.getByRole("button", { name: "Remove image: diagram" }));
+    await screen.findByText("No changes");
+
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
+    await screen.findByRole("button", { name: "Edit" });
+    await settle();
+
+    // The other tab may still be showing it.
+    expect(discardAsset).not.toHaveBeenCalled();
   });
 
   it("keeps the upload of this tab's own restored draft when it is discarded", async () => {

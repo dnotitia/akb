@@ -324,4 +324,40 @@ describe("DocumentCreateDialog reserved collection feedback", () => {
 
     expect(discardAsset).toHaveBeenCalledWith("my-v", ASSET_ID);
   });
+
+  it("closes without asking and deletes this visit's upload when only a removed upload is left", async () => {
+    const user = userEvent.setup();
+    const { onOpenChange } = renderPage("notes");
+    fireEvent.change(screen.getByLabelText(/local image/i), {
+      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
+    });
+    await user.clear(screen.getByLabelText(/document body/i));
+
+    await user.click(screen.getByRole("button", { name: /close document composer/i }));
+
+    expect(screen.queryByRole("button", { name: /discard draft/i })).not.toBeInTheDocument();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(discardAsset).toHaveBeenCalledWith("my-v", ASSET_ID);
+  });
+
+  it("closes without asking and keeps a restored draft's upload once its image is removed", async () => {
+    const user = userEvent.setup();
+    const first = renderPage("notes");
+    await user.type(screen.getByLabelText(/^title/i), "Draft with image");
+    fireEvent.change(screen.getByLabelText(/local image/i), {
+      target: { files: [new File(["image"], "diagram.png", { type: "image/png" })] },
+    });
+    await screen.findByText(/draft saved locally/i);
+    first.unmount();
+
+    const second = renderPage("notes");
+    await user.clear(screen.getByLabelText(/^title/i));
+    await user.clear(screen.getByLabelText(/document body/i));
+    await user.click(screen.getByRole("button", { name: /close document composer/i }));
+
+    expect(screen.queryByRole("button", { name: /discard draft/i })).not.toBeInTheDocument();
+    await waitFor(() => expect(second.onOpenChange).toHaveBeenCalledWith(false));
+    // The stored draft is shared by every tab, so the tab that made it may still show it.
+    expect(discardAsset).not.toHaveBeenCalled();
+  });
 });

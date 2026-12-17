@@ -675,7 +675,7 @@ test.describe("document edit recovery mock contract", () => {
     await expect(firstTabImage).toBeVisible();
   });
 
-  test("discarding a restored copy edited back to the saved text does not bring it back", async ({
+  test("leaving a restored copy edited back to the saved text keeps the draft it came from", async ({
     page,
     request,
   }) => {
@@ -721,15 +721,17 @@ test.describe("document edit recovery mock contract", () => {
     const editor = second.getByRole("textbox", { name: "Document body (markdown)" });
     await editor.fill(savedBody);
     await expect(second.getByText("No changes", { exact: true })).toBeVisible();
-    // The restored upload still counts as unsaved work, so Cancel asks first.
+    // Nothing in this tab differs from the saved text, so Cancel does not
+    // ask. The draft it came from may belong to a tab that is still open,
+    // so it stays, with its upload.
     await second.getByRole("button", { name: "Cancel" }).click();
-    await second.getByRole("button", { name: "Discard changes" }).click();
     await expect(second.getByRole("button", { name: "Edit", exact: true })).toBeVisible();
+    await expect(second.getByRole("button", { name: "Discard changes" })).toHaveCount(0);
 
     expect(deleteRequests.filter((url) => url.includes(assetId))).toEqual([]);
     await second.goto(recovery.identity!.start_url!);
-    await expect(editor).toContainText("The original body is safe to edit.");
-    await expect(second.getByText("Local draft restored")).toHaveCount(0);
+    await expect(second.getByText("Local draft restored")).toBeVisible();
+    await expect(second.getByRole("button", { name: /Remove image: recovery/ })).toBeVisible();
   });
 
   test("undo brings back an image removed from an otherwise unchanged document", async ({

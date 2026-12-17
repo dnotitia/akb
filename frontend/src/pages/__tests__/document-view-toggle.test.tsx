@@ -2289,7 +2289,7 @@ describe("DocumentPage view toggle", () => {
     ).toEqual(["source-draft"]);
   });
 
-  it("settles the source draft when its restored copy is edited back to the server text and then discarded", async () => {
+  it("keeps the source draft and its upload when Cancel leaves a restored copy edited back to the server text", async () => {
     const user = userEvent.setup();
     getVaultInfoMock.mockResolvedValue({ role: "writer" });
     saveDocumentEditDraft({
@@ -2303,8 +2303,8 @@ describe("DocumentPage view toggle", () => {
       baseBody: SAMPLE_CONTENT,
       title: "DocTitle",
       body: "Draft from the other tab",
-      // An upload still counts as unsaved work once the text is back to the
-      // server's, so Cancel asks before leaving.
+      // The upload is not in the edited-back text, so it is nothing to lose:
+      // Cancel leaves as it does without one.
       assetIds: ["6d04dc8a-0302-4a85-a314-e7485ff5a610"],
       editorVersion: DOCUMENT_EDIT_DRAFT_EDITOR_VERSION,
       markdownProfile: DOCUMENT_EDIT_DRAFT_MARKDOWN_PROFILE,
@@ -2318,10 +2318,14 @@ describe("DocumentPage view toggle", () => {
     });
     await screen.findByText("No changes");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
-    await user.click(await screen.findByRole("button", { name: "Discard changes" }));
     await screen.findByRole("button", { name: "Edit" });
 
-    expect(listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md")).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Discard changes" })).not.toBeInTheDocument();
+    expect(
+      listDocumentEditDrafts(CURRENT_USER.user_id, "v", "v:notes/hello.md").map((draft) => draft.draftId),
+    ).toEqual(["source-draft"]);
+    // It came in with the restore, so the other tab may still be showing it.
+    expect(discardAssetMock).not.toHaveBeenCalled();
   });
 
   it("does not resurrect a draft after explicit discard and a later reopen", async () => {

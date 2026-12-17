@@ -77,12 +77,22 @@ export function DocumentCreateDialog({
     requestClose();
   }
 
+  // Only uploads made since the form opened: the restored draft's stay for
+  // the server to expire. The draft is shared by every tab, so another tab
+  // that restored it can still lose an upload this tab deletes here.
+  function discardUploads() {
+    return Promise.allSettled(unclaimedAssetIds.map((assetId) => discardAsset(vault, assetId)));
+  }
+
   function requestClose() {
     if (creating) return;
     if (dirty || uploading) {
       setDiscardOpen(true);
       return;
     }
+    // Nothing to lose; this visit's upload whose image was removed goes with
+    // the form.
+    void discardUploads();
     onOpenChange(false);
   }
 
@@ -147,13 +157,7 @@ export function DocumentCreateDialog({
         confirmLabel="Discard draft"
         variant="destructive"
         onConfirm={async () => {
-          // Only uploads made since the form opened: the restored draft's stay
-          // for the server to expire, as does everything when closing without
-          // a discard. The draft is shared by every tab, so another tab that
-          // restored it can still lose an upload this tab deletes here.
-          await Promise.allSettled(
-            unclaimedAssetIds.map((assetId) => discardAsset(vault, assetId)),
-          );
+          await discardUploads();
           clearDocumentDraft(userId, vault);
           onOpenChange(false);
         }}
