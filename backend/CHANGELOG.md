@@ -7,6 +7,13 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- A document row of `akb_browse` and of REST `GET /browse/{vault}` now gives the size
+  of the document's body in `size_bytes` (UTF-8 bytes, without frontmatter), so
+  a reader can choose between the whole document and one section before
+  reading. PostgreSQL Native installations report it; Bare Git installations
+  keep bodies in Git and report `null`. The field was already on the row, null
+  for documents.
+
 - Chunks indexed while the embedding endpoint was failing are no longer left
   out of meaning-based search for good. The indexing worker still stores their
   keyword (BM25) vector, and now records the missing embedding in
