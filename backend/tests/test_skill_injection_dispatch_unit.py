@@ -36,6 +36,10 @@ from app.services import access_service  # noqa: E402
 from app.services import vault_skill_service  # noqa: E402
 from mcp_server import server as server_mod  # noqa: E402
 
+# The real injector, kept before any fixture replaces it: the explicit-help test
+# needs the session bookkeeping itself, not a stand-in.
+_REAL_INJECTION_PAYLOAD = vault_skill_service.injection_payload
+
 # `Server.call_tool()`'s decorator registers an inner `handler` on the
 # request-handler map and returns the ORIGINAL function unchanged, so the
 # module symbol is the plain coroutine and is callable directly.
@@ -290,6 +294,56 @@ async def test_v2_write_requires_explicit_matching_ack_and_strips_it(
     assert successful == {"updated": True}
     assert dispatched == 1
     assert acknowledgements == [None, None, token]
+
+
+async def test_explicit_vault_skill_help_carries_the_guide_once(monkeypatch, wired):
+    """The help result is the guide; as a first touch it must not also carry
+    the additive copy, and the session's next read must not repeat it."""
+    async def fetch(vault, expected_vault_id=None, *, documents=None):
+        return {"content": "# conventions", "version": "v-1"}
+
+    async def access(uid, vault, required_role="reader"):
+        access_service._authorized_vault.set(vault)
+        access_service._authorized_vault_id.set("id-v1")
+        return {"vault_id": "id-v1"}
+
+    vault_skill_service.reset()
+    monkeypatch.setattr(
+        vault_skill_service, "injection_payload", _REAL_INJECTION_PAYLOAD
+    )
+    monkeypatch.setattr(vault_skill_service, "_fetch_skill", fetch)
+    monkeypatch.setattr(server_mod, "check_vault_access", access)
+    try:
+        body = await _run("akb_help", {"topic": "vault-skill", "vault": "v1"})
+
+        assert body["help"].count("# conventions") == 1
+        assert "vault_skill" not in body
+
+        wired["dispatch"](_authorizing("v1"))
+        after = await _run("akb_get", {"uri": "akb://v1/doc/notes/a.md"})
+        assert "vault_skill" not in after
+    finally:
+        vault_skill_service.reset()
+
+
+async def test_a_read_before_explicit_help_still_attaches_the_guide(monkeypatch, wired):
+    """Only the explicit read suppresses the copy; an ordinary first touch keeps it."""
+    async def fetch(vault, expected_vault_id=None, *, documents=None):
+        return {"content": "# conventions", "version": "v-1"}
+
+    vault_skill_service.reset()
+    monkeypatch.setattr(
+        vault_skill_service, "injection_payload", _REAL_INJECTION_PAYLOAD
+    )
+    monkeypatch.setattr(vault_skill_service, "_fetch_skill", fetch)
+    wired["dispatch"](_authorizing("v1"))
+    try:
+        body = await _run("akb_get", {"uri": "akb://v1/doc/notes/a.md"})
+
+        assert body["vault_skill"]["body"] == "# conventions"
+        assert body["vault_skill"]["reason"] == "first_touch"
+    finally:
+        vault_skill_service.reset()
 
 
 async def test_v2_tool_list_advertises_ack_only_on_possible_writes(monkeypatch):

@@ -7,6 +7,12 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- `akb_help(topic="vault-skill", vault=...)` no longer returns the guide twice
+  when it is the session's first call on that vault. The result is the guide;
+  the same text was also attached as `vault_skill`. The session's later reads
+  do not repeat it either, until the guide changes. A write still gets the
+  write check.
+
 - Chunks indexed while the embedding endpoint was failing are no longer left
   out of meaning-based search for good. The indexing worker still stores their
   keyword (BM25) vector, and now records the missing embedding in

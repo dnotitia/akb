@@ -429,6 +429,12 @@ async def _handle_help(args: dict, uid: str, user: _MCPUser) -> dict:
             )
             if resp is None:
                 return None
+            # This response is the guide. Without this note the dispatch also
+            # attaches it as `vault_skill` when the call is the session's
+            # first touch of the vault: the same text twice in one result.
+            vault_skill_service.note_explicit_delivery(
+                _session_id(), v, str(access["vault_id"]), resp["version"],
+            )
             return {
                 "content": resp["content"],
                 "commit": resp["version"],
