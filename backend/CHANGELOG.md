@@ -7,6 +7,22 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- `akb_sql` called with `read_only: true` is no longer turned back by the
+  vault-guide check a session's first write gets (`vault_skill_required`). Such
+  a statement runs in a READ ONLY transaction and cannot change anything, so it
+  now runs at once and the guide comes attached to its result, as on any other
+  read. It is also recorded as a read in the audit log and in tool usage. The
+  scope the call needs is unchanged, and a statement sent without the
+  declaration is still a write. When the check turns back an `akb_sql` call,
+  its `hint` now names `read_only=true`, and the tool description asks for the
+  declaration on statements that only read.
+
+- `akb_help(topic="vault-skill", vault=...)` no longer returns the guide twice
+  when it is the session's first call on that vault. The result is the guide;
+  the same text was also attached as `vault_skill`. The session's later reads
+  do not repeat it either, until the guide changes. A write still gets the
+  write check.
+
 - Chunks indexed while the embedding endpoint was failing are no longer left
   out of meaning-based search for good. The indexing worker still stores their
   keyword (BM25) vector, and now records the missing embedding in

@@ -72,7 +72,22 @@ REST_OPERATION_SCOPES = {
 }
 
 ARG_WRITE_TRIGGERS = {"akb_grep": ("replace",)}
+# An argument that, set to `true`, makes a call of a write-grade operation
+# unable to change anything. `akb_sql` runs as a write by default; with
+# `read_only` its statement runs in a READ ONLY transaction, which PostgreSQL
+# enforces. Only the literal `true` counts. This does not lower the scope the
+# call needs (`required_oauth_scope` is unchanged): it says whether the call
+# itself can mutate, which is what the first-write vault-guide check, the
+# audit line and the usage row ask.
+ARG_READ_ONLY_DECLARATIONS = {"akb_sql": ("read_only",)}
 _OPERATION_SCOPES = MCP_OPERATION_SCOPES | REST_OPERATION_SCOPES
+
+
+def declares_read_only(operation: str, arguments: Mapping[str, object]) -> bool:
+    return any(
+        arguments.get(arg) is True
+        for arg in ARG_READ_ONLY_DECLARATIONS.get(operation, ())
+    )
 
 
 def required_oauth_scope(
