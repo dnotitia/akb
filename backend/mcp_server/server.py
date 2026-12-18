@@ -68,7 +68,8 @@ from app.services.access_service import (
 )
 from app.services.auth_service import resolve_mcp_authorization, token_has_scope
 from app.services.tool_resource_policy import (
-    READ_SCOPE, WRITE_SCOPE, operation_may_write, required_oauth_scope,
+    READ_SCOPE, WRITE_SCOPE, declares_read_only, operation_may_write,
+    required_oauth_scope,
 )
 from app.util.errors import (
     err,
@@ -324,6 +325,18 @@ async def _can_read_vault(user: "_MCPUser", uid: str, vault: str) -> bool:
     return True
 
 
+# What a caller turned back by the vault-guide write check can do when it only
+# wanted to read. `akb_sql` is a write unless the call declares `read_only`
+# (see `ARG_READ_ONLY_DECLARATIONS`), so a query sent without it reaches that
+# check like any write; the hint names the way to run it as a read.
+_READ_ONLY_HINTS = {
+    "akb_sql": (
+        "A statement that only reads does not need this: send it with "
+        "read_only=true and it runs in a read-only transaction."
+    ),
+}
+
+
 def _call_scope(name: str, args: dict, user: "_MCPUser") -> str | None:
     read_only_sql = False
     if name == "akb_sql":
@@ -333,6 +346,21 @@ def _call_scope(name: str, args: dict, user: "_MCPUser") -> str | None:
         token_read = token_has_scope(user.token_scopes, "read")
         read_only_sql = not (oauth_write and token_write) and oauth_read and token_read
     return required_oauth_scope(name, args, read_only_sql=read_only_sql)
+
+
+def _call_can_write(name: str, args: dict, user: "_MCPUser") -> bool:
+    """Whether this call can change anything, as opposed to what scope it needs.
+
+    The two differ for a write-grade tool called with a read-only declaration:
+    `akb_sql(read_only=true)` still needs the scope `akb_sql` needs, but its
+    statement runs in a READ ONLY transaction, so there is no write for the
+    vault guide to arrive before, and nothing to record as one. Without this a
+    query was turned back by the first-write check exactly like an INSERT.
+    """
+    return (
+        _call_scope(name, args, user) == WRITE_SCOPE
+        and not declares_read_only(name, args)
+    )
 
 
 # Schema-derived: {tool_name: set(allowed_arg_names)}. Used by _dispatch
@@ -1807,7 +1835,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
     # relabelled "error" because the response could not be encoded.
     recorded = False
     try:
-        is_write = _call_scope(name, arguments, user) == WRITE_SCOPE
+        is_write = _call_can_write(name, arguments, user)
         result: dict | None = None
 
         # A guide cannot influence a write that has already committed.  For a
@@ -1849,6 +1877,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
                                 else "Apply the vault instructions, then retry this write."
                             ),
                             code=VAULT_SKILL_REQUIRED,
+                            hint=_READ_ONLY_HINTS.get(name),
                             retryable=True,
                         )
                         result["vault_skill"] = payload
@@ -1944,7 +1973,7 @@ async def call_tool(name: str, arguments: dict) -> CallToolResult:
         # success path did not already record this invocation (a response-encode
         # failure lands here after a handler that actually succeeded).
         if not recorded:
-            is_write = _call_scope(name, arguments, user) == WRITE_SCOPE
+            is_write = _call_can_write(name, arguments, user)
             audit_log.record_tool(
                 name, arguments, user, envelope, is_write=is_write, protocol=protocol
             )

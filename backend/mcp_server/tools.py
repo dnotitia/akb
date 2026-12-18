@@ -1036,7 +1036,8 @@ TOOLS = [
             "Use table names directly (e.g. 'pipeline', 'partners') — they are auto-resolved to the vault's tables. "
             "For cross-vault queries, list all vaults in the vaults parameter. "
             "Prefix table names with vault name for cross-vault: sales__pipeline, external_projects__partners. "
-            "SELECT requires reader role. INSERT/UPDATE/DELETE requires writer role. "
+            "SELECT requires reader role; send a statement that only reads with read_only=true. "
+            "INSERT/UPDATE/DELETE requires writer role. "
             "Add a LIMIT to SELECTs unless you truly need every row — the full result set is "
             "returned (nothing is silently truncated), so an unbounded SELECT on a large table "
             "can send back a very large response."
@@ -1055,7 +1056,8 @@ TOOLS = [
                     "type": "boolean",
                     "description": (
                         "Run in a read-only transaction, which PostgreSQL enforces, without waiting for "
-                        "the vault's write admission. Default false: the statement runs as a write."
+                        "the vault's write admission or the vault-guide check a first write gets. "
+                        "Default false: the statement runs as a write."
                     ),
                 },
             },

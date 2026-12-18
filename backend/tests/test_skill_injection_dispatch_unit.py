@@ -296,6 +296,109 @@ async def test_v2_write_requires_explicit_matching_ack_and_strips_it(
     assert acknowledgements == [None, None, token]
 
 
+def _gated(monkeypatch, wired):
+    """A v2 session whose guide is still unacknowledged; counts dispatches."""
+    state = {"dispatched": 0, "args": None}
+
+    async def can_read(user, uid, vault):
+        access_service._authorized_vault.set(vault)
+        access_service._authorized_vault_id.set("immutable-v1")
+        return True
+
+    async def strict_payload(session_id, vault, vault_id=None, *, acknowledgement=None):
+        return {**_SENTINEL, "ack_token": "challenge"}
+
+    async def dispatch(name, args, user):
+        state["dispatched"] += 1
+        state["args"] = dict(args)
+        return {"rows": []}
+
+    monkeypatch.setattr(server_mod, "_vault_skill_preflight_version", lambda: 2)
+    monkeypatch.setattr(server_mod, "_can_read_vault", can_read)
+    monkeypatch.setattr(vault_skill_service, "preflight_payload", strict_payload)
+    wired["dispatch"](dispatch)
+    return state
+
+
+async def test_declared_read_only_sql_is_not_turned_back_as_a_first_write(
+    monkeypatch, wired
+):
+    """A query cannot change anything, so no write precedes the guide.
+
+    It runs at once and the guide rides on its result, as on any other read.
+    """
+    state = _gated(monkeypatch, wired)
+
+    body = await _run(
+        "akb_sql", {"vault": "v1", "sql": "SELECT 1", "read_only": True}
+    )
+
+    assert body["rows"] == []
+    assert body["vault_skill"] == _SENTINEL
+    assert state["dispatched"] == 1
+    assert state["args"]["read_only"] is True
+
+
+@pytest.mark.parametrize("declared", [None, False, "true", 1])
+async def test_sql_without_the_literal_declaration_is_still_a_write(
+    monkeypatch, wired, declared
+):
+    """Only `read_only: true` is a declaration; the default stays a write."""
+    state = _gated(monkeypatch, wired)
+    args = {"vault": "v1", "sql": "SELECT 1"}
+    if declared is not None:
+        args["read_only"] = declared
+
+    body = await _run("akb_sql", args)
+
+    assert body["code"] == "vault_skill_required"
+    assert state["dispatched"] == 0
+    # The way out for a caller that only wanted to read.
+    assert "read_only=true" in body["hint"]
+
+
+async def test_the_read_only_hint_is_for_tools_that_have_the_declaration(
+    monkeypatch, wired
+):
+    _gated(monkeypatch, wired)
+
+    body = await _run(
+        "akb_update", {"uri": "akb://v1/doc/notes/a.md", "content": "new"}
+    )
+
+    assert body["code"] == "vault_skill_required"
+    assert "hint" not in body
+
+
+async def test_declared_read_only_sql_is_recorded_as_a_read(monkeypatch, wired):
+    recorded = []
+    monkeypatch.setattr(
+        server_mod.tool_usage, "record",
+        lambda name, args, user, result, **kw: recorded.append((name, kw["is_write"])),
+    )
+    wired["dispatch"](_authorizing("v1", {"rows": []}))
+
+    await _run("akb_sql", {"vault": "v1", "sql": "SELECT 1", "read_only": True})
+    await _run("akb_sql", {"vault": "v1", "sql": "SELECT 1"})
+
+    assert recorded == [("akb_sql", False), ("akb_sql", True)]
+
+
+async def test_read_only_declaration_does_not_lower_the_scope_a_call_needs():
+    """The declaration says the call cannot mutate, not that a read token may
+    call a write-grade tool it could not call before."""
+    user = server_mod._MCPUser()
+    args = {"vault": "v1", "sql": "SELECT 1", "read_only": True}
+
+    assert server_mod._call_scope("akb_sql", args, user) == server_mod.WRITE_SCOPE
+    assert server_mod._call_can_write("akb_sql", args, user) is False
+    assert server_mod._call_can_write("akb_sql", {"vault": "v1", "sql": "x"}, user) is True
+    # Not a general switch: a document write cannot declare itself read-only.
+    assert server_mod._call_can_write(
+        "akb_update", {"uri": "akb://v1/doc/a.md", "read_only": True}, user
+    ) is True
+
+
 async def test_explicit_vault_skill_help_carries_the_guide_once(monkeypatch, wired):
     """The help result is the guide; as a first touch it must not also carry
     the additive copy, and the session's next read must not repeat it."""
