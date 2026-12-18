@@ -1488,15 +1488,23 @@ class NativeDocumentService(DocumentService):
             max_slashes=max_depth + depth_offset if max_depth >= 0 else None,
             **bounded,
         )
-        # Parsing every body is CPU-bound; keep it off the event loop.
-        parsed = await asyncio.to_thread(lambda: [_parse_markdown(s.text) for s in snapshots])
+        # Parsing every body is CPU-bound; keep it off the event loop. The
+        # body's UTF-8 size is taken there too: it is what a reader pays for
+        # the whole document, known here without another read.
+        def _parse_all() -> tuple[list[tuple[dict, str]], list[int]]:
+            parsed = [_parse_markdown(s.text) for s in snapshots]
+            return parsed, [len(body.encode("utf-8")) for _, body in parsed]
+
+        parsed, body_sizes = await asyncio.to_thread(_parse_all)
         legacy = await self._legacy_projection_rows(vault_id, [
             snapshot.resource_id
             for snapshot, (frontmatter, _) in zip(snapshots, parsed, strict=True)
             if not self._has_complete_native_frontmatter(frontmatter)
         ], **({"conn": conn} if conn is not None else {}))
         items: list[BrowseItem] = []
-        for snapshot, (frontmatter, body) in zip(snapshots, parsed, strict=True):
+        for snapshot, (frontmatter, body), body_size in zip(
+            snapshots, parsed, body_sizes, strict=True
+        ):
             if snapshot.resource_id in legacy:
                 _fill_from_legacy(frontmatter, legacy[snapshot.resource_id])
             status = frontmatter.get("status") or "draft"
@@ -1516,6 +1524,7 @@ class NativeDocumentService(DocumentService):
                     doc_type=frontmatter.get("type") or "note",
                     status=status,
                     tags=list(tags),
+                    size_bytes=body_size,
                     last_updated=snapshot.resource_updated_at,
                     current_commit=snapshot.revision_id if include_hashes else None,
                     content_hash=_body_content_hash(body) if include_hashes else None,

@@ -7,6 +7,31 @@ specifically; the proxy has its own log in
 
 ## Unreleased
 
+- `akb_browse` rows now carry the fields of their own type only. One row model
+  serves collections, documents, tables and files, so every row listed the
+  other types' fields as nulls: a document row carried `row_count`, `columns`,
+  `mime_type`, `etag` and so on. Those fields are no longer sent. A field that
+  belongs to the row's type is still sent when it has no value, so `null`
+  keeps meaning "applies, but empty": a document's `content_hash` without
+  `include_hashes`, or the `collection` of a table at the vault root. This is
+  the MCP result only; REST `GET /browse/{vault}` returns the whole model as before.
+  A client that reads a field of another row type must test for the key.
+
+  | Row type | Fields |
+  |---|---|
+  | every row | `name`, `path`, `type`, `uri`, `summary`, `last_updated` |
+  | `collection` | `doc_count` |
+  | `document` | `doc_type`, `status`, `tags`, `size_bytes`, `current_commit`, `content_hash`, `hash_algorithm` |
+  | `table` | `collection`, `row_count`, `columns`, `sql_name` |
+  | `file` | `collection`, `mime_type`, `size_bytes`, `content_hash`, `hash_algorithm`, `etag`, `storage_version`, `version` |
+
+- A document row of `akb_browse` and of REST `GET /browse/{vault}` now gives the size
+  of the document's body in `size_bytes` (UTF-8 bytes, without frontmatter), so
+  a reader can choose between the whole document and one section before
+  reading. PostgreSQL Native installations report it; Bare Git installations
+  keep bodies in Git and report `null`. The field was already on the row, null
+  for documents.
+
 - Chunks indexed while the embedding endpoint was failing are no longer left
   out of meaning-based search for good. The indexing worker still stores their
   keyword (BM25) vector, and now records the missing embedding in

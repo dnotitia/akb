@@ -230,6 +230,11 @@ class BrowseItem(BaseModel):
     sql_name: str | None = None
     # File fields
     mime_type: str | None = None
+    # For a file, the stored object's size. For a document, the UTF-8 size of
+    # its body (the text `content_hash` is taken over, without frontmatter):
+    # what reading the whole document returns. A document row has it on the
+    # PostgreSQL Native backend, which reads the body to list the document;
+    # Bare Git keeps bodies in Git and leaves it null rather than read each.
     size_bytes: int | None = None
     etag: str | None = None
     storage_version: str | None = None
