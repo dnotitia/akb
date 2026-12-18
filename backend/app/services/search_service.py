@@ -2243,7 +2243,6 @@ class SearchService:
         max_replacements: int = DEFAULT_MAX_REPLACEMENTS,
         count_only: bool = False,
         files_with_matches: bool = False,
-        measurement_include_text_files: bool | None = None,
         doc_types: list[str] | None = None,
         tags: list[str] | None = None,
         include_archived: bool = True,
@@ -2266,14 +2265,7 @@ class SearchService:
         """
         import re as _re
 
-        resource_output = include_text_files is True
-        if (include_text_files is not None and measurement_include_text_files is not None
-                and include_text_files != measurement_include_text_files):
-            raise ValidationError("include_text_files conflicts with measurement_include_text_files")
-        include_text_files = (
-            include_text_files if include_text_files is not None
-            else bool(measurement_include_text_files)
-        )
+        include_text_files = bool(include_text_files)
         if include_text_files and replace is not None:
             raise ValidationError("native grep replace does not support File resources")
 
@@ -2343,7 +2335,7 @@ class SearchService:
                 count_only=count_only,
                 files_with_matches=files_with_matches,
                 include_text_files=include_text_files,
-                resource_output=resource_output,
+                resource_output=include_text_files,
                 doc_types=doc_types, tags=tags, include_archived=include_archived,
                 archive_scope=scope,
             )

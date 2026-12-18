@@ -949,7 +949,7 @@ async def test_real_legacy_seed_stops_then_backfills_same_database_and_git(
                 params={
                     "q": "legacy to native",
                     "vault": vault_one,
-                    "measurement_include_text_files": "true",
+                    "include_text_files": "true",
                 },
             )
             grep_native_file.raise_for_status()
@@ -1047,7 +1047,7 @@ async def test_real_legacy_seed_stops_then_backfills_same_database_and_git(
                 params={
                     "q": "projection version alpha",
                     "vault": vault_one,
-                    "measurement_include_text_files": "true",
+                    "include_text_files": "true",
                 },
             )
             response.raise_for_status()
@@ -1107,7 +1107,7 @@ async def test_real_legacy_seed_stops_then_backfills_same_database_and_git(
                 params={
                     "q": "projection version beta",
                     "vault": vault_one,
-                    "measurement_include_text_files": "true",
+                    "include_text_files": "true",
                 },
             )
             response.raise_for_status()
@@ -1151,7 +1151,7 @@ async def test_real_legacy_seed_stops_then_backfills_same_database_and_git(
                 params={
                     "q": "projection version beta",
                     "vault": vault_one,
-                    "measurement_include_text_files": "true",
+                    "include_text_files": "true",
                 },
             )
             response.raise_for_status()
@@ -1218,7 +1218,7 @@ async def test_real_legacy_seed_stops_then_backfills_same_database_and_git(
                 params={
                     "q": "projection version gamma",
                     "vault": vault_one,
-                    "measurement_include_text_files": "true",
+                    "include_text_files": "true",
                 },
             )
             response.raise_for_status()

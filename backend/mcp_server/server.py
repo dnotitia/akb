@@ -344,6 +344,21 @@ _TOOL_ARG_NAMES: dict[str, set[str]] = {
     for t in TOOLS
 }
 
+# Arguments removed on purpose: {old_name: (replacement, hint)}. The
+# spelling-based hint would point at unrelated names (`include_archived`
+# is closest to `include_hashes`), and a retry with those succeeds with
+# the wrong result. Used only where the tool accepts the replacement.
+_REMOVED_ARG_HINTS: dict[str, tuple[str, str]] = {
+    "include_archived": (
+        "archive_scope",
+        "`include_archived` was removed. Use `archive_scope`: \"all\" for true, \"unarchived\" for false.",
+    ),
+    "measurement_include_text_files": (
+        "include_text_files",
+        "`measurement_include_text_files` was removed. Use `include_text_files`.",
+    ),
+}
+
 
 def _h(name: str):
     """Register an MCP tool handler."""
@@ -852,7 +867,6 @@ async def _handle_browse(args: dict, uid: str, user: _MCPUser) -> dict:
         depth=args.get("depth", 1),
         content_type=content_type,
         include_hashes=args.get("include_hashes", False),
-        include_archived=args.get("include_archived", False),
         **filters,
         **({"page_size": args.get("page_size", 100), "cursor": args.get("cursor")} if paged else {}),
     )
@@ -891,7 +905,6 @@ async def _handle_search(args: dict, uid: str, user: _MCPUser) -> dict:
         tags=args.get("tags"),
         limit=args.get("limit", 10),
         user_id=uid,
-        include_archived=args.get("include_archived", False),
         source_uris=args.get("source_uris"),
         **filters,
     )
@@ -931,12 +944,8 @@ async def _handle_grep(args: dict, uid: str, user: _MCPUser) -> dict:
         count_only=args.get("count_only", False),
         files_with_matches=args.get("files_with_matches", False),
         include_text_files=args.get("include_text_files"),
-        measurement_include_text_files=args.get(
-            "measurement_include_text_files", None if "include_text_files" in args else False,
-        ),
         doc_types=args.get("doc_types"),
         tags=args.get("tags"),
-        include_archived=args.get("include_archived", True),
         archive_scope=args.get("archive_scope"),
     )
     return result
@@ -2033,10 +2042,11 @@ async def _dispatch(name: str, args: dict, user: "_MCPUser"):
         if unknown:
             bad = unknown[0]
             capture_unknown_argument(bad, allowed)
+            replacement, removed_hint = _REMOVED_ARG_HINTS.get(bad, (None, None))
             return err(
                 f"Unknown argument '{bad}' for {name}",
                 code=UNKNOWN_ARGUMENT,
-                hint=fuzzy_hint(bad, sorted(allowed), label="arguments"),
+                hint=removed_hint if replacement in allowed else fuzzy_hint(bad, sorted(allowed), label="arguments"),
                 available_arguments=sorted(allowed),
             )
 

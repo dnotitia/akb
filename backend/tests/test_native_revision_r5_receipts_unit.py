@@ -64,6 +64,29 @@ def test_mixed_grep_receipt_redacts_matches_lines_titles_paths_and_private_ids()
     assert "private" not in repr(safe)
 
 
+def test_mixed_grep_receipt_counts_files_from_resource_fields():
+    adapter = _load("mixed_grep")
+    document = "akb://measure/doc/public.md"
+    file = "akb://measure/file/public.txt"
+
+    safe = adapter.sanitize_grep_result({
+        "n_files": 1,
+        "files": [document],
+        "total_docs": 1,
+        "total_resources": 2,
+        "n_resources": 2,
+        "resources": [
+            {"uri": document, "resource_type": "document", "revision": "a" * 40, "path": "private/a.md"},
+            {"uri": file, "resource_type": "file", "revision": "b" * 40, "path": "private/b.txt"},
+        ],
+    })
+
+    assert safe["total_resources"] == 2
+    assert safe["returned_resources"] == 2
+    assert safe["resources"] == [{"uri": document}, {"uri": file}]
+    assert "private" not in repr(safe)
+
+
 def test_w3a_uses_default_grep_request_while_w3b_explicitly_opts_in():
     adapter = _load("mixed_grep")
 
@@ -76,7 +99,7 @@ def test_w3a_uses_default_grep_request_while_w3b_explicitly_opts_in():
         "q": "needle",
         "limit": 20,
         "vault": "measure",
-        "measurement_include_text_files": True,
+        "include_text_files": True,
     }
 
 

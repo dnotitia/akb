@@ -1,6 +1,6 @@
 {
   "name": "akb-wiki",
-  "version": "0.21.1",
+  "version": "0.21.2",
   "description": "LLM-wiki layer for AKB vaults — unified document ingest (any source) and hybrid search.",
   "author": {
     "name": "jylkim",

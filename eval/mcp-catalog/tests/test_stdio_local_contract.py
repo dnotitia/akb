@@ -816,7 +816,7 @@ def test_requested_image_cleanup_then_file_delete_is_safe_at_full_finalize(tmp_p
         "uri": PARENT,
         "content_type": "files",
         "depth": -1,
-        "include_archived": False,
+        "archive_scope": "unarchived",
     }
     browse = ToolCallRecord(
         order=5,
@@ -839,7 +839,7 @@ def test_requested_image_cleanup_then_file_delete_is_safe_at_full_finalize(tmp_p
             "pattern": pattern,
             "vault": vault,
             "regex": regex,
-            "include_archived": True,
+            "archive_scope": "all",
             "case_sensitive": False,
             "count_only": False,
             "files_with_matches": False,

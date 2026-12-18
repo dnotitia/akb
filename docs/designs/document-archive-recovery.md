@@ -18,9 +18,10 @@ REST browse, semantic search, and literal grep accept the optional
 | `archived` | Archived only | Excluded |
 | `all` | All states | Included where supported |
 
-An explicit scope overrides `include_archived`. Without it, existing defaults
-remain unchanged: browse/search exclude archives, grep includes them. Existing
-MCP callers retain their boolean contract. Responses echo the effective scope,
+On REST an explicit scope overrides `include_archived`. Without it, existing
+defaults remain unchanged: browse/search exclude archives, grep includes them.
+MCP `akb_browse`, `akb_search` and `akb_grep` take `archive_scope` only; their
+`include_archived` boolean was removed. Responses echo the effective scope,
 including empty responses, so a client can distinguish a supported empty result
 from a server that silently ignores a new parameter. Document search/grep rows
 also expose status; non-document resources have no document status.

@@ -54,9 +54,14 @@ def _percentile(values: list[float], fraction: float) -> float | None:
 def sanitize_grep_result(raw: dict[str, Any]) -> dict[str, Any]:
     """Keep only public identity and aggregate shape; never matched content."""
     safe: dict[str, Any] = {
-        "returned_resources": int(raw.get("returned_docs") or raw.get("n_files") or 0),
+        "returned_resources": int(
+            raw.get("returned_resources") or raw.get("returned_docs")
+            or raw.get("n_resources") or raw.get("n_files") or 0
+        ),
         "returned_matches": int(raw.get("returned_matches") or 0),
-        "total_resources": int(raw.get("total_docs") or raw.get("n_files") or 0),
+        "total_resources": int(
+            raw.get("total_resources") or raw.get("total_docs") or raw.get("n_files") or 0
+        ),
         "total_matches": int(raw.get("total_matches") or 0),
         "truncated": bool(raw.get("truncated", False)),
     }
@@ -73,7 +78,10 @@ def sanitize_grep_result(raw: dict[str, Any]) -> dict[str, Any]:
             )
         resources.append(resource)
     if not resources:
-        resources = [{"uri": uri} for uri in raw.get("files") or []]
+        # Document-only responses carry no `resources`; `files` is their full list.
+        resources = [{"uri": row["uri"]} for row in raw.get("resources") or []] or [
+            {"uri": uri} for uri in raw.get("files") or []
+        ]
     safe["resources"] = resources
     return safe
 
@@ -83,7 +91,7 @@ def _grep_params(*, pattern: str, vault: str | None, include_text_files: bool) -
     if vault is not None:
         params["vault"] = vault
     if include_text_files:
-        params["measurement_include_text_files"] = True
+        params["include_text_files"] = True
     return params
 
 

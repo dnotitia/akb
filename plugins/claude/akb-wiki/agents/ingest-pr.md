@@ -80,7 +80,7 @@ Call the resulting ordered list `sha_list` (chronologically ascending). If `sha_
 
 ### Step 3 — Dedup check
 
-Enumerate `akb_browse(vault={vault_name}, collection="git-prs", content_type="documents", depth=-1, include_archived=true, limit=100, offset=0)`. Advance `offset` by each response's `returned` count until `offset >= total`; retain only document items (collection navigation rows may also appear). If a page is empty before that point or reports truncation that pagination cannot resolve, report incomplete enumeration and stop rather than infer absence. Read each candidate with `akb_get(uri={item.uri})` and inspect its metadata/body. Retain the returned canonical URI. Match `repo == repo_name AND pr_number == pr_number`; capture `existing_doc_id` and `existing_uri` on a unique match, otherwise create only after complete enumeration. Report multiple matches without writing.
+Enumerate `akb_browse(vault={vault_name}, collection="git-prs", content_type="documents", depth=-1, archive_scope="all", limit=100, offset=0)`. Advance `offset` by each response's `returned` count until `offset >= total`; retain only document items (collection navigation rows may also appear). If a page is empty before that point or reports truncation that pagination cannot resolve, report incomplete enumeration and stop rather than infer absence. Read each candidate with `akb_get(uri={item.uri})` and inspect its metadata/body. Retain the returned canonical URI. Match `repo == repo_name AND pr_number == pr_number`; capture `existing_doc_id` and `existing_uri` on a unique match, otherwise create only after complete enumeration. Report multiple matches without writing.
 
 ### Step 4 — Fetch commit documents
 
