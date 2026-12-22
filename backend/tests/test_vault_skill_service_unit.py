@@ -42,6 +42,55 @@ async def test_same_version_not_reinjected(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_explicit_help_read_is_not_followed_by_a_second_copy(monkeypatch):
+    """`akb_help(topic="vault-skill")` returns the guide itself, so the attach
+    that follows in the same dispatch must find nothing to add."""
+    monkeypatch.setattr(vss, "_fetch_skill", _fake_fetch(version="v-1"))
+
+    vss.note_explicit_delivery("sess1", "v1", "id-1", "v-1")
+
+    assert await vss.injection_payload("sess1", "v1", "id-1") is None
+    # Another session, and the same name under another vault id, are untouched.
+    assert await vss.injection_payload("sess2", "v1", "id-1") is not None
+    assert await vss.injection_payload("sess1", "v1", "id-2") is not None
+
+
+@pytest.mark.asyncio
+async def test_explicit_help_read_of_an_older_version_still_gets_the_update(monkeypatch):
+    monkeypatch.setattr(vss, "_fetch_skill", _fake_fetch(version="v-2"))
+
+    vss.note_explicit_delivery("sess1", "v1", "id-1", "v-1")
+
+    payload = await vss.injection_payload("sess1", "v1", "id-1")
+    assert payload is not None
+    assert payload["version"] == "v-2"
+    assert payload["reason"] == "updated"
+
+
+@pytest.mark.asyncio
+async def test_explicit_help_read_does_not_acknowledge_a_write(monkeypatch):
+    """Reading is not applying: the strict write challenge still needs its token."""
+    monkeypatch.setattr(vss, "_fetch_skill", _fake_fetch(version="v-1"))
+
+    vss.note_explicit_delivery("sess1", "v1", "id-1", "v-1")
+
+    challenge = await vss.preflight_payload("sess1", "v1", "id-1")
+    assert challenge is not None
+    assert challenge["ack_token"]
+    assert await vss.preflight_payload(
+        "sess1", "v1", "id-1", acknowledgement=challenge["ack_token"]
+    ) is None
+
+
+def test_explicit_help_note_is_ignored_when_the_feature_is_off(monkeypatch):
+    monkeypatch.setattr(vss.settings.vault_skill, "enabled", False)
+
+    vss.note_explicit_delivery("sess1", "v1", "id-1", "v-1")
+
+    assert ("sess1", "v1", "id-1") not in vss._session_map
+
+
+@pytest.mark.asyncio
 async def test_same_session_concurrent_legacy_first_touch_all_receive_guide(monkeypatch):
     """A v1 arrival cohort must not let its first waiter release the rest."""
     started = asyncio.Event()

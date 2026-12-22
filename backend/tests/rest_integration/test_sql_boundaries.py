@@ -262,3 +262,32 @@ async def test_cross_vault_sql_join_and_row_mutations(api: httpx.AsyncClient) ->
     assert delete["result"] == "DELETE 1"
     remaining = await run_sql(api, owner.pat, products, "SELECT count(*) AS count FROM products")
     assert remaining["items"] == [{"count": 1}]
+
+
+async def test_a_declared_read_only_statement_reads_and_cannot_write(api: httpx.AsyncClient) -> None:
+    """`read_only: true` is the caller's word that a statement only reads.
+
+    The server takes that word when it decides the call is not a write, so
+    PostgreSQL has to be what holds the statement to it: a write sent with the
+    declaration is refused and changes nothing.
+    """
+    owner = await register_user(api, label="sql-declared-read")
+    vault = "sql-declared-read"
+    await create_vault(api, owner, vault)
+    await create_table(api, owner, vault, "records", label="text")
+    assert "result" in await run_sql(api, owner.pat, vault, "INSERT INTO records (label) VALUES ('one')")
+
+    read = await mcp_json(
+        api, owner.pat, "akb_sql", vault=vault, sql="SELECT label FROM records", read_only=True,
+    )
+    assert read["items"] == [{"label": "one"}]
+
+    refused = await mcp_json(
+        api, owner.pat, "akb_sql", vault=vault,
+        sql="INSERT INTO records (label) VALUES ('two')", read_only=True,
+    )
+    assert refused["code"] == "permission_denied", refused
+    assert refused["details"]["pg_sqlstate"] == "25006", refused
+
+    count = await run_sql(api, owner.pat, vault, "SELECT count(*) AS count FROM records")
+    assert count["items"] == [{"count": 1}]

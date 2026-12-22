@@ -476,6 +476,34 @@ async def injection_payload(
         return None
 
 
+def note_explicit_delivery(
+    session_id: str | None, vault: str, vault_id: str | None, version: str
+) -> None:
+    """Record that this session just read `version` through explicit help.
+
+    `akb_help(topic="vault-skill", vault=...)` returns the guide as its
+    result. When that call was also the session's first touch of the vault,
+    the dispatch attached the additive payload to it as well, so one response
+    carried the same text twice. Recording the version here makes that attach
+    find nothing new.
+
+    Only the additive map is written. Reading the guide does not acknowledge a
+    write, so a capability-v2 client still answers the write challenge with
+    its token; a legacy client is in the state it reaches after any read that
+    attached the guide. Never raises, like the rest of this module.
+    """
+    try:
+        if not settings.vault_skill.enabled:
+            return
+        if len(vault) > _VAULT_NAME_MAX:
+            return
+        _remember(
+            _session_map, (session_id or "no-session", vault, vault_id), version
+        )
+    except Exception as e:  # noqa: BLE001 — bookkeeping must never fail a call
+        logger.warning("vault_skill delivery note skipped for %s: %s", vault, e)
+
+
 async def preflight_payload(
     session_id: str | None,
     vault: str,
