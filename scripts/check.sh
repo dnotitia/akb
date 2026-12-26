@@ -20,24 +20,94 @@ fi
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
-step() { printf '\n\033[1;36m== %s ==\033[0m\n' "$*"; }
+# Every `step` call in the order this run will make it. The EXIT trap names the
+# steps that never ran when fail-fast stops the gate; `step` refuses to run out
+# of this list so the report cannot drift from the script.
+PLANNED_STEPS=(
+  "preflight (analyzer parsers, node deps)"
+  "agent roles (.codex + .claude rendered from .agents/roles.toml)"
+  "ruff (backend)"
+  "mypy (backend)"
+  "bandit (backend)"
+  "eslint (frontend)"
+  "tsc (frontend)"
+  "build (@akb/client)"
+  "typecheck (@akb/client)"
+  "vitest (@akb/client)"
+  "generated type drift (@akb/client)"
+  "packed SDK consumer proof (@akb/client)"
+  "build (@akb/markdown-editor)"
+  "typecheck (@akb/markdown-editor)"
+  "lint (@akb/markdown-editor)"
+  "vitest (@akb/markdown-editor)"
+  "stdio proxy + MCP Inspector contract"
+)
+if $run_frontend_vitest; then
+  PLANNED_STEPS+=("vitest (frontend)")
+fi
+PLANNED_STEPS+=("detect-secrets (tracked files)")
+
+STEP_INDEX=0
+CURRENT_STEP=""
+
+step() {
+  local label="$*"
+  if [ "${PLANNED_STEPS[$STEP_INDEX]:-}" != "$label" ]; then
+    echo "check.sh internal error: step $((STEP_INDEX + 1)) is \"${label}\" but PLANNED_STEPS has \"${PLANNED_STEPS[$STEP_INDEX]:-<none>}\"" >&2
+    exit 2
+  fi
+  STEP_INDEX=$((STEP_INDEX + 1))
+  CURRENT_STEP="$label"
+  printf '\n\033[1;36m== %s ==\033[0m\n' "$label"
+}
+
+# Fail-fast stops the gate, and the failure alone does not say what came after
+# it. One line names the step that stopped the run and the steps it prevented.
+cleanup_and_report() {
+  local rc=$?
+  rm -rf "${PREFLIGHT_TMP:-}"
+  if [ "$rc" -ne 0 ]; then
+    local remaining=() i not_run="none" reason
+    for ((i = STEP_INDEX; i < ${#PLANNED_STEPS[@]}; i++)); do
+      remaining+=("${PLANNED_STEPS[$i]}")
+    done
+    if [ "${#remaining[@]}" -gt 0 ]; then
+      not_run="$(printf '%s, ' "${remaining[@]}")"
+      not_run="${not_run%, }"
+    fi
+    if [ "$rc" -eq 77 ]; then
+      reason="exit 77, prerequisite not met — NOT RUN"
+    else
+      reason="exit $rc"
+    fi
+    printf 'check.sh: fail-fast stopped at "%s" (%s); not run: %s\n' \
+      "${CURRENT_STEP:-before the first step}" "$reason" "$not_run" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup_and_report EXIT
 
 # ─── preflight: this gate's own prerequisites ─────────────────────
-# Both classes below used to fail as something other than "you are missing
+# The classes below used to fail as something other than "you are missing
 # a prerequisite", which is the most expensive way for a gate to be wrong.
+# Missing prerequisites exit 77 (NOT RUN), never 1, so a caller can tell
+# "this gate did not run" apart from "this gate found a defect".
 step "preflight (analyzer parsers, node deps)"
 
+PREFLIGHT_TMP="$(mktemp -d)"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "  ✗ node is not installed — Node.js $(cat .nvmrc 2>/dev/null || echo required) is a prerequisite for this gate (exit 77, NOT RUN)" >&2
+  exit 77
+fi
 node --input-type=module -e '
 import { readFileSync } from "node:fs";
 const required = readFileSync(".nvmrc", "utf8").trim();
 if (process.versions.node !== required) {
-  console.error(`Node.js ${required} is required for repository checks; found ${process.versions.node}`);
-  process.exit(1);
+  console.error(`  ✗ Node.js ${required} is required for repository checks; found ${process.versions.node} — prerequisite unmet (exit 77, NOT RUN)`);
+  process.exit(77);
 }
 '
-
-PREFLIGHT_TMP="$(mktemp -d)"
-trap 'rm -rf "${PREFLIGHT_TMP}"' EXIT
 
 # 1. The Python analyzers must be able to PARSE this repo.
 #
@@ -105,7 +175,8 @@ preflight_parser_fail() {
   echo >&2
   echo "    Refusing to run: on the wrong interpreter mypy examines one file and" >&2
   echo "    bandit exits 0 having read nothing." >&2
-  exit 1
+  echo "    NOT RUN: prerequisite unmet (exit 77), not a failure of the code." >&2
+  exit 77
 }
 
 mypy --python-version "${REQUIRED_PYTHON}" --no-error-summary \
@@ -184,8 +255,8 @@ done < <(git ls-files | grep -E '(^|/)(pnpm-lock\.yaml|package-lock\.json)$' | s
 node_projects+=("frontend/packages/markdown-editor")
 
 if [ "${#node_projects[@]}" -eq 0 ]; then
-  echo "  ✗ found no committed node lockfiles — this preflight is measuring the wrong tree" >&2
-  exit 1
+  echo "  ✗ found no committed node lockfiles — this preflight is measuring the wrong tree (exit 77, NOT RUN)" >&2
+  exit 77
 fi
 
 missing_installs=()
@@ -207,7 +278,8 @@ if [ "${#missing_installs[@]}" -ne 0 ]; then
   echo >&2
   echo "    Refusing to run: without them eslint/tsc/vitest/node either fail without" >&2
   echo "    naming their package or silently resolve to a global toolchain." >&2
-  exit 1
+  echo "    NOT RUN: prerequisite unmet (exit 77), not a failure of the code." >&2
+  exit 77
 fi
 echo "  node deps present in ${#node_projects[@]} node projects"
 
@@ -348,8 +420,8 @@ if command -v detect-secrets-hook >/dev/null 2>&1; then
   git ls-files -z -- . ':(exclude,glob)**/pnpm-lock.yaml' ':!frontend/public/mockServiceWorker.js' ':!backend/CHANGELOG.md' |
     xargs -0 detect-secrets-hook --baseline .secrets.baseline
 else
-  echo "  ! detect-secrets not installed — pipx install detect-secrets" >&2
-  exit 1
+  echo "  ! detect-secrets not installed — pipx install detect-secrets (prerequisite unmet, exit 77, NOT RUN)" >&2
+  exit 77
 fi
 
 printf '\n\033[1;32mAll checks passed.\033[0m\n'
