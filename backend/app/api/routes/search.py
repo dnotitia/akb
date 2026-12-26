@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
 from app.api.deps import get_current_user
 from app.models.document import DrillDownResponse, GrepResponse, SearchResponse
@@ -91,6 +91,7 @@ async def drill_down(
     operation_id="searchGrepDocuments",
 )
 async def grep_documents(
+    request: Request,
     q: str = Query(..., description="Pattern to search for"),
     vault: list[str] | None = Query(None, description="Limit to one or more vaults (repeat the param); omit for all accessible vaults."),
     collection: str | None = Query(None),
@@ -106,18 +107,21 @@ async def grep_documents(
     include_text_files: bool | None = Query(
         None, description="Native mode: include admitted searchable text Files; omitted means Documents only.",
     ),
-    measurement_include_text_files: bool | None = Query(
-        None, description="Deprecated alias for include_text_files; conflicting values are rejected.",
-        deprecated=True,
-    ),
     user: AuthenticatedUser = Depends(get_current_user),
 ):
+    # FastAPI drops unknown query params, so the removed alias would return
+    # Documents only without an error. Delete this check one release after
+    # the removal ships.
+    if "measurement_include_text_files" in request.query_params:
+        raise HTTPException(
+            status_code=422,
+            detail="measurement_include_text_files was removed; use include_text_files.",
+        )
     response = await search_service.grep(
         pattern=q, vault=vault, collection=collection,
         regex=regex, case_sensitive=case_sensitive, limit=limit,
         count_only=count_only, files_with_matches=files_with_matches,
         include_text_files=include_text_files,
-        measurement_include_text_files=measurement_include_text_files,
         user_id=user.user_id,
         doc_types=doc_types, tags=tags, include_archived=include_archived,
         archive_scope=archive_scope,

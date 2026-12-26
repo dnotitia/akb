@@ -2,7 +2,7 @@
 status: accepted
 stage: applied
 created: 2026-09-16
-updated: 2026-09-16
+updated: 2026-12-15
 ---
 
 # Unified exact grep
@@ -24,10 +24,11 @@ mutation service를 재사용하며 별도 검색 엔진이나 새 저장 계층
 ### 입력과 범위
 
 - Document-only가 기본이다. `include_text_files=true`로 native File 조회를
-  명시적으로 선택한다. `measurement_include_text_files`는 호환 alias다.
-  두 값이 명시되고 다르면 저장소 접근 전에 검증 오류를 반환한다.
-- REST/MCP는 Vault 목록, collection, doc_types, tags, include_archived와
-  archive_scope를 지원한다. MCP의 기존 단일 Vault 문자열도 유지한다.
+  명시적으로 선택한다. 호환 alias였던 `measurement_include_text_files`는
+  제거했다. MCP는 알 수 없는 인자로, REST는 422로 거절한다.
+- REST/MCP는 Vault 목록, collection, doc_types, tags, archive_scope를
+  지원한다. include_archived는 REST에만 남아 있다. MCP의 기존 단일 Vault
+  문자열도 유지한다.
   Vault/type/tag 내부는 OR, 서로 다른 필터와 ACL은 AND다.
 - collection은 해당 경로와 하위 경로만 포함한다. 비슷한 이름의 sibling은
   제외하고 `%`, `_`, 역슬래시는 SQL wildcard로 해석하지 않는다.
@@ -65,8 +66,7 @@ line이 남는다. 명시적 `include_text_files=true` 응답은 다음처럼 �
 | count | by_resource | by_doc |
 | list | resources / n_resources | files / n_files |
 
-`resources` 항목은 uri/resource_type/revision/path를 가진다. 호환 alias만 사용한
-기존 호출은 이전 응답 의미를 유지한다. UI는 새 리소스 집계를 사용하고 File
+`resources` 항목은 uri/resource_type/revision/path를 가진다. UI는 새 리소스 집계를 사용하고 File
 링크를 Document 미리보기로 전달하지 않는다. File 선택과 필터는 URL에 보존한다.
 409/503 등 불완전 상태는 검색 불가 안내와 재시도로 표시한다.
 

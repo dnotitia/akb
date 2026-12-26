@@ -449,6 +449,24 @@ specifically; the proxy has its own log in
   malformed signature is still refused by the verifier its audience names
   instead of falling through to the REST verifier.
 
+- **Breaking:** MCP `akb_browse`, `akb_search`, and `akb_grep` no longer
+  accept `include_archived`. The call is rejected as an unknown argument, and
+  the error hint names the replacement. Use `archive_scope`: `"all"` replaces
+  `include_archived=true` and `"unarchived"` replaces
+  `include_archived=false`. Defaults are unchanged: browse and search omit
+  archived documents, grep searches them. The REST API and `akb_list_vaults`
+  keep `include_archived`.
+
+- **Breaking:** `akb_grep` and `GET /api/v1/grep` no longer accept the
+  deprecated `measurement_include_text_files` alias. Use `include_text_files`.
+  MCP rejects the old name as an unknown argument and REST answers `422`, so
+  an unmigrated caller sees an error instead of a Document-only result.
+  With `include_text_files=true`, `total_docs`, `returned_docs`, `by_doc`,
+  `files`, and `n_files` count Documents only; the combined Document and File
+  figures are in `total_resources`, `returned_resources`, `by_resource`,
+  `resources`, and `n_resources`. The alias reported the combined figures in
+  the Document fields.
+
 - SQL queries over a declared archived Vault or a managed Vault without write
   authority run in a PostgreSQL read-only transaction. Ordinary writes retain
   their existing receipts and policy errors. A pending call observes a grant
@@ -476,15 +494,13 @@ specifically; the proxy has its own log in
 - MCP `akb_browse` supports `name_query` to match names and paths, and
   `content_type="resources"` to list documents, tables and files without
   collection rows. Both use cursor paging with a default page size of 100.
-  `archive_scope` overrides `include_archived` for both cursor and legacy
-  listings. New name-query cursors bind the trimmed search text. Previously
+  `archive_scope` applies to both cursor and legacy listings. New name-query cursors bind the trimmed search text. Previously
   issued cursors still resume their original traversal.
 
 - `akb_search` accepts `doc_types` (any listed document type), `source_type`
   (`document`, `file`, or `table`), and `archive_scope` (`unarchived`,
   `archived`, or `all`). These filters intersect with the caller's readable
-  Vaults and existing search filters. An explicit archive scope overrides
-  `include_archived`.
+  Vaults and existing search filters.
 
 - Native document create/update accepts an optional UUID `idempotency_key`
   through MCP and REST. Matching retries return the original write receipt;

@@ -26,7 +26,7 @@ async def test_omitted_filters_preserve_the_existing_service_call(monkeypatch):
     assert await server._handle_search(args, "user", None) == result.model_dump()
     search.assert_awaited_once_with(
         query="x", vault=None, collection=None, doc_type=None, tags=None, limit=10,
-        user_id="user", include_archived=False, source_uris=None,
+        user_id="user", source_uris=None,
     )
 
 

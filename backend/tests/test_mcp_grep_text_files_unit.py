@@ -17,7 +17,8 @@ def test_akb_grep_schema_exposes_guarded_text_file_measurement_argument():
     from mcp_server.tools import TOOLS
 
     grep = next(tool for tool in TOOLS if tool.name == "akb_grep")
-    argument = grep.input_schema["properties"]["measurement_include_text_files"]
+    argument = grep.input_schema["properties"]["include_text_files"]
+    assert "measurement_include_text_files" not in grep.input_schema["properties"]
 
     assert grep.input_schema["properties"]["pattern"]["minLength"] == 1
     replacement_budget = grep.input_schema["properties"]["max_replacements"]
@@ -62,7 +63,8 @@ async def test_mcp_grep_preserves_legacy_scope_and_defaults_to_documents(monkeyp
     assert grep_calls[0]["vault"] == "legacy-vault"
     assert grep_calls[0]["collection"] == "notes"
     assert grep_calls[0]["max_replacements"] == 50
-    assert grep_calls[0]["measurement_include_text_files"] is False
+    assert grep_calls[0]["include_text_files"] is None
+    assert "measurement_include_text_files" not in grep_calls[0]
 
 
 @pytest.mark.asyncio
@@ -87,13 +89,13 @@ async def test_mcp_grep_passes_explicit_text_file_measurement_argument(monkeypat
             "pattern": "needle",
             "vault": "measurement",
             "max_replacements": 17,
-            "measurement_include_text_files": True,
+            "include_text_files": True,
         },
         user.user_id,
         user,
     )
 
-    assert grep_calls[0]["measurement_include_text_files"] is True
+    assert grep_calls[0]["include_text_files"] is True
     assert grep_calls[0]["max_replacements"] == 17
 
 
@@ -173,7 +175,7 @@ async def test_text_file_measurement_argument_fails_closed_when_native_arm_is_of
             "needle",
             vault="legacy-vault",
             user_id=str(uuid.uuid4()),
-            measurement_include_text_files=True,
+            include_text_files=True,
         )
 
 
@@ -201,7 +203,7 @@ async def test_text_file_argument_is_accepted_by_stable_postgres_native(monkeypa
         "needle",
         vault="stable",
         user_id=str(uuid.uuid4()),
-        measurement_include_text_files=True,
+        include_text_files=True,
     )
 
     assert result == {"pattern": "needle", "results": []}
