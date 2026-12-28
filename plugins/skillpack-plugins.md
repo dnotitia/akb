@@ -46,6 +46,9 @@ claude mcp add --scope user akb -- npx akb-mcp --url https://akb.example.com/mcp
 codex mcp add akb -- npx akb-mcp --url https://akb.example.com/mcp/
 ```
 
+Confluence and Jira ingest also need an Atlassian MCP server. The agents pick its
+read tools by what they do, so they are not tied to one server's tool names.
+
 To use a personal access token instead of OAuth, see the
 [proxy README](../packages/akb-mcp-client/README.md#connect-with-a-pat).
 

@@ -17,7 +17,7 @@ Scope boundaries:
 
 - **One page per invocation.** Bulk space imports are an orchestration loop calling this skill once per page id.
 - **No fan-out at ingest.** Concept clustering, membership backlinks, cross-source aggregation, and structural checks are all handled by an external maintenance layer that runs over the same AKB vault.
-- **Atlassian MCP required.** Page body is fetched live via `confluence_get_page` — no payload escape hatch.
+- **Atlassian MCP required.** Page body is fetched live with the connected server's page-read tool — no payload escape hatch.
 - **Fixed collection.** Pages land in `atlassian-pages`; sub-organize with tags.
 - **No attachment download in this workflow.** Embedded image/attachment URLs remain external references because this agent has no authenticated attachment-download tool. Those bytes do not receive AKB retention or publication guarantees. If durable inline rendering is required, obtain a local copy in a separate authorized workflow and use `akb_put_image`; `akb_put_file` is for a browsable standalone File, not an inline image.
 
@@ -36,7 +36,7 @@ Scope boundaries:
 
 - AKB MCP server is accessible.
 - `--vault {name}` provided.
-- Atlassian MCP server is connected — `confluence_get_page` must be callable.
+- An Atlassian MCP server is connected, with a tool that reads a Confluence page. Any server works.
 
 ## Workflow
 
@@ -56,13 +56,19 @@ Capture `today` as ISO `YYYY-MM-DD`.
 
 Parse the positional argument: a `https?://.+/wiki/spaces/(\w+)/pages/(\d+)` URL captures `space_key` + `page_id`; a bare numeric id sets `page_id` (space_key fills from MCP response); anything else fails with `Invalid Confluence URL or page id: {arg}`.
 
-Fetch: `confluence_get_page(page_id={page_id}, include_metadata=true)`. Failures: `page not found` → `Confluence page {page_id} not found.`; any other MCP error verbatim.
+Fetch the page with the connected Atlassian server's tool for reading one Confluence page by id. Servers name their tools differently, so choose by what a tool does and follow its schema for the arguments. If the tool needs a site or cloud id, use the host of the supplied URL, or list the accessible sites. When several sites are accessible and the input does not say which, stop and report them.
 
-Normalize the response into a `page` dict with `space_key`, `page_id` (opaque), `version` (monotonic int), `title`, `author` (last editor or original), `last_modified` (ISO 8601), `body_storage` (Confluence storage format, **as authored** — conversion happens in Step 3), `labels`, `tenant_base_url` (reconstruct from URL or fall back to `https://{tenant}.atlassian.net`; never used for further HTTP), `links.jira` (raw issue keys from the API, not re-derived), `links.confluence` (raw page ids).
+The fetch must return the **full body** and the page's version number. Many tools return a summary or excerpt by default, so ask for the full body. Prefer the most lossless format offered: storage, then ADF or HTML, then markdown. Fetch metadata separately if the page read leaves it out. If the body is partial or the version number cannot be obtained, stop with `Could not read the full body and version of Confluence page {page_id}.`; dedup and replacement depend on both.
+
+Failures: page not found → `Confluence page {page_id} not found.`; any other MCP error verbatim.
+
+Normalize the response into a `page` dict with `space_key`, `page_id` (opaque), `version` (monotonic int), `title`, `author` (last editor or original), `last_modified` (ISO 8601), `body_source` (the body exactly as returned — conversion happens in Step 3), `body_format` (`storage` | `adf` | `html` | `markdown`), `labels`, `tenant_base_url` (reconstruct from URL or fall back to `https://{tenant}.atlassian.net`; never used for further HTTP), `links.jira` (raw issue keys from the API, not re-derived), `links.confluence` (raw page ids). When the server does not return links, leave both lists empty.
 
 Compose `canonical_url = "{page.tenant_base_url}/wiki/spaces/{page.space_key}/pages/{page.page_id}"` for the Source block's `Location:`.
 
-### Step 3 — Convert body_storage → markdown
+### Step 3 — Convert body_source → markdown
+
+When `body_format` is `markdown`, keep the body as returned and apply only the whitespace cleanup below.
 
 Conversion guide every Atlassian ingest subagent applies when transforming Confluence storage format (HTML + macros) or Atlassian Document Format (ADF) into clean markdown for the document body. Both ingest skills share these rules so a page rendered by `ingest-confluence` and the description of an issue rendered by `ingest-jira` look consistent in the vault.
 
@@ -140,7 +146,7 @@ The conversion is **structural fidelity over visual fidelity** — preserve info
 
 If a fragment cannot be converted faithfully, prefer leaving the source HTML/ADF inline (verbatim, in a code block) over guessing a markdown equivalent. The vault would rather hold an awkward but lossless record than a polished but misleading one.
 
-The result is `extracted_text`. Compute `content_sha256 = sha256(body_storage)` over the **raw storage format** (not the converted markdown) so the hash is stable across re-runs even if the converter changes.
+The result is `extracted_text`. Compute `content_sha256 = sha256(body_source)` over the body **as returned** (not the converted markdown) so the hash is stable even if the converter changes. It is comparable only between fetches in the same `body_format`; `version` decides whether a page changed.
 
 ### Step 4 — Dedup
 
@@ -317,7 +323,8 @@ Fuzzy-skipped:
 | Invalid Confluence URL / page-id format | `Invalid Confluence URL or page id: {arg}` |
 | Atlassian MCP not connected | `Atlassian MCP server not connected. Check your MCP configuration — this plugin requires the Atlassian MCP server.` |
 | Page id not found by MCP | `Confluence page {page_id} not found.` |
-| Storage format → markdown conversion fails on a fragment | Fall back to inlining the raw storage HTML inside a `<details>` block as documented in the conversion guide. Not a hard failure. |
+| Body incomplete or version number unavailable | `Could not read the full body and version of Confluence page {page_id}.` Write nothing. |
+| Conversion to markdown fails on a fragment | Fall back to inlining the raw source inside a `<details>` block as documented in the conversion guide. Not a hard failure. |
 | `--vault` not passed | `--vault {name} required.` |
 | Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | AKB write fails | Surface the error verbatim; do not retry. |
