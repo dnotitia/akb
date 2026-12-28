@@ -42,18 +42,16 @@ the two.
 
 ## How akb-sessions writes the record
 
-Install the plugins (`akb-wiki` first, because it carries the MCP server
-configuration):
+[Connect AKB over MCP](../../plugins/skillpack-plugins.md#connect-akb-first)
+under the name `akb`, then install the plugin:
 
 ```text
 # Claude Code
 /plugin marketplace add dnotitia/akb
-/plugin install akb-wiki@akb-skillpack
 /plugin install akb-sessions@akb-skillpack
 
 # Codex
 codex plugin marketplace add dnotitia/akb
-codex plugin install akb-wiki
 codex plugin install akb-sessions
 ```
 

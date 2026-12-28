@@ -10,8 +10,7 @@ into a vault and query across it without leaving your agent.
   whatever you point it at — a local file, a web URL, a GitHub PR / release /
   commit, a Confluence page, or a Jira issue — classifies it, and writes a
   structured document into your vault. `/akb-query` answers questions from the
-  vault with grounded, cited synthesis (read-only). It carries the `akb` MCP
-  server the other plugins reuse, so **install it first**.
+  vault with grounded, cited synthesis (read-only).
 - **akb-sessions** — capture a coding session as structured notes: a session
   report plus parallel-drafted TIL / task / idea / decision sub-notes, written
   straight into your vault.
@@ -22,7 +21,29 @@ into a vault and query across it without leaving your agent.
 
 ## Install
 
-Prepare your AKB credentials first (each plugin asks for these on install):
+### Connect AKB first
+
+The plugins do not include an MCP server. `akb-wiki` and `akb-sessions` use the
+AKB connection you register yourself. Name it exactly `akb`: the skills and
+agents look for tools named `mcp__akb__*`, and under any other name the agents
+start without AKB tools and report no error. Use the `akb-mcp` stdio proxy,
+because file uploads need its local file tools.
+
+```bash
+npx akb-mcp login --url https://akb.example.com/mcp/
+
+# Claude Code
+claude mcp add --scope user akb -- npx akb-mcp --url https://akb.example.com/mcp/
+
+# Codex
+codex mcp add akb -- npx akb-mcp --url https://akb.example.com/mcp/
+```
+
+To use a personal access token instead of OAuth, see the
+[proxy README](../packages/akb-mcp-client/README.md#connect-with-a-pat).
+
+`akb-claude-code` does not use MCP. Its hooks call AKB directly and read these
+environment variables:
 
 - `AKB_MCP_URL` — your AKB MCP server URL (ends in `/mcp/`)
 - `AKB_PAT` — a personal access token from your AKB instance
