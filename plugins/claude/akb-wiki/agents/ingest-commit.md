@@ -2,7 +2,6 @@
 name: ingest-commit
 description: Record a single git commit as an immutable git-commit document in an AKB vault — mechanical git metadata plus a faithful restatement of what the diff changed.
 model: sonnet
-tools: Bash(git *), Read, mcp__akb__akb_search, mcp__akb__akb_browse, mcp__akb__akb_put
 ---
 
 # AKB Git Commit Ingest
@@ -182,7 +181,7 @@ Notes on assembly:
 | Repo path is not a git repo | `Not a git repository: {repo_path}` |
 | SHA not found in the repo | `SHA not found in repository: {sha}` |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | AKB write fails | Surface the error verbatim; do not retry. The caller decides. |
 | Diff exceeds `500` lines | Record with `truncated: true`; not a failure. |
 | Binary-only commit | Record with `diff_scope` including `binary`; Changes bullets say `Binary change in {path}`. |

@@ -117,7 +117,7 @@ Render `{period label}` as `since YYYY-MM-DD` or `YYYY-MM-DD~YYYY-MM-DD`.
 |---|---|
 | AKB MCP not accessible | `AKB MCP server not accessible. Check your MCP configuration.` |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault not found | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault not found | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | No hits across every strategy | Flag the gap explicitly, then offer to broaden terms, drop `--collection`/`--type`, or browse with `akb_browse`. |
 | Relational anchor URI unknown | Find the anchor with a hybrid search first; if none is found, answer from hybrid hits and note the missing anchor. |
 | `akb_activity` fails | Drop the freshness axis only; answer from the search hits and note the skipped staleness check. |

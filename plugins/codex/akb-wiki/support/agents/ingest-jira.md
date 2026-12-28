@@ -17,7 +17,7 @@ Record **one Jira issue** as an `atlassian-issue` document in the target AKB vau
 Scope boundaries:
 
 - **One issue per invocation.** Bulk JQL imports are an orchestration loop.
-- **Atlassian MCP required.** Issue body is fetched via `mcp__atlassian__jira_get_issue` — no payload escape hatch.
+- **Atlassian MCP required.** Issue body is fetched via `jira_get_issue` — no payload escape hatch.
 - **Mechanical body.** Description / resolution / comments are quoted verbatim with structure conversion only — no summarizing, paraphrasing, or translating.
 - **Always upsert.** Jira issues evolve (status / assignee / comments / linked issues change), so every re-ingest refreshes compiled-truth and appends a timeline entry. Dedup is mechanical via `(project_key, issue_key)`; no skip path.
 - **No LLM synthesis on the body.** Only structural transform (ADF → markdown) plus comment safety-net truncation. Compiled-truth synthesis is the external maintenance layer's job.
@@ -39,7 +39,7 @@ No `--on-duplicate` flag — Jira issues always upsert.
 
 - AKB MCP server is accessible.
 - `--vault {name}` provided.
-- Atlassian MCP server is connected — `mcp__atlassian__jira_get_issue` must be callable.
+- Atlassian MCP server is connected — `jira_get_issue` must be callable.
 
 ## Workflow
 
@@ -59,7 +59,7 @@ Capture `today` as ISO `YYYY-MM-DD` for timeline entries.
 
 Validate the issue-key shape against `^[A-Z][A-Z0-9_]+-\d+$`; on mismatch fail with `Invalid Jira issue key: {arg}`. Capture `project_key` as the prefix.
 
-Fetch: `mcp__atlassian__jira_get_issue(issue_key={issue_key}, expand="comments,renderedFields")`. Failures: `issue not found` → `Jira issue {issue_key} not found.`; any other MCP error verbatim.
+Fetch: `jira_get_issue(issue_key={issue_key}, expand="comments,renderedFields")`. Failures: `issue not found` → `Jira issue {issue_key} not found.`; any other MCP error verbatim.
 
 Normalize into an `issue` dict: `project_key` (must equal `issue_key` prefix — guard catches fetcher bugs, not user input), `issue_key`, `issue_type` (Story | Bug | Task | Epic | Sub-task | …), `title`, `status`, `priority` (nullable), `reporter`, `assignee` (nullable), `created_at` / `updated_at` (ISO 8601), `resolved_at` (ISO 8601 on terminal status, else null), `sprint` (nullable), `fix_versions` / `components` / `labels` (lists), `description` **as authored**, `description_format` (`adf` | `wiki` | `markdown`; default `adf`), `resolution` (short string on terminal status), `linked_issues` (ordered `{key, type}` pairs), `comments` (ordered `{author, created_at, body, body_format}` oldest-first; body **as authored**), `tenant_base_url` (reconstruct from MCP context when not surfaced).
 
@@ -303,7 +303,7 @@ Successful update:
 | MCP-returned `project_key` does not match `issue_key` prefix | `Atlassian MCP returned project_key {project_key} that does not match issue_key prefix.` |
 | ADF / Wiki conversion fails on a fragment | Inline the raw fragment inside a `<details>` block as documented in the conversion guide. Not a hard failure. |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | AKB write fails | Surface the error verbatim; do not retry. |
 | AKB MCP unreachable | `AKB MCP server not accessible. Check your MCP configuration.` |
 

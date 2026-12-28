@@ -24,10 +24,17 @@ into a vault and query across it without leaving your agent.
 ### Connect AKB first
 
 The plugins do not include an MCP server. `akb-wiki` and `akb-sessions` use the
-AKB connection you register yourself. Name it exactly `akb`: the skills and
-agents look for tools named `mcp__akb__*`, and under any other name the agents
-start without AKB tools and report no error. Use the `akb-mcp` stdio proxy,
-because file uploads need its local file tools.
+AKB connection your agent already has, under any server name. Use the `akb-mcp`
+stdio proxy if you want `/akb-ingest` to keep original files, because uploads
+need its local file tools.
+
+In Claude Code, the skills pre-approve AKB tools only for a server named `akb`.
+Under another name you may be asked to approve them.
+
+The Claude Code agents have no tool allowlist, so they can reach every tool your
+session has, including AKB tools that write and delete. Your permission rules
+still apply. To block a tool for every server name, add a deny rule such as
+`mcp__*__akb_delete_vault`.
 
 ```bash
 npx akb-mcp login --url https://akb.example.com/mcp/

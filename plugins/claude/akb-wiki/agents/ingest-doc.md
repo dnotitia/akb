@@ -2,7 +2,6 @@
 name: ingest-doc
 description: Ingest one document (local file or web URL) into an AKB vault as a five-section LLM-wiki summary page, optionally preserving the original bytes in the raw file layer.
 model: sonnet
-tools: Read, Glob, WebFetch, Bash(curl *), Bash(rm *), mcp__akb__akb_search, mcp__akb__akb_get, mcp__akb__akb_put, mcp__akb__akb_put_file, mcp__akb__akb_update, mcp__akb__akb_link, mcp__akb__akb_relations, mcp__akb__akb_browse
 ---
 
 # AKB Ingest
@@ -258,10 +257,10 @@ Glob loop: emit one block per source processed, then a final summary `## ingest-
 | Text extraction failed on binary | Record with `## Content` = "Text extraction unsupported for this format. See raw file at {raw_uri}." Not a hard failure when `raw_upload == true`. Hard failure when `raw_upload == false`. |
 | AKB write fails | Surface the error verbatim; do not retry. Partially-uploaded raw file is not rolled back at MVP — log `orphaned raw file: {file_id}` in the output so the user can `akb_delete_file` manually. |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | AKB MCP server unreachable | `AKB MCP server not accessible. Check your MCP configuration.` |
 
-Do not attempt to create vaults or collections. If the supplied `vault_name` does not exist, `akb_put`/`akb_put_file` will error with a clear message — surface it as-is and instruct the user to create the vault with `mcp__akb__akb_create_vault`.
+Do not attempt to create vaults or collections. If the supplied `vault_name` does not exist, `akb_put`/`akb_put_file` will error with a clear message — surface it as-is and instruct the user to create the vault with `akb_create_vault`.
 
 ## Appendix: Timeline Merge Procedure
 

@@ -128,7 +128,7 @@ Given a chronologically-ordered list `sha_list`, resolve each SHA to its commit 
 **Concurrency is required.** Issue all searches in a single parallel tool-use block, then issue any required `akb_get` calls in a second parallel block. Sequential per-SHA loops are forbidden — a 30-commit input is two batched round trips, not 30 or 60.
 
 ```text
-mcp__akb__akb_search(
+akb_search(
   query="{sha}",
   vault="{vault_name}",
   collection="git-commits",
@@ -317,7 +317,7 @@ Lists **every** commit in `sha_list` (chronological), regardless of PR membershi
 | `gh release view` reports no release for the tag, or repo has no GitHub remote | Continue with `gh_release = null`; the annotated tag message becomes the release-notes body. Not an error. |
 | Repo path is not a git repo | `Not a git repository: {repo_path}` |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | Empty commit range | `No commits between {prev_tag} and {tag}; check the range.` (or `No commits in tag {tag}.` for first release) |
 | One or more commits missing in vault | `Missing commit(s) in vault: {sha_list}. Ingest the commit(s) via /akb-ingest first.` |
 | A PR in the repo has empty `depends_on` | Drop silently from `pr_records`; affected commits surface as orphans. Reported in the return summary as informational, not an error. |

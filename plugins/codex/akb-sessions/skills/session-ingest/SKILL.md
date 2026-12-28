@@ -166,7 +166,7 @@ Store:
 #### Search Vault for Existing Session
 
 ```text
-mcp__akb__akb_search(
+akb_search(
   query="{session_id}",
   vault="{vault_name}",
   collection="sessions",
@@ -181,7 +181,7 @@ mcp__akb__akb_search(
 **Match found** → read the existing session note:
 
 ```text
-mcp__akb__akb_get(uri="{matched_uri}")
+akb_get(uri="{matched_uri}")
 → existing_session_doc_id, existing_tags, existing_session_content
 ```
 
@@ -236,7 +236,7 @@ If derivation fails entirely, set `project_name` to the empty string. The downst
 #### Query Open Tasks
 
 ```text
-mcp__akb__akb_search(
+akb_search(
   query="open task",
   vault="{vault_name}",
   collection="sessions/tasks",

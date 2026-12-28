@@ -18,7 +18,7 @@ Scope boundaries:
 
 - **One page per invocation.** Bulk space imports are an orchestration loop calling this skill once per page id.
 - **No fan-out at ingest.** Concept clustering, membership backlinks, cross-source aggregation, and structural checks are all handled by an external maintenance layer that runs over the same AKB vault.
-- **Atlassian MCP required.** Page body is fetched live via `mcp__atlassian__confluence_get_page` — no payload escape hatch.
+- **Atlassian MCP required.** Page body is fetched live via `confluence_get_page` — no payload escape hatch.
 - **Fixed collection.** Pages land in `atlassian-pages`; sub-organize with tags.
 - **No attachment download in this workflow.** Embedded image/attachment URLs remain external references because this agent has no authenticated attachment-download tool. Those bytes do not receive AKB retention or publication guarantees. If durable inline rendering is required, obtain a local copy in a separate authorized workflow and use `akb_put_image`; `akb_put_file` is for a browsable standalone File, not an inline image.
 
@@ -37,7 +37,7 @@ Scope boundaries:
 
 - AKB MCP server is accessible.
 - `--vault {name}` provided.
-- Atlassian MCP server is connected — `mcp__atlassian__confluence_get_page` must be callable.
+- Atlassian MCP server is connected — `confluence_get_page` must be callable.
 
 ## Workflow
 
@@ -57,7 +57,7 @@ Capture `today` as ISO `YYYY-MM-DD`.
 
 Parse the positional argument: a `https?://.+/wiki/spaces/(\w+)/pages/(\d+)` URL captures `space_key` + `page_id`; a bare numeric id sets `page_id` (space_key fills from MCP response); anything else fails with `Invalid Confluence URL or page id: {arg}`.
 
-Fetch: `mcp__atlassian__confluence_get_page(page_id={page_id}, include_metadata=true)`. Failures: `page not found` → `Confluence page {page_id} not found.`; any other MCP error verbatim.
+Fetch: `confluence_get_page(page_id={page_id}, include_metadata=true)`. Failures: `page not found` → `Confluence page {page_id} not found.`; any other MCP error verbatim.
 
 Normalize the response into a `page` dict with `space_key`, `page_id` (opaque), `version` (monotonic int), `title`, `author` (last editor or original), `last_modified` (ISO 8601), `body_storage` (Confluence storage format, **as authored** — conversion happens in Step 3), `labels`, `tenant_base_url` (reconstruct from URL or fall back to `https://{tenant}.atlassian.net`; never used for further HTTP), `links.jira` (raw issue keys from the API, not re-derived), `links.confluence` (raw page ids).
 
@@ -320,11 +320,11 @@ Fuzzy-skipped:
 | Page id not found by MCP | `Confluence page {page_id} not found.` |
 | Storage format → markdown conversion fails on a fragment | Fall back to inlining the raw storage HTML inside a `<details>` block as documented in the conversion guide. Not a hard failure. |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | AKB write fails | Surface the error verbatim; do not retry. |
 | AKB MCP unreachable | `AKB MCP server not accessible. Check your MCP configuration.` |
 
-Do not create vaults or collections; surface `akb_put`'s missing-vault error and instruct the user to create the vault with `mcp__akb__akb_create_vault`.
+Do not create vaults or collections; surface `akb_put`'s missing-vault error and instruct the user to create the vault with `akb_create_vault`.
 
 ## Appendix: Timeline Merge Procedure
 

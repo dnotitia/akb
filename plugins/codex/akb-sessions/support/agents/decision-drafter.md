@@ -84,7 +84,7 @@ After composing drafts, check each one against the AKB vault before returning.
 For each draft:
 
 ```text
-mcp__akb__akb_search(
+akb_search(
   query="{draft title + key terms}",
   vault="{vault_name from session context}",
   collection="{draft collection}",
@@ -94,7 +94,7 @@ mcp__akb__akb_search(
 
 **Determine disposition** — for each plausible search result (fusion scores are ranking signals, not calibrated confidence):
 - If the search result already provides a `summary` and tags adequate to judge overlap, skip `akb_get` and decide from the search payload
-- Otherwise read the existing document: `mcp__akb__akb_get(uri=matched_uri)` and compare content overlap
+- Otherwise read the existing document: `akb_get(uri=matched_uri)` and compare content overlap
 - Decide:
   - **skip**: Content already exists (>80% overlap). Do not include this draft — report the skip instead.
   - **append**: Same topic but new content adds value. Include draft with `disposition: append` and `append_target: {existing_doc_id}`. The draft body should express the **combined** compiled truth (existing Context / Decision / Consequences / Alternatives Considered merged with new refinement, conflicts resolved in favor of the newer understanding). The ingest skill will read the existing doc, adopt your merged compiled truth, and prepend a new timeline entry — so write the draft body as if it were the new canonical state of the decision.

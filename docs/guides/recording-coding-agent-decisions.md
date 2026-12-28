@@ -42,8 +42,8 @@ the two.
 
 ## How akb-sessions writes the record
 
-[Connect AKB over MCP](../../plugins/skillpack-plugins.md#connect-akb-first)
-under the name `akb`, then install the plugin:
+[Connect AKB over MCP](../../plugins/skillpack-plugins.md#connect-akb-first),
+then install the plugin:
 
 ```text
 # Claude Code
