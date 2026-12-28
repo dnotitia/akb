@@ -91,10 +91,11 @@ it. See
    your memory vault with `akb_get` and write it to the team vault with
    `akb_put`. Promotion is a deliberate copy, so your private session history
    stays private.
-5. **Point shared capture at the team vault.** The `akb-sessions` and
-   `akb-wiki` skills take `--vault {name}` on every invocation, so session
-   reports, decisions and ingested sources can go straight to the team vault
-   while `akb-claude-code` keeps personal context in the memory vault.
+5. **Point shared capture at the team vault.** The `akb-wiki` skills
+   take `--vault {name}` on every invocation, so ingested sources can go straight
+   to the team vault while `akb-claude-code` keeps personal context in the memory
+   vault. Session transcripts can contain secrets, so choose their vault
+   separately.
 
 ## Common questions
 

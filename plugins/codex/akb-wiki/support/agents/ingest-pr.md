@@ -89,7 +89,7 @@ Given a chronologically-ordered list `sha_list`, resolve each SHA to its commit 
 **Concurrency is required.** Issue all searches in a single parallel tool-use block, then issue any required `akb_get` calls in a second parallel block. Sequential per-SHA loops are forbidden — a 30-commit input is two batched round trips, not 30 or 60.
 
 ```text
-mcp__akb__akb_search(
+akb_search(
   query="{sha}",
   vault="{vault_name}",
   collection="git-commits",
@@ -232,7 +232,7 @@ Assembly rules: quote the PR body as a single block-quote (no paraphrase / trunc
 | PR not yet merged (`mergedAt` is null) | `PR #{pr_number} is not merged; this skill records merge events only.` |
 | `merge_sha` from `gh` not in local repo | `merge_sha not found in local repository: {merge_sha}. Fetch latest from the GitHub remote.` |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | Enumeration yielded 0 commits | `No commits enumerated for PR #{pr_number}; the local repo may be missing branch refs — fetch latest from the GitHub remote.` |
 | One or more commits missing in vault | `Missing commit(s) in vault: {sha_list}. Ingest the commit(s) via /akb-ingest first.` |
 | AKB write fails | Surface the error verbatim; do not retry. |

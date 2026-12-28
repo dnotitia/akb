@@ -20,12 +20,8 @@ akb_lib_read_input
 # convention.
 TRIGGER=$(printf '%s' "$HOOK_INPUT" | jq -r '.trigger // .source // "auto"')
 
-# We do not have a free-text summary at this hook — we record the
-# trigger plus the JSONL transcript path so that a later /session-ingest
-# (the `akb-sessions` plugin's slash command) can recover this
-# checkpoint and distill it. The substantive distillation happens at
-# SessionEnd via the transcript-tail path (future enhancement); v0.1
-# just preserves the anchor + breadcrumb.
+# We do not have a free-text summary at this hook, so record the trigger
+# and the JSONL transcript path as an anchor for this checkpoint.
 PARTIAL="Pre-compact snapshot (trigger=$TRIGGER). Context about to be reset. Transcript: ${AKB_TRANSCRIPT:-<unknown>}."
 
 body=$(jq -n \

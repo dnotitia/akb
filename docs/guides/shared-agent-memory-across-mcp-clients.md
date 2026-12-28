@@ -131,8 +131,8 @@ automatically depends on client hooks:
   session end it writes a `recap.md`. Per-prompt re-injection is off by
   default; set `AKB_CLAUDE_CODE_PER_PROMPT_INJECT=1` to turn it on (capped at
   about 800 characters).
-- **Claude Code and Codex**: the `akb-sessions` plugin captures a session
-  report plus task, learning, idea, and decision notes when you ask for it.
+- **Claude Code and Codex**: `/akb-ingest session` from the `akb-wiki` plugin
+  uploads the current session's transcript when you ask for it.
 - **Other clients**: read memory through the MCP tools and write notes with
   `akb_put`. This repository does not ship automatic lifecycle capture for
   them.

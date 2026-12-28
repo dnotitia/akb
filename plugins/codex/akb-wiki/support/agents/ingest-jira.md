@@ -17,7 +17,7 @@ Record **one Jira issue** as an `atlassian-issue` document in the target AKB vau
 Scope boundaries:
 
 - **One issue per invocation.** Bulk JQL imports are an orchestration loop.
-- **Atlassian MCP required.** Issue body is fetched via `mcp__atlassian__jira_get_issue` — no payload escape hatch.
+- **Atlassian MCP required.** The issue is fetched with the connected server's issue-read tools — no payload escape hatch.
 - **Mechanical body.** Description / resolution / comments are quoted verbatim with structure conversion only — no summarizing, paraphrasing, or translating.
 - **Always upsert.** Jira issues evolve (status / assignee / comments / linked issues change), so every re-ingest refreshes compiled-truth and appends a timeline entry. Dedup is mechanical via `(project_key, issue_key)`; no skip path.
 - **No LLM synthesis on the body.** Only structural transform (ADF → markdown) plus comment safety-net truncation. Compiled-truth synthesis is the external maintenance layer's job.
@@ -39,7 +39,7 @@ No `--on-duplicate` flag — Jira issues always upsert.
 
 - AKB MCP server is accessible.
 - `--vault {name}` provided.
-- Atlassian MCP server is connected — `mcp__atlassian__jira_get_issue` must be callable.
+- An Atlassian MCP server is connected, with tools that read a Jira issue and its comments. Any server works.
 
 ## Workflow
 
@@ -59,9 +59,13 @@ Capture `today` as ISO `YYYY-MM-DD` for timeline entries.
 
 Validate the issue-key shape against `^[A-Z][A-Z0-9_]+-\d+$`; on mismatch fail with `Invalid Jira issue key: {arg}`. Capture `project_key` as the prefix.
 
-Fetch: `mcp__atlassian__jira_get_issue(issue_key={issue_key}, expand="comments,renderedFields")`. Failures: `issue not found` → `Jira issue {issue_key} not found.`; any other MCP error verbatim.
+Fetch the issue with the connected Atlassian server's tool for reading one Jira issue by key. Servers name their tools differently, so choose by what a tool does and follow its schema for the arguments. If the tool needs a site or cloud id, use the host of the supplied URL, or list the accessible sites. When several sites are accessible and the input does not say which, stop and report them.
 
-Normalize into an `issue` dict: `project_key` (must equal `issue_key` prefix — guard catches fetcher bugs, not user input), `issue_key`, `issue_type` (Story | Bug | Task | Epic | Sub-task | …), `title`, `status`, `priority` (nullable), `reporter`, `assignee` (nullable), `created_at` / `updated_at` (ISO 8601), `resolved_at` (ISO 8601 on terminal status, else null), `sprint` (nullable), `fix_versions` / `components` / `labels` (lists), `description` **as authored**, `description_format` (`adf` | `wiki` | `markdown`; default `adf`), `resolution` (short string on terminal status), `linked_issues` (ordered `{key, type}` pairs), `comments` (ordered `{author, created_at, body, body_format}` oldest-first; body **as authored**), `tenant_base_url` (reconstruct from MCP context when not surfaced).
+The fetch must cover every field in the `issue` dict below, including links to other issues. Tools often return a compact view by default, so ask for the full one. Prefer the most lossless body format offered: ADF, then HTML, then wiki or markdown. If the issue read omits comments or returns only some of them, use the server's comment-list tool and page until every comment is read. An update replaces the stored comments, so if the description or any comment cannot be read in full, stop with `Could not read all of Jira issue {issue_key}.`
+
+Failures: issue not found → `Jira issue {issue_key} not found.`; any other MCP error verbatim.
+
+Normalize into an `issue` dict: `project_key` (must equal `issue_key` prefix — guard catches fetcher bugs, not user input), `issue_key`, `issue_type` (Story | Bug | Task | Epic | Sub-task | …), `title`, `status`, `priority` (nullable), `reporter`, `assignee` (nullable), `created_at` / `updated_at` (ISO 8601), `resolved_at` (ISO 8601 on terminal status, else null), `sprint` (nullable), `fix_versions` / `components` / `labels` (lists), `description` **as authored**, `description_format` (`adf` | `html` | `wiki` | `markdown`, as returned; treat an unlabelled body without markup as `markdown`), `resolution` (short string on terminal status), `linked_issues` (ordered `{key, type}` pairs), `comments` (ordered `{author, created_at, body, body_format}` oldest-first; body **as authored**), `tenant_base_url` (reconstruct from MCP context when not surfaced). Other fields the server does not return are null, or empty for lists.
 
 If `issue.project_key` doesn't match the `issue_key` prefix, fail with `Atlassian MCP returned project_key {issue.project_key} that does not match issue_key prefix.`
 
@@ -75,7 +79,7 @@ No version field maps cleanly to a monotonic counter (`updated_at` can replay); 
 
 ### Step 4 — Convert structured content
 
-Apply the conversion guide to (1) `description` using `description_format`, (2) each `comment.body` using `body_format` (default `adf`), (3) `resolution` as `markdown` when `*_format` is unspecified.
+Apply the conversion guide to (1) `description` using `description_format`, (2) each `comment.body` using `body_format`, (3) `resolution` as `markdown`. Keep a `markdown` body as returned and apply only the whitespace cleanup below.
 
 Conversion guide every Atlassian ingest subagent applies when transforming Confluence storage format (HTML + macros) or Atlassian Document Format (ADF) into clean markdown for the document body. Both ingest skills share these rules so a page rendered by `ingest-confluence` and the description of an issue rendered by `ingest-jira` look consistent in the vault.
 
@@ -301,9 +305,10 @@ Successful update:
 | Atlassian MCP not connected | `Atlassian MCP server not connected. Check your MCP configuration — this plugin requires the Atlassian MCP server.` |
 | Issue not found by MCP | `Jira issue {issue_key} not found.` |
 | MCP-returned `project_key` does not match `issue_key` prefix | `Atlassian MCP returned project_key {project_key} that does not match issue_key prefix.` |
-| ADF / Wiki conversion fails on a fragment | Inline the raw fragment inside a `<details>` block as documented in the conversion guide. Not a hard failure. |
+| Description or comments incomplete | `Could not read all of Jira issue {issue_key}.` Write nothing. |
+| Conversion to markdown fails on a fragment | Inline the raw fragment inside a `<details>` block as documented in the conversion guide. Not a hard failure. |
 | `--vault` not passed | `--vault {name} required.` |
-| Vault does not exist | `Vault "{vault_name}" not found. Create with mcp__akb__akb_create_vault first.` |
+| Vault does not exist | `Vault "{vault_name}" not found. Create with akb_create_vault first.` |
 | AKB write fails | Surface the error verbatim; do not retry. |
 | AKB MCP unreachable | `AKB MCP server not accessible. Check your MCP configuration.` |
 
@@ -315,7 +320,7 @@ Shared procedure for every skill that writes back to an existing note. Two modes
 
 ### Mode A: Full-body merge
 
-Used when the caller has produced a **rewritten compiled-truth body** (the new canonical state) plus exactly **one** new timeline entry. Callers: session-ingest Phase 4-2 (session update), session-ingest Phase 4-3 (sub-note append), and ingest-jira (issue upsert).
+Used when the caller has produced a **rewritten compiled-truth body** (the new canonical state) plus exactly **one** new timeline entry. Caller: ingest-jira (issue upsert).
 
 Inputs: `draft_body` (full new body — includes `---` + `## Timeline` + one new bullet), `existing_content` (current doc).
 
@@ -336,7 +341,7 @@ Inputs: `draft_body` (full new body — includes `---` + `## Timeline` + one new
 
 ### Mode B: Entry-only append
 
-Used when the caller produced **only a new timeline bullet** and wants the existing compiled-truth zone preserved verbatim. Callers: session-ingest Phase 4-4 (task resolve) and the decision supersede path, ingest-doc re-ingest, and ingest-confluence re-ingest.
+Used when the caller produced **only a new timeline bullet** and wants the existing compiled-truth zone preserved verbatim. Callers: ingest-doc re-ingest and ingest-confluence re-ingest.
 
 Inputs: `new_entry` (a single bullet line, possibly with sub-bullets), `existing_content`.
 
