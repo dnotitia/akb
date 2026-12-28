@@ -67,8 +67,8 @@ relations, and cannot be undone. `akb_delete` removes a single document from
 reads, search and the graph.
 
 **Curated writes.** Agents write through tools such as `akb_put` and
-`akb_update`, so you decide what is stored. The `akb-sessions` plugin writes
-structured notes from a session rather than raw transcripts. AKB does not scan
+`akb_update`, so you decide what is stored. Raw session
+transcripts are uploaded only when you ask, and their text stays out of search. AKB does not scan
 content for prompt injection, so keep untrusted input out of memory or mark it
 as such.
 

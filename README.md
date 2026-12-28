@@ -57,10 +57,8 @@ and **Codex** that wrap common vault workflows:
 
 - **akb-wiki** — ingest a source (local file, web URL, GitHub PR / release /
   commit, Confluence page, or Jira issue) into the vault as a structured
-  document, and answer questions from the vault with grounded, cited synthesis
-  (read-only).
-- **akb-sessions** — capture a coding session as structured notes: a session
-  report plus follow-up tasks, learnings, ideas, and decisions.
+  document, upload the current coding session's transcript, and answer questions
+  from the vault with grounded, cited synthesis (read-only).
 - **akb-claude-code** — a Claude Code lifecycle bridge: hooks anchor each
   session to your AKB memory vault, injecting preferences and recent learnings
   at the start and writing a recap at the end.

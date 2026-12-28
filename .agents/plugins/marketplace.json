@@ -5,18 +5,6 @@
   },
   "plugins": [
     {
-      "name": "akb-sessions",
-      "source": {
-        "source": "local",
-        "path": "./plugins/codex/akb-sessions"
-      },
-      "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
-      },
-      "category": "Productivity"
-    },
-    {
       "name": "akb-wiki",
       "source": {
         "source": "local",

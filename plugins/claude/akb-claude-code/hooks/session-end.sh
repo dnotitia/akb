@@ -23,13 +23,9 @@ akb_lib_read_input
 
 REASON=$(printf '%s' "$HOOK_INPUT" | jq -r '.reason // "completed"')
 
-# Composition breadcrumbs for `akb-sessions`/`session-ingest`. Putting
-# the JSONL transcript path + cwd into the recap's `metrics` dict lands
-# them in the rendered recap.md "Metadata" section, where a later
-# `/session-ingest` invocation can read them to elaborate the recap
-# into structured TIL/decision/idea/task notes inside a work vault.
-# See README §"Composition with akb-sessions".
-SUMMARY="Claude Code session ended (reason=$REASON). Run \`/session-ingest $AKB_TRANSCRIPT --vault <work-vault>\` to distill this session into structured AKB notes."
+# The transcript stays on this machine. Record where it is and how to
+# upload it, so the recap leads back to the full session.
+SUMMARY="Claude Code session ended (reason=$REASON). To store its transcript in AKB, run \`claude --resume $AKB_SESSION_ID\`, then \`/akb-ingest session --vault <vault>\`."
 
 body=$(jq -n \
   --arg reason "$REASON" \

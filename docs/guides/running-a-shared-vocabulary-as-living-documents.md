@@ -112,8 +112,8 @@ between systems, so the first result is useful.
 
 **Most of what we know sits with three senior engineers. What should we put in
 place before they move on?** A shared store where they record definitions and
-decisions with the reasoning, not only the result. Session capture tools such
-as `akb-sessions` can turn their agent sessions into decision notes.
+decisions with the reasoning, not only the result. Their coding agents
+can write those notes with `akb_put` as the work happens.
 
 ## Related guides
 

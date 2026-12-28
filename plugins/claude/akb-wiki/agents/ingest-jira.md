@@ -319,7 +319,7 @@ Shared procedure for every skill that writes back to an existing note. Two modes
 
 ### Mode A: Full-body merge
 
-Used when the caller has produced a **rewritten compiled-truth body** (the new canonical state) plus exactly **one** new timeline entry. Callers: session-ingest Phase 4-2 (session update), session-ingest Phase 4-3 (sub-note append), and ingest-jira (issue upsert).
+Used when the caller has produced a **rewritten compiled-truth body** (the new canonical state) plus exactly **one** new timeline entry. Caller: ingest-jira (issue upsert).
 
 Inputs: `draft_body` (full new body — includes `---` + `## Timeline` + one new bullet), `existing_content` (current doc).
 
@@ -340,7 +340,7 @@ Inputs: `draft_body` (full new body — includes `---` + `## Timeline` + one new
 
 ### Mode B: Entry-only append
 
-Used when the caller produced **only a new timeline bullet** and wants the existing compiled-truth zone preserved verbatim. Callers: session-ingest Phase 4-4 (task resolve) and the decision supersede path, ingest-doc re-ingest, and ingest-confluence re-ingest.
+Used when the caller produced **only a new timeline bullet** and wants the existing compiled-truth zone preserved verbatim. Callers: ingest-doc re-ingest and ingest-confluence re-ingest.
 
 Inputs: `new_entry` (a single bullet line, possibly with sub-bullets), `existing_content`.
 

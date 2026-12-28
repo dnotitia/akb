@@ -9,11 +9,9 @@ into a vault and query across it without leaving your agent.
 - **akb-wiki** — the foundational layer for any AKB vault. `/akb-ingest` takes
   whatever you point it at — a local file, a web URL, a GitHub PR / release /
   commit, a Confluence page, or a Jira issue — classifies it, and writes a
-  structured document into your vault. `/akb-query` answers questions from the
+  structured document into your vault. `/akb-ingest session` uploads the current
+  coding session's transcript unchanged. `/akb-query` answers questions from the
   vault with grounded, cited synthesis (read-only).
-- **akb-sessions** — capture a coding session as structured notes: a session
-  report plus parallel-drafted TIL / task / idea / decision sub-notes, written
-  straight into your vault.
 - **akb-claude-code** *(Claude Code only)* — a lifecycle bridge wired through
   Claude Code hooks (no slash command): it anchors each session to your AKB
   memory vault, injecting your preferences and recent learnings at session
@@ -23,10 +21,10 @@ into a vault and query across it without leaving your agent.
 
 ### Connect AKB first
 
-The plugins do not include an MCP server. `akb-wiki` and `akb-sessions` use the
-AKB connection your agent already has, under any server name. Use the `akb-mcp`
-stdio proxy if you want `/akb-ingest` to keep original files, because uploads
-need its local file tools.
+The plugins do not include an MCP server. `akb-wiki` uses the AKB connection your
+agent already has, under any server name. Use the `akb-mcp` stdio proxy if you
+want `/akb-ingest` to upload sessions or keep original files, because uploads need
+its local file tools.
 
 In Claude Code, the skills pre-approve AKB tools only for a server named `akb`.
 Under another name you may be asked to approve them.
@@ -63,7 +61,6 @@ environment variables:
 ```
 /plugin marketplace add dnotitia/akb
 /plugin install akb-wiki@akb-skillpack
-/plugin install akb-sessions@akb-skillpack
 /plugin install akb-claude-code@akb-skillpack
 ```
 
@@ -72,7 +69,6 @@ environment variables:
 ```bash
 codex plugin marketplace add dnotitia/akb
 codex plugin install akb-wiki
-codex plugin install akb-sessions
 ```
 
 Pin a revision with `codex plugin marketplace add … --ref <sha>`; refresh with

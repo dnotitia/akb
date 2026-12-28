@@ -65,8 +65,9 @@ collection.
 `derived_from` between a runbook and the incident notes behind it, and
 `akb_relations` to read them back. Relations stay within one vault.
 
-**Session notes and decisions.** The `akb-sessions` plugin writes coding
-sessions as reports plus decision, task, learning and idea notes. See
+**Session notes and decisions.** Have the agent write decisions as notes with
+`akb_put`. `/akb-ingest session` uploads the raw transcript, which can contain
+anything the session saw, so give it a vault with fewer readers. See
 [keeping a record of what coding agents decided](recording-coding-agent-decisions.md).
 
 ## Keeping sensitive data out
