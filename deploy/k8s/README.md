@@ -190,12 +190,15 @@ same value on its `Digest:` line, alongside a `MediaType:` that should read
 equivalent). If it names a single-platform manifest instead, the reference
 resolved to one architecture and pinning it would strand every other node.
 
-Then update every reference together. For PostgreSQL those are
+Then update every reference together. For AKB's PostgreSQL those are
 `deploy/k8s/postgres.yaml`, `deploy/helm/akb/values.yaml`,
-`deploy/all-in-one/Dockerfile`, `docker-compose.yaml`,
-`eval/longmemeval/docker-compose.yaml`, `scripts/ci/dependency-compose.yaml`
-and `.github/workflows/backend-pytest.yml`. Leaving one behind is worse than
-pinning nothing, because CI then tests a version the deployment does not run.
+`deploy/postgres/Dockerfile` (Compose, `deploy.sh` and the CI jobs build it),
+`deploy/all-in-one/Dockerfile`, `eval/longmemeval/docker-compose.yaml` and
+`.github/workflows/backend-pytest.yml`. For Keycloak's PostgreSQL they are
+`deploy/k8s/standalone-sso/keycloak-postgres.yaml`,
+`deploy/helm/akb/values.yaml` and `deploy/keycloak-dev/broker-chain/compose.yaml`.
+Leaving one behind is worse than pinning nothing, because CI then tests a
+version the deployment does not run.
 
 ## Helm
 

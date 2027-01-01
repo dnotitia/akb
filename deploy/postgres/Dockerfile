@@ -81,7 +81,7 @@
 # obligation: an offer of its source, which is the upstream tarball plus the
 # patches in this directory.
 
-ARG PGVECTOR_IMAGE=pgvector/pgvector:pg16@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+ARG PGVECTOR_IMAGE=pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
 ARG RUST_IMAGE=rust:1.91.1-slim-bookworm@sha256:8514999d4786ef12efe89239e86b3d0a021b94b9d35108c8efe6c79ca7dc1a65
 
 FROM ${RUST_IMAGE} AS rust
